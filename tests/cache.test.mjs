@@ -424,6 +424,24 @@ test("clearAllCache: a failed directory read never commits an empty index (#5)",
     fs.readdir = async (p2) => { throw mk(p2); };
     assert.equal(await clearAllCache({ exec: execStub(fs), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }), 0);
   }
+
+  // Case 4: a TEXT-ONLY diagnostic whose quoted PATH itself contains a colon
+  // and a space ("/tmp/a: no such file or directory/cache") is a permission
+  // failure, not a missing directory. The errno phrase may only be judged at
+  // the START of the error field, never inside the quoted path (#3).
+  {
+    const { fs, store } = memFs(seedStore());
+    fs.readdir = async () => {
+      throw new Error("permission denied, scandir '/tmp/a: no such file or directory/cache'");
+    };
+    await assert.rejects(
+      clearAllCache({ exec: execStub(fs), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+      /cache enumeration failed/,
+      "a colon-space path inside the diagnostic is not a missing directory",
+    );
+    assert.equal(store.get(idxPath), seeded, "index untouched — the copies were never enumerated");
+    assert.ok(store.has(`${APP}/data/loupe/${n1}`), "nothing was deleted on a failed enumeration");
+  }
 });
 
 test("malicious index via evictIfNeeded: traversal entry is never deleted", async () => {
@@ -1159,4 +1177,187 @@ test("existing copy read error (EIO) never overwrites the valid copy (#4)", asyn
   assert.equal(writes.includes(dest), false, "a read error never overwrites the existing copy");
   assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "the existing copy is byte-for-byte intact");
 });
+
+test("cache hit needs the FULL source size: a truncated local copy is re-fetched and repaired (#1)", async () => {
+  const { cacheImageSource, makeCacheFileName } = await loadCache();
+  const { parseImageMeta } = (await loadModule("image-meta.js", makeContext(), {})).namespace;
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const truncated = PNG.slice(0, 24);
+  assert.ok(parseImageMeta(truncated), "fixture: a 24-byte PNG header still parses (the false hit)");
+
+  // The source stat reports the FULL size while the cached copy holds only the
+  // 24-byte header. The header parses, so a parse-only hit handed the caller a
+  // broken file and accounted 24 bytes. The size mismatch must re-stage.
+  {
+    const src = "/tmp/hit-trunc.png";
+    const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
+    const dest = `${APP}/data/loupe/${cacheFile}`;
+    const { fs, store } = memFs({
+      [dest]: truncated,
+      [idxPath]: JSON.stringify({ entries: [{ cacheFile, bytes: 24, lastAccessedAt: 1 }] }),
+    });
+    let copies = 0;
+    const exec = execStub(fs, async (cmd, args) => {
+      if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n`, stderr: "" };
+      if (cmd === "sh" && args[2] === "loupe-copy") {
+        copies++;
+        store.set(args[4], PNG);
+        return { code: 0, stdout: `${PNG.length}\n`, stderr: "" };
+      }
+      throw new Error("unexpected exec " + cmd);
+    });
+    const item = await cacheImageSource({ kind: "file", pathOrUrl: src, machine: null },
+      { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+    assert.equal(copies, 1, "the truncated copy forced a re-fetch instead of being returned as a hit");
+    assert.equal(Buffer.compare(Buffer.from(store.get(dest)), Buffer.from(PNG)), 0, "the copy was repaired to the full bytes");
+    assert.equal(item.bytes, PNG.length, "the reported size is the full source size");
+    const idx = JSON.parse(store.get(idxPath));
+    assert.equal(idx.entries[0].bytes, PNG.length, "the index accounts for the full size");
+  }
+
+  // A COMPLETE copy stays a true hit: no transfer and no rewrite.
+  {
+    const src = "/tmp/hit-full.png";
+    const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
+    const dest = `${APP}/data/loupe/${cacheFile}`;
+    const { fs, store } = memFs({
+      [dest]: PNG,
+      [idxPath]: JSON.stringify({ entries: [{ cacheFile, bytes: PNG.length, lastAccessedAt: 1 }] }),
+    });
+    let copies = 0;
+    const writes = [];
+    const exec = execStub(fs, async (cmd, args) => {
+      if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n`, stderr: "" };
+      if (cmd === "sh" && args[2] === "loupe-copy") { copies++; store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
+      throw new Error("unexpected exec " + cmd);
+    });
+    const origWrite = fs.writeFile;
+    fs.writeFile = async (p2, c) => { writes.push(p2); return origWrite(p2, c); };
+    const item = await cacheImageSource({ kind: "file", pathOrUrl: src, machine: null },
+      { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+    assert.equal(copies, 0, "a complete copy is still served without a transfer");
+    assert.equal(writes.length, 0, "a complete copy is never rewritten");
+    assert.equal(item.bytes, PNG.length);
+  }
+});
+
+test("cache hit needs the FULL remote size: a truncated chunked copy is re-read and repaired (#1)", async () => {
+  const { cacheImageSource, makeCacheFileName, CHUNK_BYTES } = await loadCache();
+  const { parseImageMeta } = (await loadModule("image-meta.js", makeContext(), {})).namespace;
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const src = "/remote/big-trunc.png";
+  const machine = "vps/hit";
+  const big = new Uint8Array(CHUNK_BYTES + 500); big.set(PNG, 0);
+  const truncated = PNG.slice(0, 24);
+  assert.ok(parseImageMeta(truncated), "fixture: the truncated copy is header-valid");
+  const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: 1000, size: big.length });
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  const { fs, store } = memFs({
+    [dest]: truncated,
+    [idxPath]: JSON.stringify({ entries: [{ cacheFile, bytes: 24, lastAccessedAt: 1 }] }),
+  });
+  let chunks = 0;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-remote") return { code: 4, stdout: "", stderr: "" };
+    if (cmd === "sh" && args[2] === "loupe-size") return { code: 0, stdout: `1000\t${big.length}\n`, stderr: "" };
+    if (cmd === "sh" && args[2] === "loupe-dd") {
+      chunks++;
+      const skip = Number(args[4]);
+      return { code: 0, stdout: Buffer.from(big.slice(skip * CHUNK_BYTES, (skip + 1) * CHUNK_BYTES)).toString("base64"), stderr: "" };
+    }
+    throw new Error("unexpected exec " + cmd);
+  });
+  const item = await cacheImageSource({ kind: "file", pathOrUrl: src, machine },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+  assert.equal(chunks, 2, "both chunks were re-read instead of trusting the truncated hit");
+  assert.equal(store.get(dest).length, big.length, "the copy was repaired to the full size");
+  assert.equal(item.bytes, big.length);
+
+  // A COMPLETE chunked copy is still a transfer-free hit: zero chunk reads and
+  // no rewrite of the formal copy.
+  {
+    const { fs: fs2, store: store2 } = memFs({
+      [dest]: big,
+      [idxPath]: JSON.stringify({ entries: [{ cacheFile, bytes: big.length, lastAccessedAt: 1 }] }),
+    });
+    let chunks2 = 0;
+    const exec2 = execStub(fs2, async (cmd, args) => {
+      if (cmd === "sh" && args[2] === "loupe-remote") return { code: 4, stdout: "", stderr: "" };
+      if (cmd === "sh" && args[2] === "loupe-size") return { code: 0, stdout: `1000\t${big.length}\n`, stderr: "" };
+      if (cmd === "sh" && args[2] === "loupe-dd") { chunks2++; return { code: 0, stdout: "", stderr: "" }; }
+      throw new Error("unexpected exec " + cmd);
+    });
+    const writes2 = [];
+    const origWrite2 = fs2.writeFile;
+    fs2.writeFile = async (p2, c) => { writes2.push(p2); return origWrite2(p2, c); };
+    const item2 = await cacheImageSource({ kind: "file", pathOrUrl: src, machine },
+      { exec: exec2, fs: fs2, appHomeDir: APP, writeTextFile: fs2.writeTextFile });
+    assert.equal(chunks2, 0, "a complete copy is served without reading any chunk");
+    assert.equal(writes2.length, 0, "a complete copy is never rewritten");
+    assert.equal(item2.bytes, big.length);
+    assert.equal(store2.get(dest).length, big.length);
+  }
+});
+
+test("commit: a copy readFile confirms MISSING is a NEW copy, so a failed index save leaves no orphan (#2)", async () => {
+  const { cacheImageSource, makeCacheFileName } = await loadCache();
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const src = "/tmp/race-gone.png";
+  const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  const { fs, store } = memFs({ [idxPath]: JSON.stringify({ entries: [] }) });
+  // The commit's exists probe still reports the formal copy (another host
+  // deleted it right after that probe), so readFile is what sees ENOENT.
+  const origExists = fs.exists;
+  fs.exists = async (p2) => (p2 === dest ? true : origExists(p2));
+  // That host also published its own index, so our optimistic save is rejected
+  // as a stale snapshot AFTER the rebuilt copy was written.
+  const foreign = JSON.stringify({ entries: [{ cacheFile: "abcdef123456-other.png", bytes: 7, lastAccessedAt: 9 }] });
+  fs.writeTextFile = async (p2) => {
+    store.set(p2, foreign);
+    throw new Error("writeTextFile stale snapshot");
+  };
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n`, stderr: "" };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  await assert.rejects(
+    cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+    /index commit failed/,
+  );
+  assert.equal(store.has(dest), false, "the rebuilt copy was withdrawn: no unindexed orphan left on disk");
+  assert.equal(store.get(idxPath), foreign, "the other host's index was never overwritten");
+  assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
+});
+
+test("existing copy reuse: equal-length DIFFERENT bytes are repaired, identical bytes write nothing (#4)", async () => {
+  const { cacheImageSource, makeCacheFileName } = await loadCache();
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const src = "/remote/same-len.png";
+  const machine = "vps/eq";
+  const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  const b64 = Buffer.from(PNG).toString("base64");
+  const idx = JSON.stringify({ entries: [{ cacheFile, bytes: PNG.length, lastAccessedAt: 1 }] });
+  // Same LENGTH as the source, different bytes (width 4 instead of 3): a length
+  // check alone would call this a hit, so the comparison must be byte-wise.
+  const other = new Uint8Array(PNG); other[19] = 4;
+  assert.equal(other.length, PNG.length, "fixture: same length, different content");
+  const { fs, store } = memFs({ [dest]: other, [idxPath]: idx });
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-remote") return { code: 0, stdout: `1000\t${PNG.length}\n${b64}`, stderr: "" };
+    throw new Error("unexpected exec " + cmd);
+  });
+  const writes = [];
+  const origWrite = fs.writeFile;
+  fs.writeFile = async (p2, c) => { writes.push(p2); return origWrite(p2, c); };
+  const item = await cacheImageSource({ kind: "file", pathOrUrl: src, machine },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+  assert.equal(writes.filter((p2) => p2 === dest).length, 1, "the differing copy is repaired exactly once");
+  assert.equal(Buffer.compare(Buffer.from(store.get(dest)), Buffer.from(PNG)), 0, "the copy now holds the source bytes");
+  assert.equal(item.width, 3, "the returned metadata comes from the source bytes");
+  assert.equal(item.bytes, PNG.length);
+});
+
 

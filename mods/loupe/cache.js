@@ -122,12 +122,15 @@ function budgetSpent(deadlineMs) {
 }
 /**
  * Host diagnostics that report a genuinely MISSING path, matched by FIELD
- * position: the errno token or the phrase must OPEN the message (optionally
- * behind `Error: `) or follow a `: ` field separator. Merely APPEARING inside a
- * quoted path (`permission denied, scandir '/home/ENOENT/cache'`) is NOT a
- * missing path — that shape is an EACCES whose path happens to spell ENOENT (#5).
+ * position ONLY: the errno token or the phrase must OPEN the message (optionally
+ * behind `Error: `). Merely APPEARING inside a quoted path is NOT a missing
+ * path — `permission denied, scandir '/home/ENOENT/cache'` is an EACCES whose
+ * path spells ENOENT (#5), and a legitimate POSIX path may also contain a colon
+ * and a space (`permission denied, scandir '/tmp/a: no such file or directory/cache'`),
+ * so a `: `-separated field anywhere in the line would read that EACCES as
+ * absent and drop the whole accounting (#3).
  */
-const MISSING_DIAGNOSTIC_RE = /^(?:Error:\s*)?(?:ENOENT\b|no such file or directory\b)|:\s*no such file or directory\b/i;
+const MISSING_DIAGNOSTIC_RE = /^(?:Error:\s*)?(?:ENOENT\b|no such file or directory\b)/i;
 /**
  * True only for a genuinely absent path: the ONE error that means "empty".
  * Guards BOTH call sites — a missing directory in `readdir` and a copy that
@@ -144,12 +147,15 @@ function isMissingPathError(e) {
   // never a substring of the quoted path.
   return MISSING_DIAGNOSTIC_RE.test(String(e.message));
 }
-/** Byte-for-byte equality of two buffers: length first, then FNV-1a 64. */
+/** Byte-for-byte equality of two buffers: length first, then first difference. */
 function sameBytes(a, b) {
   if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return false;
   if (a.length !== b.length) return false;
-  if (a.length === 0) return true;
-  return fnv1a64Bytes(a) === fnv1a64Bytes(b);
+  // Both copies are already in memory, so compare them directly and stop at the
+  // first difference: a pair of whole-file digests inside the serial queue
+  // costs two full passes to answer the same question (#4).
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
 }
 /** Message of a thrown value, for a stable error prefix. */
 function errText(e) {
@@ -353,7 +359,9 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     if (ctx.spent()) throw new Error("image transfer budget exhausted");
     const dir = ctx.dir;
     const dest = `${dir}/${name}`;
-    const destExisted = await fs2.exists(dest);
+    // `let`: a readFile ENOENT below proves the copy is GONE (another host
+    // deleted it), which turns this publish into a NEW copy for cleanup (#2).
+    let destExisted = await fs2.exists(dest);
 
     // Read index FIRST so the budget re-check at the publish boundary can
     // abort before writing either the formal copy or index.json (#8): if the
@@ -385,6 +393,11 @@ async function commitIndex(deps, staged, target, deadlineMs) {
         try { existing = await fs2.readFile(dest); }
         catch (e) {
           if (!isMissingPathError(e)) throw new Error("cache read failed: " + errText(e));
+          // Confirmed ABSENT, not merely unreadable: the bytes written below
+          // create a NEW file, so every later failure path (write error, spent
+          // budget, stale-snapshot save) must withdraw it. Keeping the stale
+          // `exists` snapshot would leave an unindexed orphan on disk (#2).
+          destExisted = false;
         }
         if (existing && parseImageMeta(existing)) {
           if (staged.bytes) {
@@ -533,8 +546,14 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
   const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
   const dest = `${cacheDir}/${cacheFile}`;
   if (await fs.exists(dest)) {
-    try { return { cacheFile, info, meta: await validateImage(fs, dest), tmp: null }; }
-    catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
+    // A hit must be as LARGE as the source, not merely parseable: a PNG
+    // truncated to its 24-byte signature + IHDR still parses (width and height
+    // live there), so a header-only check returned a broken copy and recorded
+    // its short length. A size mismatch re-stages below and repairs it (#1).
+    try {
+      const hit = await validateImage(fs, dest);
+      if (hit && hit.bytes === info.size) return { cacheFile, info, meta: hit, tmp: null };
+    } catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
   }
   // Private temp allocated by the host kernel; no same-millisecond collision.
   const tmp = await allocTmp(exec, cacheDir, deadlineMs);
@@ -706,8 +725,12 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
     const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
     const dest = `${cacheDir}/${cacheFile}`;
     if (await fs.exists(dest)) {
-      try { const m = await validateImage(fs, dest); return { cacheFile, info, meta: m, tmp: null }; }
-      catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
+      // Same FULL-size rule as the local hit: a truncated copy parses but is
+      // not the source, so the chunks must be re-read and the copy repaired (#1).
+      try {
+        const m = await validateImage(fs, dest);
+        if (m && m.bytes === info.size) return { cacheFile, info, meta: m, tmp: null };
+      } catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
     }
     const total = new Uint8Array(info.size);
     let off = 0;

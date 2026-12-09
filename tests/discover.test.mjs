@@ -355,6 +355,31 @@ test("remote find: a missing directory whose PATH contains -printf never trigger
     assert.ok(hits2[0].gnu && !hits2[0].bsd, "only the GNU -printf attempt ran");
   }
 
+  // A directory-LEVEL failure whose PATH carries both a rejection word and a
+  // standalone-looking "-printf" token, with a message that is NOT an I/O
+  // error: find quotes the path, so the option-rejection phrase must be judged
+  // outside the quotes (#5). Without that, this ELOOP re-runs the scan on BSD.
+  {
+    const dir3 = "/work/invalid option -printf/loop/pics";
+    const calls3 = [];
+    await discoverRecentImages({
+      exec: async (cmd, args, opts) => {
+        if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
+        if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
+        calls3.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
+        if (args[0] === dir3) return { code: 1, stdout: "", stderr: `find: '${dir3}': Too many levels of symbolic links` };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+      homeDir: "/nonexistent", appHomeDir: "/nonexistent-app", platform: "linux",
+      focusCtx: { terminal: null, machine: "vps/diag3", cwd: dir3 },
+    });
+    const hits3 = calls3.filter((c) => c.dir === dir3);
+    assert.equal(hits3.length, 1, "a path-level ELOOP in a -printf-named directory triggers exactly one find");
+    assert.ok(hits3[0].gnu && !hits3[0].bsd, "only the GNU -printf attempt ran");
+    assert.equal(hits3[0].on, "vps/diag3", "the single attempt stayed on the remote machine");
+  }
+
   // The opposite direction still works: a REAL option rejection retries once.
   for (const stderr of ["find: -printf: unknown primary or operator", "find: illegal option -- -printf"]) {
     const c2 = [];
