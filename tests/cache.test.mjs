@@ -669,7 +669,7 @@ test("budget crosses deadline while reading index: real staged temp cleaned, no 
   assert.equal(store.has(dest), false, "no new formal copy was published");
 });
 
-test("budget expires AFTER the formal copy write: new copy withdrawn, old index intact (#8)", async () => {
+test("budget expires AFTER the formal copy write: the complete copy another host already accounted for is kept (#8)", async () => {
   const { makeCacheFileName } = await loadCache();
   const src = "/tmp/budget2.png";
   const idxPath = `${APP}/data/loupe/index.json`;
@@ -677,7 +677,11 @@ test("budget expires AFTER the formal copy write: new copy withdrawn, old index 
   const { fs, store } = memFs({ [src]: PNG, [idxPath]: oldIndex });
   let now = Date.now();
   const deadline = now + 1000;
-  const dest = `${APP}/data/loupe/${makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length })}`;
+  const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  // Host B's index: the SAME key, because B stage-hit the copy A had just
+  // published. `QUEUES` only serializes one host, so B can commit here.
+  const winning = JSON.stringify({ entries: [{ cacheFile, bytes: PNG.length, lastAccessedAt: 9 }] });
   const exec = execStub(fs, async (cmd, args) => {
     if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
     if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
@@ -686,8 +690,13 @@ test("budget expires AFTER the formal copy write: new copy withdrawn, old index 
   const origWrite = fs.writeFile;
   fs.writeFile = async (p, c) => {
     const r = await origWrite(p, c);
-    // Expire the budget exactly AFTER the formal copy lands on disk.
-    if (p === dest) now = deadline + 1;
+    if (p === dest) {
+      // While this transaction is suspended right after the formal copy lands,
+      // host B hits that complete copy, publishes its own same-key index entry
+      // and returns; only THEN does this host's budget expire.
+      store.set(idxPath, winning);
+      now = deadline + 1;
+    }
     return r;
   };
   const ctx = makeContext({ Date: { now: () => now } });
@@ -696,8 +705,11 @@ test("budget expires AFTER the formal copy write: new copy withdrawn, old index 
     mod.cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }, deadline),
     /budget exhausted/,
   );
-  assert.equal(store.has(dest), false, "the not-yet-accounted new copy was withdrawn");
-  assert.equal(store.get(idxPath), oldIndex, "old index.json left intact");
+  assert.equal(store.has(dest), true, "the complete copy is kept: another host may already have accounted for it");
+  assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are intact");
+  assert.equal(fs.unlinkCalls.includes(dest), false, "the winner's copy was never even unlinked");
+  assert.equal(store.get(idxPath), winning, "B's winning index was never overwritten");
+  assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no private .tmp-loupe-* residue");
 });
 
 test("publish write failure withdraws a NEW partial copy and keeps a pre-existing one (#4)", async () => {
@@ -1355,6 +1367,9 @@ test("commit: a stale save whose WINNING index holds the SAME key keeps that hos
   const mem = memFs({ [idxPath]: JSON.stringify({ entries: [] }) });
   const { fs, store } = mem;
   const winning = JSON.stringify({ entries: [{ cacheFile, bytes: PNG.length, lastAccessedAt: 9 }] });
+  const indexReads = [];
+  const origRead = fs.readFile;
+  fs.readFile = async (p2, enc) => { if (p2 === idxPath) indexReads.push(p2); return origRead(p2, enc); };
   fs.writeTextFile = async (p2) => { store.set(p2, winning); throw new Error("writeTextFile stale snapshot"); };
   await assert.rejects(
     cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec: raceStageExec(mem), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
@@ -1363,6 +1378,7 @@ test("commit: a stale save whose WINNING index holds the SAME key keeps that hos
   assert.equal(store.has(dest), true, "the copy the winning index accounts for is preserved");
   assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are untouched");
   assert.equal(fs.unlinkCalls.includes(dest), false, "the winner's copy was never even unlinked");
+  assert.equal(indexReads.length, 1, "index.json was read ONCE: no post-rejection re-read can race an unlink");
   assert.equal(store.get(idxPath), winning, "the winning index was never overwritten");
   assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
 });

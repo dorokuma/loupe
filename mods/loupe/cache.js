@@ -434,12 +434,19 @@ async function commitIndex(deps, staged, target, deadlineMs) {
           throw new Error("publish write failed: " + (e && e.message ? e.message : String(e)));
         }
         // Re-check AFTER the formal copy write, BEFORE index.json: a deadline
-        // that expired here must withdraw the not-yet-accounted new copy so the
-        // old index and disk stay consistent (#8).
-        if (ctx.spent()) {
-          if (!destExisted) { try { await fs2.unlink(dest); } catch (_) { /* best effort */ } }
-          throw new Error("image transfer budget exhausted");
-        }
+        // that expired here still aborts — but it must NOT withdraw the copy it
+        // just wrote. Once `fs.writeFile(dest, bytes)` has returned, `dest` is
+        // a COMPLETE, immutable, content-addressed copy that ANOTHER host may
+        // already have hit and accounted for: `QUEUES` serializes only THIS
+        // host, so a second host can stage-hit this very file and publish the
+        // same key while this transaction is suspended here, and unlinking it
+        // would leave that winning index pointing at a missing file. Same rule
+        // as the rejected `ctx.save` below: keep the complete copy and withdraw
+        // only an unaccounted PARTIAL write (the write-failure branch above). A
+        // later commit of the same key REUSES this copy (versioned name + byte
+        // comparison) and `clearAllCache` still reclaims it. The private
+        // `.tmp-loupe-*` staged file is cleaned by the caller's `finally`.
+        if (ctx.spent()) throw new Error("image transfer budget exhausted");
       }
     } else if (!destExisted) {
       // Pure cache-hit path and the copy vanished before commit: let the
