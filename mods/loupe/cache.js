@@ -359,9 +359,10 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     if (ctx.spent()) throw new Error("image transfer budget exhausted");
     const dir = ctx.dir;
     const dest = `${dir}/${name}`;
-    // `let`: a readFile ENOENT below proves the copy is GONE (another host
-    // deleted it), which turns this publish into a NEW copy for cleanup (#2).
-    let destExisted = await fs2.exists(dest);
+    // A SNAPSHOT only, never re-derived: a readFile ENOENT below proves the
+    // copy is GONE, and this transaction then aborts instead of rebuilding a
+    // same-name copy whose ownership it cannot prove (#2).
+    const destExisted = await fs2.exists(dest);
 
     // Read index FIRST so the budget re-check at the publish boundary can
     // abort before writing either the formal copy or index.json (#8): if the
@@ -393,11 +394,17 @@ async function commitIndex(deps, staged, target, deadlineMs) {
         try { existing = await fs2.readFile(dest); }
         catch (e) {
           if (!isMissingPathError(e)) throw new Error("cache read failed: " + errText(e));
-          // Confirmed ABSENT, not merely unreadable: the bytes written below
-          // create a NEW file, so every later failure path (write error, spent
-          // budget, stale-snapshot save) must withdraw it. Keeping the stale
-          // `exists` snapshot would leave an unindexed orphan on disk (#2).
-          destExisted = false;
+          // `exists` said PRESENT and the read says GONE: the two disagree, so
+          // this stale snapshot cannot prove the name is still ours to rebuild.
+          // Another host may hit — or already be serving — the very copy we
+          // would write under that name, record the same key, and then our
+          // stale-snapshot save would delete a copy the winner is using. Abort
+          // BEFORE any side effect: no write, no unlink, old index intact; the
+          // caller re-stages against a fresh index (#2). A read failure that is
+          // NOT a missing path keeps its as-is EIO/EPERM diagnostic above (#4).
+          const vanished = new Error("cache file vanished during commit");
+          vanished.code = "CONCURRENT_CHANGE";
+          throw vanished;
         }
         if (existing && parseImageMeta(existing)) {
           if (staged.bytes) {
@@ -456,8 +463,16 @@ async function commitIndex(deps, staged, target, deadlineMs) {
       // Index save failed AFTER a NEW publish: undo our copy in-queue so no
       // unaccounted orphan is left behind (an overwriting publish keeps the
       // pre-existing generated copy, which is still valid and versioned).
+      // A rejected save means ANOTHER host won the snapshot race, so read the
+      // WINNING index first: when it already accounts for this same name, that
+      // copy is the winner's — in use and indexed — and deleting it would break
+      // a hit that already returned success (#2). An unreadable index yields no
+      // entries, i.e. no claim, and the orphan is still withdrawn.
       if (published && !destExisted) {
-        try { await fs2.unlink(dest); } catch (_) { /* best effort */ }
+        const latest = await readIndex(fs2, ctx.indexPath);
+        if (!latest.entries.some((x) => x.cacheFile === name)) {
+          try { await fs2.unlink(dest); } catch (_) { /* best effort */ }
+        }
       }
       throw new Error("index commit failed: " + (e && e.message ? e.message : String(e)));
     }

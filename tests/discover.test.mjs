@@ -357,9 +357,11 @@ test("remote find: a missing directory whose PATH contains -printf never trigger
 
   // A directory-LEVEL failure whose PATH carries both a rejection word and a
   // standalone-looking "-printf" token, with a message that is NOT an I/O
-  // error: find quotes the path, so the option-rejection phrase must be judged
-  // outside the quotes (#5). Without that, this ELOOP re-runs the scan on BSD.
-  {
+  // error: find QUOTES the path — ASCII `'…'` or GNU's curly `‘…’` — so the
+  // option-rejection phrase must be judged at the diagnostic position right
+  // after `find:`, never inside the quotes (#5, #7). Without that, this ELOOP
+  // re-runs the scan on BSD.
+  for (const [openQ, closeQ] of [["'", "'"], ["‘", "’"]]) {
     const dir3 = "/work/invalid option -printf/loop/pics";
     const calls3 = [];
     await discoverRecentImages({
@@ -367,7 +369,7 @@ test("remote find: a missing directory whose PATH contains -printf never trigger
         if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
         if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
         calls3.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
-        if (args[0] === dir3) return { code: 1, stdout: "", stderr: `find: '${dir3}': Too many levels of symbolic links` };
+        if (args[0] === dir3) return { code: 1, stdout: "", stderr: `find: ${openQ}${dir3}${closeQ}: Too many levels of symbolic links` };
         return { code: 0, stdout: "", stderr: "" };
       },
       hc: async () => ({ code: 0, stdout: "", stderr: "" }),
@@ -375,9 +377,9 @@ test("remote find: a missing directory whose PATH contains -printf never trigger
       focusCtx: { terminal: null, machine: "vps/diag3", cwd: dir3 },
     });
     const hits3 = calls3.filter((c) => c.dir === dir3);
-    assert.equal(hits3.length, 1, "a path-level ELOOP in a -printf-named directory triggers exactly one find");
-    assert.ok(hits3[0].gnu && !hits3[0].bsd, "only the GNU -printf attempt ran");
-    assert.equal(hits3[0].on, "vps/diag3", "the single attempt stayed on the remote machine");
+    assert.equal(hits3.length, 1, `a path-level ELOOP quoted as ${openQ}…${closeQ} triggers exactly one find`);
+    assert.ok(hits3[0].gnu && !hits3[0].bsd, `only the GNU -printf attempt ran (${openQ}…${closeQ})`);
+    assert.equal(hits3[0].on, "vps/diag3", "the single attempt still stayed on the remote machine");
   }
 
   // The opposite direction still works: a REAL option rejection retries once.

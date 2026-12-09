@@ -1299,34 +1299,89 @@ test("cache hit needs the FULL remote size: a truncated chunked copy is re-read 
   }
 });
 
-test("commit: a copy readFile confirms MISSING is a NEW copy, so a failed index save leaves no orphan (#2)", async () => {
-  const { cacheImageSource, makeCacheFileName } = await loadCache();
-  const idxPath = `${APP}/data/loupe/index.json`;
-  const src = "/tmp/race-gone.png";
-  const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
-  const dest = `${APP}/data/loupe/${cacheFile}`;
-  const { fs, store } = memFs({ [idxPath]: JSON.stringify({ entries: [] }) });
-  // The commit's exists probe still reports the formal copy (another host
-  // deleted it right after that probe), so readFile is what sees ENOENT.
-  const origExists = fs.exists;
-  fs.exists = async (p2) => (p2 === dest ? true : origExists(p2));
-  // That host also published its own index, so our optimistic save is rejected
-  // as a stale snapshot AFTER the rebuilt copy was written.
-  const foreign = JSON.stringify({ entries: [{ cacheFile: "abcdef123456-other.png", bytes: 7, lastAccessedAt: 9 }] });
-  fs.writeTextFile = async (p2) => {
-    store.set(p2, foreign);
-    throw new Error("writeTextFile stale snapshot");
-  };
-  const exec = execStub(fs, async (cmd, args) => {
+/** Local-file stage for the commit-race fixtures below: stat + bounded copy. */
+function raceStageExec(mem) {
+  return execStub(mem.fs, async (cmd, args) => {
     if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n`, stderr: "" };
-    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
+    if (cmd === "sh" && args[2] === "loupe-copy") { mem.store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
     throw new Error("unexpected exec " + cmd);
   });
+}
+
+/** The cache key shared by the three commit-race fixtures below. */
+async function raceKey() {
+  const { makeCacheFileName } = await loadCache();
+  const src = "/tmp/race-gone.png";
+  const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
+  return { src, cacheFile, idxPath: `${APP}/data/loupe/index.json`, dest: `${APP}/data/loupe/${cacheFile}` };
+}
+
+test("commit: exists=true but readFile ENOENT aborts BEFORE publishing (no write, no unlink) (#2)", async () => {
+  const { cacheImageSource } = await loadCache();
+  const { src, idxPath, dest } = await raceKey();
+  const mem = memFs({ [idxPath]: JSON.stringify({ entries: [] }) });
+  const { fs, store } = mem;
+  // The commit's exists probe still reports the formal copy (another host
+  // deleted it right after that probe), so readFile is what sees ENOENT. That
+  // disagreement cannot prove this transaction still OWNS the name: the copy it
+  // would rebuild may be hit — and indexed — by another host before its own
+  // stale-snapshot save is rejected, so it must abort with no side effect.
+  const origExists = fs.exists;
+  fs.exists = async (p2) => (p2 === dest ? true : origExists(p2));
+  const writes = [];
+  const origWrite = fs.writeFile;
+  fs.writeFile = async (p2, c) => { writes.push(p2); return origWrite(p2, c); };
+  let saves = 0;
+  fs.writeTextFile = async (p2) => { saves++; store.set(p2, "{}"); throw new Error("writeTextFile stale snapshot"); };
   await assert.rejects(
-    cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+    cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec: raceStageExec(mem), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+    (e) => e.code === "CONCURRENT_CHANGE" && /vanished during commit/.test(e.message),
+    "the disagreement aborts the transaction with a dedicated code",
+  );
+  assert.equal(writes.length, 0, "nothing was published under the contested name");
+  assert.equal(store.has(dest), false, "no copy was rebuilt");
+  assert.equal(saves, 0, "index.json was never written");
+  assert.equal(store.get(idxPath), JSON.stringify({ entries: [] }), "the old index is intact");
+  assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
+});
+
+test("commit: a stale save whose WINNING index holds the SAME key keeps that host's copy (#2)", async () => {
+  const { cacheImageSource } = await loadCache();
+  const { src, cacheFile, idxPath, dest } = await raceKey();
+  // A genuinely NEW copy (the exists probe saw nothing): our write lands, and
+  // another host then hits that complete copy and publishes an entry for the
+  // SAME key. Our optimistic save is rejected as stale, but that copy is the
+  // winner's — in use and accounted for — so it must not be withdrawn.
+  const mem = memFs({ [idxPath]: JSON.stringify({ entries: [] }) });
+  const { fs, store } = mem;
+  const winning = JSON.stringify({ entries: [{ cacheFile, bytes: PNG.length, lastAccessedAt: 9 }] });
+  fs.writeTextFile = async (p2) => { store.set(p2, winning); throw new Error("writeTextFile stale snapshot"); };
+  await assert.rejects(
+    cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec: raceStageExec(mem), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
     /index commit failed/,
   );
-  assert.equal(store.has(dest), false, "the rebuilt copy was withdrawn: no unindexed orphan left on disk");
+  assert.equal(store.has(dest), true, "the copy the winning index accounts for is preserved");
+  assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are untouched");
+  assert.equal(fs.unlinkCalls.includes(dest), false, "the winner's copy was never even unlinked");
+  assert.equal(store.get(idxPath), winning, "the winning index was never overwritten");
+  assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
+});
+
+test("commit: a stale save whose winning index lacks the key still withdraws the orphan (#2)", async () => {
+  const { cacheImageSource } = await loadCache();
+  const { src, idxPath, dest } = await raceKey();
+  const mem = memFs({ [idxPath]: JSON.stringify({ entries: [] }) });
+  const { fs, store } = mem;
+  // Same rejected save, but the winning index claims a DIFFERENT file only: the
+  // copy we created is unaccounted for and must still be withdrawn so no
+  // unindexed orphan is left on disk.
+  const foreign = JSON.stringify({ entries: [{ cacheFile: "abcdef123456-other.png", bytes: 7, lastAccessedAt: 9 }] });
+  fs.writeTextFile = async (p2) => { store.set(p2, foreign); throw new Error("writeTextFile stale snapshot"); };
+  await assert.rejects(
+    cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec: raceStageExec(mem), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+    /index commit failed/,
+  );
+  assert.equal(store.has(dest), false, "the unaccounted new copy was withdrawn: no orphan left on disk");
   assert.equal(store.get(idxPath), foreign, "the other host's index was never overwritten");
   assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
 });

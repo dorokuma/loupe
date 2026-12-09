@@ -291,23 +291,18 @@ export function buildFindArgs(dir, maxDepth, days, style = "gnu") {
 }
 
 /**
- * A COMPLETE option-rejection phrase, not two unrelated words that merely share
- * a line: `<rejection word> <predicate|primary|option> … -printf`, or
- * `-printf …: <rejection word>`. A path such as `/work/invalid -printf` sits
- * next to the word "invalid" in one diagnostic line, so requiring the phrase
- * (and nothing between `-printf` and the colon) keeps it on the single-scan
- * path (#7).
+ * A COMPLETE option-rejection phrase, and ONLY at the diagnostic position
+ * directly after `find:`: `<rejection word> <predicate|primary|option> [--]
+ * '-printf'`, or `-printf: <rejection word>`. Anchoring matters because find
+ * QUOTES the offending path — GNU find uses curly quotes:
+ * `find: ‘/work/invalid option -printf/loop/pics’: Too many levels of symbolic links`.
+ * A directory may legitimately spell a rejection word next to a
+ * standalone-looking `-printf`, so a line-wide search (or one that only strips
+ * two ASCII quote styles) reads that directory error as an option rejection and
+ * buys a second scan (#7). The optional `…/` prefix allows an absolute
+ * `/usr/bin/find:` diagnostic.
  */
-const PRINTF_REJECTION = /(?:unknown|invalid|illegal|unrecognized|unexpected|bad)\s+(?:predicate|primary|option)\b[^:\n]*-printf|-printf\b[^:\n']*:\s*(?:unknown|invalid|illegal|not supported|unsupported)/i;
-
-/**
- * The QUOTED PATH FIELD of a per-path diagnostic (`find: '<path>': <message>`).
- * A directory may legitimately be named `/work/invalid option -printf/loop/pics`,
- * so the rejection phrase must be judged on the diagnostic text around the
- * path, never inside it. The lookahead keeps the `: ` separator in place, so a
- * genuine `-printf: unknown primary or operator` after a path still matches (#5).
- */
-const QUOTED_PATH_FIELD = /(['"])[^'"\n]*\1(?=\s*:)/g;
+const PRINTF_REJECTION = /^\s*(?:[^:\n]*\/)?find:\s*(?:(?:unknown|invalid|illegal|unrecognized|unexpected|bad)\s+(?:predicate|primary|option)\s+(?:--\s*)?['"‘’`]?-printf['"‘’`]?|-printf:\s*(?:unknown|invalid|illegal|not supported|unsupported))/i;
 
 /**
  * True ONLY when the target's find explicitly rejects `-printf` (GNU-only).
@@ -329,12 +324,12 @@ function printfUnsupported(res) {
   const lines = String(res.stderr || "").split(/\r?\n/);
   for (const line of lines) {
     if (/no such file or directory|permission denied|input\/output error|not a directory/i.test(line)) continue;
-    // Blank the quoted path (keeping its trailing colon) before matching: a
-    // path-level failure such as
-    // `find: '/work/invalid option -printf/loop/pics': Too many levels of symbolic links`
-    // is a directory error, not an option rejection, and must not buy a second
-    // scan (#5).
-    if (PRINTF_REJECTION.test(line.replace(QUOTED_PATH_FIELD, '""'))) return true;
+    // PRINTF_REJECTION is anchored after `find:`, so the quoted path itself can
+    // never be read as a rejection: a path-level failure such as
+    // `find: ‘/work/invalid option -printf/loop/pics’: Too many levels of symbolic links`
+    // (GNU curly quotes included) is a directory error, not an option rejection,
+    // and must not buy a second scan (#5, #7).
+    if (PRINTF_REJECTION.test(line)) return true;
   }
   return false;
 }
