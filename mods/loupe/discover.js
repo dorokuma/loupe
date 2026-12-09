@@ -281,11 +281,38 @@ export function buildFindArgs(dir, maxDepth, days, style = "gnu") {
     "(", ...NAME_GROUP,
   ];
   if (style === "bsd-remote") {
-    // BSD/macOS find has no -printf. `-exec stat -f '%m\t%s\t%N'` is BSD-only
-    // syntax; GNU find on Linux never sees this style.
-    return [...head, "-exec", "stat", "-f", "%m\t%s\t%N", ";", "+"];
+    // BSD/macOS find has no -printf. `-exec stat -f '%m\t%s\t%N' {} +` is
+    // valid BSD syntax: the `{}` placeholder is REQUIRED (without it find
+    // passes no filename and stat errors out), and `+` batches matches into
+    // one stat invocation. GNU find never sees this style.
+    return [...head, "-exec", "stat", "-f", "%m\t%s\t%N", "{}", "+"];
   }
   return [...head, "-printf", "%T@\\t%s\\t%p\\n"];
+}
+
+/** True when a failed find run means the target's find lacks GNU -printf. */
+function printfUnsupported(res) {
+  if (!res || res.code === 0) return false;
+  const err = String(res.stderr || "");
+  return /unknown predicate|illegal option|invalid option|unrecognized|no such|missing argument|unknown option/i.test(err)
+    || /-printf/.test(err);
+}
+
+/**
+ * Run one find scan, choosing the metadata emitter by target capability.
+ * Remote: try GNU -printf via direct argv first (zero sh -c), and fall back to
+ * BSD `-exec stat -f … {} +` only when the target's find rejects -printf.
+ * Local: fixed by platform (linux -> GNU, macos -> BSD).
+ */
+async function runFind(exec, dir, depth, days, { on, isRemote, platform }) {
+  const opts = isRemote ? { on, timeout: 15000 } : { timeout: 15000 };
+  if (!isRemote) {
+    return exec("find", buildFindArgs(dir, depth, days, platform === "macos" ? "bsd-remote" : "gnu"), opts);
+  }
+  const gnu = await exec("find", buildFindArgs(dir, depth, days, "gnu"), opts);
+  if (gnu.code === 0 || !printfUnsupported(gnu)) return gnu;
+  // Target find has no -printf: retry with the valid BSD form.
+  return exec("find", buildFindArgs(dir, depth, days, "bsd-remote"), opts);
 }
 
 async function scanDirs(exec, dirs, { maxDepth, days, on = null, homeDir, appHomeDir, scanHomeDir = null, platform = "linux", tmpDirs = null }) {
@@ -310,11 +337,8 @@ async function scanDirs(exec, dirs, { maxDepth, days, on = null, homeDir, appHom
     if (appHomeDir && dir.indexOf(normalizePath(appHomeDir) + "/") === 0) continue;
     // scanHomeDir actually drives depth: the home root itself is depth 1.
     const depth = scanHomeDir != null && dir === normalizePath(scanHomeDir) ? 1 : maxDepth;
-    // Remote is always POSIX; local follows the platform.
-    const style = isRemote ? "bsd-remote" : (platform === "macos" ? "bsd-remote" : "gnu");
     try {
-      const res = await exec("find", buildFindArgs(dir, depth, days, style),
-        isRemote ? { on, timeout: 15000 } : { timeout: 15000 });
+      const res = await runFind(exec, dir, depth, days, { on, isRemote, platform });
       if (res.code !== 0) continue;
       for (const line of res.stdout.split(/\r?\n/)) {
         const entry = parseFindLine(line);

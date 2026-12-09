@@ -5,7 +5,7 @@
 // typically has no `node` installed, so this module NEVER calls `node -e`.
 // All index mutations (commit / delete / clear / LRU evict) run as pure
 // QuickJS code through an in-memory serial queue keyed by appHome, publishing
-// index.json via same-dir temp file + atomic replace with `finally` cleanup.
+// index.json via the host's atomic write (writeTextFile / fs.writeFile).
 // Destructive steps remove index entries ONLY after `unlink` succeeds, and
 // every filename passes the generated-name whitelist (no traversal, no user
 // files, no index.json). Pure QuickJS ESM: no Buffer/URL/atob/btoa/timers/node:*.
@@ -20,6 +20,8 @@ export const MAX_CACHE_FILES = 60;
 export const MAX_CACHE_TOTAL_BYTES = 100 * 1024 * 1024;
 /** A temp younger than this may belong to a live transfer, so it is never reaped. */
 export const TMP_GRACE_MS = 5 * 60 * 1000;
+/** Exact generated temp name; the timestamp lets the reaper work without stat. */
+const TMP_NAME_RE = /^\.tmp-loupe-(\d{13,})-[a-z0-9]{6,12}$/;
 export const ALLOWED_EXT = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg"]);
 
 export function cacheDirOf(appHomeDir) {
@@ -114,19 +116,38 @@ function budgetSpent(deadlineMs) {
   return remainingMs(deadlineMs) <= 0;
 }
 
+let TMP_SEQ = 0;
 /**
- * Allocate a genuinely private temp file via the host kernel (mktemp uses
- * O_CREAT|O_EXCL). No two concurrent transfers — even in the same millisecond
- * and from the same source — can ever share this path. Only ever used on
- * POSIX hosts; the Windows path uses a GUID private temp instead.
+ * Exact generated temp name: `.tmp-loupe-<13+-digit-ms>-<12 lowercase hex>`
+ * (8 random hex + 4 sequential hex). The millisecond timestamp is embedded in
+ * the NAME so the reaper judges age from `readdir` alone — the host
+ * `fs/promises` has no `stat`. noclobber O_EXCL alloc in allocTmp makes
+ * collisions harmless even within one millisecond.
+ */
+export function makeTmpName() {
+  const ts = Date.now();
+  const rand = Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, "0");
+  const seq = (TMP_SEQ++ & 0xffff).toString(16).padStart(4, "0");
+  return `.tmp-loupe-${ts}-${rand}${seq}`;
+}
+/**
+ * Allocate a genuinely private temp with O_EXCL semantics via `sh` noclobber
+ * (`set -C; : > file` fails if the path already exists). No two concurrent
+ * transfers — even in the same millisecond — can share a path: the random
+ * suffix plus a monotonic per-process counter make collisions astronomically
+ * unlikely, and noclobber turns the residual case into a clean retry.
  */
 async function allocTmp(exec, cacheDir, deadlineMs) {
-  const r = await exec("mktemp", ["--", `${cacheDir}/.tmp-loupe-XXXXXXXXXXXX`],
-    { timeout: timeoutFor(deadlineMs, 5000) });
-  if (!r || r.code !== 0 || !r.stdout || !String(r.stdout).trim()) {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const name = makeTmpName();
+    const path = `${cacheDir}/${name}`;
+    const r = await exec("sh", ["-c", 'set -C; : > "$1" 2>/dev/null || exit 9', "loupe-alloc", path],
+      { timeout: timeoutFor(deadlineMs, 5000) });
+    if (!r || r.code === 0) return path;
+    if (r.code === 9) continue; // name collided: regenerate
     throw new Error("could not allocate a private image temp file");
   }
-  return String(r.stdout).trim().split(/\r?\n/)[0];
+  throw new Error("could not allocate a private image temp file");
 }
 
 /* ------------------------------------------------------------------ */
@@ -141,12 +162,7 @@ async function allocTmp(exec, cacheDir, deadlineMs) {
  * inside the queue and only drop their index entry AFTER the unlink succeeds,
  * so a failed unlink leaves the entry (and its byte accounting) intact.
  */
-const QUEUES = new Map(); // appHomeDir -> { tail: Promise, seq: number }
-let TX_SEQ = 0;
-
-function tmpIndexName(seq) {
-  return `tmp-loupe-idx-${seq}-${Math.floor(Math.random() * 0xffffff).toString(16).padStart(6, "0")}`;
-}
+const QUEUES = new Map(); // appHomeDir -> { tail: Promise }
 
 /**
  * Run one index mutation serially per appHome. `tx(fs, ctx)` receives
@@ -159,34 +175,26 @@ function serialTx(deps, tx, deadlineMs) {
   const fs = deps.fs;
   let q = QUEUES.get(key);
   if (!q) { q = { tail: Promise.resolve(null) }; QUEUES.set(key, q); }
-  const seq = ++TX_SEQ;
   const indexPath = `${cacheDirOf(key)}/index.json`;
-  const tmpPath = `${cacheDirOf(key)}/${tmpIndexName(seq)}`;
   const run = async () => {
     if (budgetSpent(deadlineMs)) throw new Error("image transfer budget exhausted");
     const ctx = {
       dir: cacheDirOf(key),
       indexPath,
-      tmpPath,
       deadlineMs,
       spent: () => remainingMs(deadlineMs) <= 0,
       save: async (index) => {
-        // Same-dir temp + atomic replace; the finally below reaps the temp
-        // when the replace never happened.
-        await fs.writeFile(tmpPath, JSON.stringify(index));
-        await fs.rename(tmpPath, indexPath);
+        // Host-native atomic write (writeTextFile is same-dir temp+replace in
+        // the shell; a plain writeFile fallback covers lightweight mocks).
+        // No `fs.rename`: the host declares no such method.
+        if (typeof deps.writeTextFile === "function") {
+          await deps.writeTextFile(indexPath, JSON.stringify(index), null);
+        } else {
+          await fs.writeFile(indexPath, JSON.stringify(index));
+        }
       },
     };
-    let renamed = false;
-    try {
-      return await tx(fs, ctx, () => { renamed = true; });
-    } finally {
-      if (!renamed) {
-        // A save that never renamed, or an error mid-way: reap the temp so no
-        // `tmp-loupe-idx-*` orphan lives.
-        try { await fs.unlink(tmpPath); } catch (_) { /* absent: fine */ }
-      }
-    }
+    return await tx(fs, ctx);
   };
   // Serialize: this task only starts after the previous one settles, no matter
   // whether the previous one rejected.
@@ -252,49 +260,48 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     label: target.label ?? null,
     lastAccessedAt: Date.now(),
   };
-  // Remote small/chunk path: bytes already in RAM. Materialize them into a
-  // private tmp under cacheDir BEFORE the queue, so publish is one shape.
-  if (!staged.tmp && staged.bytes) {
-    const dir = cacheDirOf(deps.appHomeDir);
-    const tmpPath = `${dir}/${windowsTmpName()}`;
-    await fs.writeFile(tmpPath, staged.bytes);
-    staged = { ...staged, tmp: tmpPath };
-  }
-  return await serialTx(deps, async (fs2, ctx, markRenamed) => {
+  return await serialTx(deps, async (fs2, ctx) => {
     if (ctx.spent()) throw new Error("image transfer budget exhausted");
     const dir = ctx.dir;
-    let destExisted = true;
-    try { await fs2.stat(`${dir}/${name}`); } catch (_) { destExisted = false; }
-    if (staged.tmp) {
-      if (destExisted) {
-        // A copy already lives under this key; drop our private duplicate.
-        try { await fs2.unlink(staged.tmp); } catch (_) { /* already gone */ }
-      } else {
-        // Tight deadline check IMMEDIATELY before the destructive rename.
-        if (ctx.spent()) throw new Error("image transfer budget exhausted");
-        try { await fs2.rename(staged.tmp, `${dir}/${name}`); }
-        catch (e) {
-          try { await fs2.unlink(staged.tmp); } catch (_) { /* best effort */ }
-          throw new Error("publish rename failed: " + (e && e.message ? e.message : String(e)));
-        }
+    const dest = `${dir}/${name}`;
+    const destExisted = await fs2.exists(dest);
+
+    // Read index FIRST so the budget re-check at the publish boundary can
+    // abort before writing either the formal copy or index.json (#8): if the
+    // clock crosses the deadline while reading, the old index stays intact.
+    const index = await readIndex(fs2, ctx.indexPath);
+    if (ctx.spent()) throw new Error("image transfer budget exhausted");
+
+    // Bytes already validated during staging (parseImageMeta succeeded). The
+    // host `fs/promises` has no stat/rename: publish by writing bytes straight
+    // to the final name, and OVERWRITE an existing key (#5) — a corrupt prior
+    // copy that triggered a re-stage must be replaced, not thrown away.
+    let published = false;
+    if (staged.tmp || staged.bytes) {
+      const bytes = staged.tmp ? await fs2.readFile(staged.tmp) : staged.bytes;
+      try { await fs2.writeFile(dest, bytes); } catch (e) {
+        throw new Error("publish write failed: " + (e && e.message ? e.message : String(e)));
       }
+      published = true;
     } else if (!destExisted) {
+      // Pure cache-hit path and the copy vanished before commit: let the
+      // production caller re-stage exactly once.
       const e = new Error("cache hit vanished before commit");
       e.code = "HIT_VANISHED";
       throw e;
     }
-    const index = await readIndex(fs2, ctx.indexPath);
+
     const i = index.entries.findIndex((e2) => e2.cacheFile === name);
     if (i >= 0) Object.assign(index.entries[i], rec);
     else index.entries.push(rec);
     try {
       await ctx.save(index);
-      markRenamed(); // the tx's own tmp was consumed by the atomic replace
     } catch (e) {
-      // First index save failed AFTER a NEW publish: undo our copy in-queue so
-      // no unaccounted orphan is left behind.
-      if (!destExisted && staged.tmp) {
-        try { await fs2.unlink(`${dir}/${name}`); } catch (_) { /* best effort */ }
+      // Index save failed AFTER a NEW publish: undo our copy in-queue so no
+      // unaccounted orphan is left behind (an overwriting publish keeps the
+      // pre-existing generated copy, which is still valid and versioned).
+      if (published && !destExisted) {
+        try { await fs2.unlink(dest); } catch (_) { /* best effort */ }
       }
       throw new Error("index commit failed: " + (e && e.message ? e.message : String(e)));
     }
@@ -376,8 +383,10 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
   if (!info) throw new Error("could not stat local image");
   const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
   const dest = `${cacheDir}/${cacheFile}`;
-  try { await fs.stat(dest); return { cacheFile, info, meta: await validateImage(fs, dest), tmp: null }; }
-  catch (_) { /* not cached yet */ }
+  if (await fs.exists(dest)) {
+    try { return { cacheFile, info, meta: await validateImage(fs, dest), tmp: null }; }
+    catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
+  }
   // Private temp allocated by the host kernel; no same-millisecond collision.
   const tmp = await allocTmp(exec, cacheDir, deadlineMs);
   try {
@@ -399,29 +408,30 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
 }
 
 function isTmpName(name) {
-  return /^\.tmp-loupe-[A-Za-z0-9_-]{1,64}$/.test(name);
+  return TMP_NAME_RE.test(name);
 }
 
 /**
  * Windows local staging: powershell.exe -NoProfile -NonInteractive -Command,
- * all values handed over Base64, copy is size-limited, private temp via GUID.
- * Output line: stagedSize (or a `ERR:<code>` marker).
+ * all values handed over Base64, copy is size-limited. The DESTINATION is an
+ * ABSOLUTE path (cacheDir + name) so the copy can never land outside the cache
+ * directory regardless of the child's working directory (#3). Output line:
+ * `<mtimeSec>\t<stagedSize>` (mtime from the SOURCE FileInfo, for a stable
+ * cache key) or an `ERR:<code>` marker.
  */
-function buildWindowsStageCommand(srcB64, tmpName, maxBytes) {
+function buildWindowsStageCommand(srcB64, destB64, maxBytes) {
   return [
     "[Console]::OutputEncoding=[Text.Encoding]::UTF8;",
-    // src: Base64 (may contain any character). tmpName: plain, generated by
-    // windowsTmpName() and restricted to [A-Za-z0-9._-], so it is embedded
-    // directly instead of being base64-decoded into garbage.
     `$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(srcB64)}'));`,
-    `$t='${psQuote(tmpName)}';`,
+    `$t=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(destB64)}'));`,
     `$max=${maxBytes};`,
     "try{",
     "  $f=[IO.FileInfo]::new($p);",
     "  if(-not $f.Exists){ 'ERR:2'; exit 0 }",
     "  if($f.Length -eq 0){ 'ERR:3'; exit 0 }",
     "  if($f.Length -gt $max){ 'ERR:4'; exit 0 }",
-    "  $in=[IO.File]::OpenRead($f);",
+    "  $mt=[Math]::Floor(($f.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds);",
+    "  $in=[IO.File]::OpenRead($f.FullName);",
     "  try{ $out=[IO.File]::Create($t);",
     "    try{ $buf=New-Object byte[] 65536; $total=0;",
     "      while($true){ $n=$in.Read($buf,0,65536); if($n -le 0){break}; $total+=$n;",
@@ -429,7 +439,7 @@ function buildWindowsStageCommand(srcB64, tmpName, maxBytes) {
     "        $out.Write($buf,0,$n); }",
     "    } finally { $out.Dispose() } }",
     "  finally{ $in.Dispose() }",
-    "  ([IO.FileInfo]::new($t)).Length",
+    "  '{0}\t{1}' -f $mt,([IO.FileInfo]::new($t)).Length",
     "}catch{ 'ERR:5' }",
   ].join("\n");
 }
@@ -439,9 +449,9 @@ function psQuote(s) {
   return String(s).replace(/'/g, "''");
 }
 
-/** GUID-shaped private temp name for the Windows host (no separators). */
+/** Private temp name for the Windows host: the same reapable generated shape. */
 function windowsTmpName() {
-  return `.tmp-loupe-${Date.now().toString(16)}-${Math.floor(Math.random() * 0xffffffff).toString(16).padStart(8, "0")}`;
+  return makeTmpName();
 }
 
 /** PowerShell script: create $cacheDir\<name> exclusively; exit 0 on success. */
@@ -469,7 +479,7 @@ async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
     { timeout: timeoutFor(deadlineMs, 5000) });
   if (!created || created.code !== 0) throw new Error("could not allocate a private image temp file");
   const res = await exec("powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", buildWindowsStageCommand(utf8ToBase64(src), tmpName, MAX_LOCAL_BYTES)],
+    ["-NoProfile", "-NonInteractive", "-Command", buildWindowsStageCommand(utf8ToBase64(src), utf8ToBase64(tmpPath), MAX_LOCAL_BYTES)],
     { timeout: timeoutFor(deadlineMs, 20000) });
   if (!res || res.code !== 0) throw new Error("local copy failed");
   const out = String(res.stdout || "").trim();
@@ -477,7 +487,9 @@ async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
   if (out === "ERR:3") throw new Error("local image not found or unreadable");
   if (out === "ERR:4") throw new Error("local image exceeds 25 MiB limit");
   if (out.startsWith("ERR:")) throw new Error("local copy failed");
-  const stagedSize = Number(out.split(/\r?\n/)[0]);
+  const parts = out.split(/\r?\n/)[0].split("\t");
+  const mtimeSec = Math.floor(Number(parts[0]));
+  const stagedSize = Number(parts[1]);
   if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > MAX_LOCAL_BYTES) {
     throw new Error("local image exceeds 25 MiB limit");
   }
@@ -489,8 +501,9 @@ async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
   try {
     const meta = await validateImage(fs, tmpPath);
     if (meta.bytes !== stagedSize) throw new Error("local copy length mismatch");
-    // The info line for cache keying comes from the staged bytes' source mtime.
-    return { cacheFile: makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: Math.floor(Date.now() / 1000), size: stagedSize }), info: null, meta, tmp: tmpPath };
+    // Cache key uses the SOURCE version (mtime:size), so an unchanged local
+    // image keeps the same cache key across installs (#3).
+    return { cacheFile: makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: Number.isFinite(mtimeSec) ? mtimeSec : 0, size: stagedSize }), info: { mtimeSec, size: stagedSize }, meta, tmp: tmpPath };
   } catch (e) {
     try { await fs.unlink(tmpPath); } catch (_) { /* best effort */ }
     throw e;
@@ -544,8 +557,10 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
     if (!info || info.size > MAX_REMOTE_BYTES) throw new Error("remote image exceeds 20 MiB limit");
     const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
     const dest = `${cacheDir}/${cacheFile}`;
-    try { await fs.stat(dest); const m = await validateImage(fs, dest); return { cacheFile, info, meta: m, tmp: null }; }
-    catch (_) { /* not cached */ }
+    if (await fs.exists(dest)) {
+      try { const m = await validateImage(fs, dest); return { cacheFile, info, meta: m, tmp: null }; }
+      catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
+    }
     const total = new Uint8Array(info.size);
     let off = 0;
     const chunks = Math.ceil(info.size / CHUNK_BYTES);
@@ -587,8 +602,11 @@ async function stageUrl(target, deps, cacheDir, deadlineMs, platform) {
   const url = target.pathOrUrl;
   let tmpName = null;
   if (!/^https?:\/\/[^\s]+$/i.test(url) || /[\x00-\x1f]/.test(url)) throw new Error("invalid http(s) URL");
-  // Windows has no curl on PATH by default: use the built-in System32 one.
-  const curl = platform === "windows" ? "curl.exe" : "curl";
+  // Windows: use a CONTROLLED absolute System32 curl.exe so a rogue
+  // `curl.exe` earlier on PATH (e.g. Git for Windows) can never be picked up.
+  const curl = platform === "windows"
+    ? String(deps.systemCurl || "C:\\Windows\\System32\\curl.exe")
+    : "curl";
   let tmp;
   if (platform === "windows") {
     // Private temp via the host kernel too: a GUID name created exclusively
@@ -638,13 +656,12 @@ async function stageUrl(target, deps, cacheDir, deadlineMs, platform) {
  * generated cache copies, index.json and user files are never candidates.
  *
  * Staged temps are created OUTSIDE the serial queue, so a reap running while
- * another transfer is mid-flight used to unlink a LIVE temp and make that
- * transfer's publish rename fail with ENOENT (reproduced with 8 overlapping
- * writers). Age is therefore the safety property: a temp younger than
- * TMP_GRACE_MS belongs to a transfer that may still be running and is left
- * alone, while crash leftovers from an earlier session are reclaimed. When the
- * host cannot report an mtime the entry is left alone: cleanup degrades to a
- * no-op instead of ever deleting live data.
+ * another transfer is mid-flight must never unlink a LIVE temp. Age is the
+ * safety property: every generated temp encodes its creation millisecond in
+ * its NAME, so this reaper needs only `readdir` (the host has no `stat`). A
+ * temp younger than TMP_GRACE_MS belongs to a transfer that may still be
+ * running and is left alone. The exact regex also guarantees a user file that
+ * merely shares the prefix (e.g. `.tmp-loupe-my-note.txt`) is NEVER touched.
  */
 export async function reapStaleTmp(deps, deadlineMs = null) {
   const { fs } = deps;
@@ -655,14 +672,12 @@ export async function reapStaleTmp(deps, deadlineMs = null) {
   let n = 0;
   for (const name of names) {
     if (typeof name !== "string") continue;
-    const isTmp = name.startsWith(".tmp-loupe-") || /^tmp-loupe-idx-/.test(name);
-    if (!isTmp) continue;
+    const m = TMP_NAME_RE.exec(name);
+    if (!m) continue; // not an exactly-generated temp: preserve user files
     if (deadlineMs != null && remainingMs(deadlineMs) <= 0) break;
-    let st;
-    try { st = await fs.stat(`${dir}/${name}`); } catch (_) { continue; }
-    const mtimeMs = st && typeof st.mtimeMs === "number" ? st.mtimeMs : null;
-    if (mtimeMs == null) continue;
-    if (now - mtimeMs < TMP_GRACE_MS) continue;
+    const ts = Number(m[1]);
+    if (!Number.isFinite(ts)) continue;
+    if (now - ts < TMP_GRACE_MS) continue; // live / too young
     try { await fs.unlink(`${dir}/${name}`); n++; } catch (_) { /* gone: fine */ }
   }
   return n;
@@ -696,15 +711,24 @@ export function cacheImageSource(target, deps, deadlineMs = null) {
       let staged = await stage();
       let result;
       try {
-        result = await commitIndex(deps, staged, target, deadline);
-      } catch (e) {
-        if (e && e.code === "HIT_VANISHED") {
-          // A concurrent clear/delete/evict removed the file between the
-          // lock-free hit probe and the queued commit. Re-stage once from
-          // scratch and commit again; this time the transfer owns a tmp.
-          staged = await stage();
+        try {
           result = await commitIndex(deps, staged, target, deadline);
-        } else throw e;
+        } catch (e) {
+          if (e && e.code === "HIT_VANISHED") {
+            // A concurrent clear/delete/evict removed the file between the
+            // lock-free hit probe and the queued commit. Re-stage once from
+            // scratch and commit again; this time the transfer owns a tmp.
+            staged = await stage();
+            result = await commitIndex(deps, staged, target, deadline);
+          } else throw e;
+        }
+      } finally {
+        // Whoever owns a staged private tmp cleans it here: on success it was
+        // already copied to the formal name, on any failure (including a
+        // budget expiry inside the queue) no orphan may remain (#8).
+        if (staged && staged.tmp) {
+          try { await deps.fs.unlink(staged.tmp); } catch (_) { /* already gone */ }
+        }
       }
       const { cacheFile, meta } = result;
       return {

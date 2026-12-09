@@ -69,8 +69,27 @@ fi
 
 # ------------------------------------------------------------ source tree --
 TMP_DIR=""
-cleanup_tmp() { [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"; }
+# Every stage dir this script creates is recorded here so the EXIT trap can
+# reap it on ANY path: FIFO / invalid JSON / preflight failure / normal
+# rollback. IV_KEEP_STAGE=1 is the sole opt-out, for manual rollback recovery.
+STAGE_DIRS=""
+cleanup_tmp() {
+  [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"
+  local d
+  for d in $STAGE_DIRS; do
+    [ -z "$d" ] && continue
+    if [ "${IV_KEEP_STAGE:-0}" = "1" ]; then
+      [ -d "$d" ] && echo "install.sh: kept stage for manual recovery: $d" >&2
+    else
+      rm -rf "$d"
+    fi
+  done
+}
 trap cleanup_tmp EXIT INT TERM
+# Register every stage path at creation time (call directly, no subshell).
+remember_stage() {
+  STAGE_DIRS="$STAGE_DIRS $1"
+}
 
 if [ -n "$SRC_DIR" ] && [ -d "$SRC_DIR/mods/$MOD_NAME" ]; then
   MOD_SRC="$SRC_DIR/mods/$MOD_NAME"
@@ -360,6 +379,7 @@ PY
 do_uninstall() {
   echo "Uninstalling $MOD_NAME from $HERDR_HOME ..."
   stage="$HERDR_HOME/mods/.loupe-stage-$$-$RANDOM"
+  remember_stage "$stage"
   mkdir -p "$stage" || fail "failed to create staging dir"
   python3 - "$HERDR_HOME" "$stage" <<'PY' || fail "uninstall planning failed (configs unchanged)"
 import json, os, stat, sys
@@ -531,6 +551,7 @@ do_install() {
   fi
 
   stage="$HERDR_HOME/mods/.loupe-stage-$$-$RANDOM"
+  remember_stage "$stage"
   mkdir -p "$stage/mod/icons" "$HERDR_HOME/mods" || fail "failed to create staging dirs"
 
   local f

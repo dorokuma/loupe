@@ -40,31 +40,29 @@ function herdrMock(overrides = {}) {
 
 function fsMock(store = new Map()) {
   const fs = {
+    // Exactly the six host-declared fs/promises methods (no stat/rename).
     mkdir: async () => {},
     exists: async (p) => store.has(p),
-    stat: async (p) => { if (!store.has(p)) throw new Error("ENOENT " + p); return { isFile: () => true }; },
     readFile: async (p, enc) => {
       if (!store.has(p)) throw new Error("ENOENT " + p);
       const v = store.get(p);
       return typeof v === "string" && enc === "utf8" ? v : v;
     },
     writeFile: async (p, c) => { store.set(p, c); },
-    rename: async (a, b) => { if (!store.has(a)) throw new Error("ENOENT " + a); store.set(b, store.get(a)); store.delete(a); },
     unlink: async (p) => { store.delete(p); },
     readdir: async (p) => [...store.keys()].filter((k) => k.startsWith(p + "/")).map((k) => k.slice(p.length + 1)),
   };
   return { fs, store };
 }
 
-/** exec stub that implements the production transfer markers + mktemp/rm. */
+/** exec stub that implements the production transfer markers + noclobber alloc/rm. */
 function execWithPng(store, payload = PNG, opts = {}) {
   return async (cmd, args, o) => {
-    if (cmd === "mktemp") {
-      const tmpl = args[args.length - 1];
-      let p = tmpl, n = 0;
-      while (store.has(p)) { p = tmpl.replace(/X{6,}$/, () => String(++n).padStart(12, "0")); }
+    if (cmd === "sh" && args[2] === "loupe-alloc") {
+      const p = args[3];
+      if (store.has(p)) return { code: 9, stdout: "", stderr: "" };
       store.set(p, new Uint8Array(0));
-      return { code: 0, stdout: p + "\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
     }
     if (cmd === "rm") { store.delete(args[args.length - 1]); return { code: 0, stdout: "", stderr: "" }; }
     if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${payload.length}\n`, stderr: "" };
@@ -340,12 +338,11 @@ test("main.js: preview A→B→A — real async downloads, first A finishes LAST
     focused: () => ({ space: "s1", terminal: "t1", cwd: "/x" }),
     spaces: () => [{ id: "s1", machine: null }],
     exec: async (cmd, args) => {
-      if (cmd === "mktemp") {
-        const tmpl = args[args.length - 1];
-        let p = tmpl, n = 0;
-        while (store.has(p)) { p = tmpl.replace(/X{6,}$/, () => String(++n).padStart(12, "0")); }
+      if (cmd === "sh" && args[2] === "loupe-alloc") {
+        const p = args[3];
+        if (store.has(p)) return { code: 9, stdout: "", stderr: "" };
         store.set(p, new Uint8Array(0));
-        return { code: 0, stdout: p + "\n" };
+        return { code: 0, stdout: "", stderr: "" };
       }
       if (cmd === "rm") { store.delete(args[args.length - 1]); return { code: 0 }; }
       if (cmd === "sh" && args[2] === "loupe-stat") {
@@ -442,12 +439,11 @@ test("handleLink: remote ABSOLUTE path never probes $HOME (works even when HOME 
       execs.push({ cmd, args: Array.from(args || []), on: opts?.on });
       if (cmd === "sh" && args[0] === "-c" && String(args[1]).includes("$HOME")) throw new Error("HOME probe should not run for absolute path");
       if (cmd === "sh" && args[2] === "loupe-remote") return { code: 0, stdout: `1000\t${PNG.length}\n${Buffer.from(PNG).toString("base64")}`, stderr: "" };
-      if (cmd === "mktemp") {
-        const tmpl = args[args.length - 1];
-        let p = tmpl, n = 0;
-        while (store.has(p)) { p = tmpl.replace(/X{6,}$/, () => String(++n).padStart(12, "0")); }
+      if (cmd === "sh" && args[2] === "loupe-alloc") {
+        const p = args[3];
+        if (store.has(p)) return { code: 9, stdout: "", stderr: "" };
         store.set(p, new Uint8Array(0));
-        return { code: 0, stdout: p + "\n" };
+        return { code: 0, stdout: "", stderr: "" };
       }
       if (cmd === "rm") { store.delete(args[args.length - 1]); return { code: 0 }; }
       throw new Error("unexpected " + cmd);
@@ -505,16 +501,15 @@ test("handleLink: budget spent at the boundary → no overlay, no shared write, 
   const fakeDate = { now: () => now };
   const herdr = herdrMock({
     exec: async (cmd, args) => {
-      if (cmd === "mktemp") {
-        const tmpl = args[args.length - 1];
-        let p = tmpl, n = 0;
-        while (store.has(p)) { p = tmpl.replace(/X{6,}$/, () => String(++n).padStart(12, "0")); }
+      if (cmd === "sh" && args[2] === "loupe-alloc") {
+        const p = args[3];
+        if (store.has(p)) return { code: 9, stdout: "", stderr: "" };
         store.set(p, new Uint8Array(0));
-        return { code: 0, stdout: p + "\n" };
+        return { code: 0, stdout: "", stderr: "" };
       }
       if (cmd === "rm") { store.delete(args[args.length - 1]); return { code: 0 }; }
       if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
-      if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); now = deadline + 1; return { code: 0, stdout: `${PNG.length}\n` }; }
+      if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); now = deadline + 1; return { code: 0, stdout: `${PNG.length}\n` } }
       throw new Error("unexpected " + cmd);
     },
   });

@@ -63,6 +63,31 @@
     }
   }
 
+  # A complete, well-formed default manifest. Under Set-StrictMode Latest,
+  # reading a property that does not exist throws — so a fallback empty object
+  # (or a user manifest missing `blocks`/`keys`) must never be read raw.
+  function New-EmptyManifest {
+    return [PSCustomObject]@{
+      version = 3; mod = $ModName; linkHandler = $null; blocks = @(); keys = @()
+    }
+  }
+
+  # StrictMode-safe property access: returns $default when $obj is null, not a
+  # PSCustomObject, or lacks the named property. All optional-manifest/JSON
+  # reads go through these so first-install / uninstall never throws.
+  function Get-Prop($Obj, $Name, $Default) {
+    if ($null -eq $Obj) { return $Default }
+    if ($Obj -is [PSCustomObject] -and $Obj.PSObject.Properties.Name -contains $Name) { return $Obj.$Name }
+    if (($Obj -is [System.Collections.IDictionary]) -and $Obj.Contains($Name)) { return $Obj[$Name] }
+    return $Default
+  }
+  function Test-HasProp($Obj, $Name) {
+    if ($null -eq $Obj) { return $false }
+    if ($Obj -is [PSCustomObject]) { return ($Obj.PSObject.Properties.Name -contains $Name) }
+    if ($Obj -is [System.Collections.IDictionary]) { return $Obj.Contains($Name) }
+    return $false
+  }
+
   # Deep structural equality, key-order independent, so an unchanged file is
   # never rewritten (and a user-edited file is compared faithfully).
   function Test-DeepEqual($a, $b) {
@@ -174,6 +199,47 @@
 
   $Tmp = $null
   $Stage = $null
+  $OldModBackup = $null
+  $FileBackups = @{}   # rel -> raw text or $null (file absent)
+
+  # Snapshot a live config file's raw bytes ONCE, before any live write. Restore
+  # uses the captured snapshot so a failed transaction never loses user config.
+  function Backup-Config($Rel) {
+    if ($FileBackups.ContainsKey($Rel)) { return }
+    $p = Join-Path $HerdrHome $Rel
+    if (Test-Path -LiteralPath $p) {
+      $FileBackups[$Rel] = [IO.File]::ReadAllText($p)
+    } else {
+      $FileBackups[$Rel] = $null
+    }
+  }
+  # Reverse-order restore: configs first (manifest/keys/layout), then the old
+  # mod directory. Called from catch so any failed publish step is undone.
+  function Restore-Transaction {
+    foreach ($rel in @($ManifestRel, $KeysRel, $LayoutRel)) {
+      if (-not $FileBackups.ContainsKey($rel)) { continue }
+      $snap = $FileBackups[$rel]
+      $p = Join-Path $HerdrHome $rel
+      try {
+        if ($null -eq $snap) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+        else {
+          $dir = Split-Path -Parent $p
+          if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+          Write-Utf8NoBom $p $snap
+        }
+      } catch { Write-Output "warning: could not restore $rel during rollback: $($_.Exception.Message)" }
+    }
+    $dest = Join-Path $HerdrHome "mods\$ModName"
+    # Remove whatever publish left at the destination (the new mod on a failed
+    # first install, or a half-swapped copy), then restore the old mod if any.
+    if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+    if ($null -ne $OldModBackup -and (Test-Path -LiteralPath $OldModBackup)) {
+      try {
+        Move-Item -LiteralPath $OldModBackup -Destination $dest -Force
+      } catch { Write-Output "warning: could not restore old mod directory during rollback: $($_.Exception.Message)" }
+    }
+  }
+
   try {
     # ---------------------------------------------------------- source tree --
     $ModSrc = $null
@@ -229,20 +295,20 @@
     # -------------------------------------------------------------- uninstall --
     if ($Uninstall) {
       Write-Output "Uninstalling $ModName from $HerdrHome ..."
-      $manifest = Read-JsonConfig $ManifestRel ([PSCustomObject]@{})
-      if ($manifest.PSObject.Properties.Name -contains 'version' -and [int]$manifest.version -lt 3) {
-        $manifest = [PSCustomObject]@{ version = 3; mod = $ModName; linkHandler = $null; blocks = @(); keys = @() }
+      $manifest = Read-JsonConfig $ManifestRel (New-EmptyManifest)
+      if (-not (Test-HasProp $manifest 'version') -or [int](Get-Prop $manifest 'version' 0) -lt 3) {
+        $manifest = New-EmptyManifest
       }
 
       $layout = Read-JsonConfig $LayoutRel $null
       if ($null -ne $layout) {
         $before = $layout | ConvertTo-Json -Depth 40
-        if ($manifest.PSObject.Properties.Name -contains 'linkHandler' -and $manifest.linkHandler -eq $ModName -and ($layout.PSObject.Properties.Name -contains 'link_handlers') -and $null -ne $layout.link_handlers) {
-          $layout.link_handlers = @($layout.link_handlers | Where-Object { $_ -ne $ModName })
+        if ((Get-Prop $manifest 'linkHandler' $null) -eq $ModName -and (Test-HasProp $layout 'link_handlers') -and $null -ne (Get-Prop $layout 'link_handlers' $null)) {
+          $layout.link_handlers = @((Get-Prop $layout 'link_handlers' @()) | Where-Object { $_ -ne $ModName })
           if (@($layout.link_handlers).Count -eq 0) { $layout.PSObject.Properties.Remove('link_handlers') }
         }
         $cands = @(Get-IdCandidates $layout)
-        $blocks = @($manifest.blocks | Where-Object { $null -ne $_ })
+        $blocks = @((Get-Prop $manifest 'blocks' @()) | Where-Object { $null -ne $_ })
         if ($cands.Count -eq 1 -and $blocks.Count -eq 1) {
           $b = $blocks[0]; $c = $cands[0]
           if ($c.containerId -eq $b.containerId -and $c.index -eq $b.index -and (Test-CanonicalNode $c.node $c.containerId) -and (Test-DeepEqual $c.node $b.node)) {
@@ -263,9 +329,11 @@
       $keys = Read-JsonConfig $KeysRel $null
       if ($null -ne $keys -and ($keys.PSObject.Properties.Name -contains 'global') -and $null -ne $keys.global) {
         $before = $keys | ConvertTo-Json -Depth 40
-        foreach ($k in @($manifest.keys)) {
-          if ($null -ne $k -and $k.key -eq 'ctrl-shift-i' -and $k.value -eq "layout.toggle:$ModName" -and $keys.global.'ctrl-shift-i' -eq $k.value) {
-            $keys.global.PSObject.Properties.Remove('ctrl-shift-i')
+        $glob = Get-Prop $keys 'global' $null
+        foreach ($k in @(Get-Prop $manifest 'keys' @())) {
+          $kkey = Get-Prop $k 'key' $null; $kval = Get-Prop $k 'value' $null
+          if ($null -ne $k -and $kkey -eq 'ctrl-shift-i' -and $kval -eq "layout.toggle:$ModName" -and (Get-Prop $glob 'ctrl-shift-i' $null) -eq $kval) {
+            if (Test-HasProp $glob 'ctrl-shift-i') { $glob.PSObject.Properties.Remove('ctrl-shift-i') }
           }
         }
         if (($keys | ConvertTo-Json -Depth 40) -ne $before) {
@@ -302,16 +370,19 @@
     # ------------------------------------------------------ config patching --
     $layout = Read-JsonConfig $LayoutRel $null
     $keys = Read-JsonConfig $KeysRel $null
-    $old = Read-JsonConfig $ManifestRel ([PSCustomObject]@{})
+    $old = Read-JsonConfig $ManifestRel (New-EmptyManifest)
+    if (-not (Test-HasProp $old 'version') -or [int](Get-Prop $old 'version' 0) -lt 3) { $old = New-EmptyManifest }
     $missing = @()
+    $newLayoutText = $null
+    $newKeysText = $null
     if ($null -eq $layout) { $missing += $LayoutRel }
     if ($null -eq $keys) { $missing += $KeysRel }
 
     $manifest = [ordered]@{
       version = 3; mod = $ModName
-      linkHandler = $(if ($old.PSObject.Properties.Name -contains 'linkHandler' -and $old.linkHandler -eq $ModName) { $ModName } else { $null })
+      linkHandler = $(if ((Get-Prop $old 'linkHandler' $null) -eq $ModName) { $ModName } else { $null })
       blocks = @(); keys = @()
-      installedAt = $(if ($old.PSObject.Properties.Name -contains 'installedAt' -and $old.installedAt) { $old.installedAt } else { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') })
+      installedAt = $(if (Get-Prop $old 'installedAt' $null) { Get-Prop $old 'installedAt' $null } else { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') })
       updatedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
 
@@ -325,7 +396,7 @@
         $manifest.linkHandler = $ModName
       }
       $cands = @(Get-IdCandidates $layout)
-      $legal = @($old.blocks | Where-Object { $null -ne $_ })
+      $legal = @((Get-Prop $old 'blocks' @()) | Where-Object { $null -ne $_ })
       $managed = @()
       if ($cands.Count -eq 1 -and $legal.Count -eq 1) {
         $b = $legal[0]; $c = $cands[0]
@@ -355,7 +426,7 @@
         $manifest.blocks = @([ordered]@{ containerId = $containerId; index = $index; node = $block })
       }
       if (($layout | ConvertTo-Json -Depth 40) -ne $before) {
-        Write-Utf8NoBom (Join-Path $HerdrHome $LayoutRel) ($layout | ConvertTo-Json -Depth 40)
+        $newLayoutText = $layout | ConvertTo-Json -Depth 40
       }
     }
 
@@ -365,33 +436,60 @@
         $keys | Add-Member -NotePropertyName global -NotePropertyValue ([PSCustomObject]@{}) -Force
       }
       $WANT = 'ctrl-shift-i'; $VALUE = "layout.toggle:$ModName"
+      $glob = Get-Prop $keys 'global' $null
       $owned = @()
-      foreach ($k in @($old.keys)) {
-        if ($null -ne $k -and $k.key -eq $WANT -and $k.value -eq $VALUE -and $keys.global.$WANT -eq $VALUE) { $owned += $k }
+      foreach ($k in @(Get-Prop $old 'keys' @())) {
+        $kkey = Get-Prop $k 'key' $null; $kval = Get-Prop $k 'value' $null
+        if ($null -ne $k -and $kkey -eq $WANT -and $kval -eq $VALUE -and (Get-Prop $glob $WANT $null) -eq $VALUE) { $owned += $k }
       }
       $manifest.keys = $owned
-      if (-not ($keys.global.PSObject.Properties.Name -contains $WANT)) {
+      if (-not (Test-HasProp $glob $WANT)) {
         $taken = $false
-        foreach ($p in $keys.global.PSObject.Properties) { if ([string]$p.Value -match [regex]::Escape($ModName)) { $taken = $true } }
+        foreach ($p in $glob.PSObject.Properties) { if ([string]$p.Value -match [regex]::Escape($ModName)) { $taken = $true } }
         if (-not $taken) {
-          $keys.global | Add-Member -NotePropertyName $WANT -NotePropertyValue $VALUE -Force
+          $glob | Add-Member -NotePropertyName $WANT -NotePropertyValue $VALUE -Force
           if (-not (@($manifest.keys) | Where-Object { $_.key -eq $WANT })) {
             $manifest.keys = @($manifest.keys) + [ordered]@{ key = $WANT; value = $VALUE }
           }
         }
       }
       if (($keys | ConvertTo-Json -Depth 40) -ne $before) {
-        Write-Utf8NoBom (Join-Path $HerdrHome $KeysRel) ($keys | ConvertTo-Json -Depth 40)
+        $newKeysText = $keys | ConvertTo-Json -Depth 40
       }
     }
 
-    # Publish the mod directory (replace any old copy), then the manifest.
+    # ------------------------------------------------- transactional publish --
+    # All live mutations happen inside this try. We snapshot configs and move
+    # the old mod dir aside FIRST; any failure restores in reverse order so the
+    # user never loses the previous version or their config (#10).
+    $newManifestText = $manifest | ConvertTo-Json -Depth 40
     $destMod = Join-Path $HerdrHome "mods\$ModName"
-    if (Test-Path -LiteralPath $destMod) { Remove-Item -LiteralPath $destMod -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path (Join-Path $HerdrHome 'mods') | Out-Null
-    Move-Item -LiteralPath (Join-Path $Stage 'mod') -Destination $destMod -Force
-    New-Item -ItemType Directory -Force -Path (Join-Path $HerdrHome 'data\loupe') | Out-Null
-    Write-Utf8NoBom (Join-Path $HerdrHome $ManifestRel) ($manifest | ConvertTo-Json -Depth 40)
+    try {
+      # Backup every file we are about to write.
+      Backup-Config $LayoutRel
+      Backup-Config $KeysRel
+      Backup-Config $ManifestRel
+      # Move the old mod aside to a temp name in the same parent (atomic on NTFS).
+      if (Test-Path -LiteralPath $destMod) {
+        $OldModBackup = Join-Path $HerdrHome "mods\.$ModName-old-$([Guid]::NewGuid().ToString('N'))"
+        Move-Item -LiteralPath $destMod -Destination $OldModBackup -Force
+      }
+      # Publish new Mod, then configs (manifest LAST, matching install.sh).
+      New-Item -ItemType Directory -Force -Path (Join-Path $HerdrHome 'mods') | Out-Null
+      Move-Item -LiteralPath (Join-Path $Stage 'mod') -Destination $destMod -Force
+      if ($null -ne $newLayoutText) { Write-Utf8NoBom (Join-Path $HerdrHome $LayoutRel) $newLayoutText }
+      if ($null -ne $newKeysText) { Write-Utf8NoBom (Join-Path $HerdrHome $KeysRel) $newKeysText }
+      New-Item -ItemType Directory -Force -Path (Join-Path $HerdrHome 'data\loupe') | Out-Null
+      Write-Utf8NoBom (Join-Path $HerdrHome $ManifestRel) $newManifestText
+      # Old dir survived every publish step: retire its backup.
+      if ($null -ne $OldModBackup -and (Test-Path -LiteralPath $OldModBackup)) {
+        Remove-Item -LiteralPath $OldModBackup -Recurse -Force -ErrorAction SilentlyContinue
+        $OldModBackup = $null
+      }
+    } catch {
+      Restore-Transaction
+      throw
+    }
 
     if ($missing.Count -gt 0) {
       Write-Output 'warning: herdr-app has not written these files yet:'

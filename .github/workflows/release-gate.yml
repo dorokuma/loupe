@@ -101,3 +101,45 @@ jobs:
           $env:NODE_OPTIONS = '--experimental-vm-modules'
           node --test --test-reporter=spec @files
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Exercise install.ps1 in an isolated sandbox
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sb = Join-Path $env:TEMP 'loupe-ci-sb'
+          $home = Join-Path $sb 'home'
+          if (Test-Path -LiteralPath $sb) { Remove-Item -LiteralPath $sb -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $home | Out-Null
+          $env:HERDR_APP_HOME = $home
+          $script = (Resolve-Path 'install.ps1').Path
+          $root = (Get-Location).Path
+
+          # First install: no manifest, no layout/keys, existing layout+keys.
+          $layoutDir = Join-Path $home 'layouts'
+          New-Item -ItemType Directory -Force -Path $layoutDir | Out-Null
+          '{}' | Set-Content -LiteralPath (Join-Path $layoutDir 'Magpie.json') -Encoding utf8
+          '{"global":{}}' | Set-Content -LiteralPath (Join-Path $home 'keys.json') -Encoding utf8
+          & $script
+          if ($LASTEXITCODE -ne 0) { throw "first install failed: $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath (Join-Path $home 'mods\loupe\mod.json'))) { throw 'first install did not publish the mod' }
+
+          # Reinstall: manifest now exists (StrictMode optional-property paths).
+          & $script
+          if ($LASTEXITCODE -ne 0) { throw "reinstall failed: $LASTEXITCODE" }
+
+          # Uninstall after the user deleted the managed shortcut.
+          $keysPath = Join-Path $home 'keys.json'
+          $kb = [IO.File]::ReadAllText($keysPath) | ConvertFrom-Json
+          if ($kb.global.PSObject.Properties.Name -contains 'ctrl-shift-i') {
+            $kb.global.PSObject.Properties.Remove('ctrl-shift-i')
+          }
+          [IO.File]::WriteAllText($keysPath, ($kb | ConvertTo-Json -Depth 40))
+          & $script -Uninstall
+          if ($LASTEXITCODE -ne 0) { throw "uninstall failed: $LASTEXITCODE" }
+          if (Test-Path -LiteralPath (Join-Path $home 'mods\loupe')) { throw 'uninstall left the mod directory behind' }
+
+          # No .loupe-stage-* / old-dir residue anywhere under the sandbox.
+          $residue = Get-ChildItem -LiteralPath (Join-Path $home 'mods') -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like '.loupe-*' }
+          if ($residue) { throw "leftover staging dirs: $($residue.Name -join ', ')" }
+          Write-Output 'install.ps1 first/reinstall/uninstall sandbox checks passed'

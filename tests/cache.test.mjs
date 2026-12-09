@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { makeContext, loadModule } from "./harness.mjs";
 
 const JPEG_SOF_LATE = (() => {
@@ -24,24 +23,19 @@ const APP = "/root/.config/herdr-app";
 /** In-memory fs/promises stand-in with deterministic unlink failure injection. */
 function memFs(initial = {}) {
   const store = new Map(Object.entries(initial));
-  const mtimes = new Map();
   let failUnlinkFor = null;
   const unlinkCalls = [];
   const fs = {
+    // EXACTLY the six fs/promises methods the Herdr host declares:
+    // readFile / writeFile / readdir / mkdir / unlink / exists. No stat, no rename.
     mkdir: async (p) => { if (!store.has(p)) store.set(p, true); },
     exists: async (p) => store.has(p),
-    stat: async (p) => {
-      if (!store.has(p)) throw new Error("ENOENT " + p);
-      // 0 means "no mtime recorded" = ancient, matching a long-dead leftover.
-      return { isFile: () => true, mtimeMs: mtimes.has(p) ? mtimes.get(p) : 0 };
-    },
     readFile: async (p, enc) => {
       if (!store.has(p)) throw new Error("ENOENT " + p);
       const v = store.get(p);
       return typeof v === "string" && enc === "utf8" ? v : v;
     },
     writeFile: async (p, c) => { store.set(p, c); },
-    rename: async (a, b) => { if (!store.has(a)) throw new Error("ENOENT " + a); store.set(b, store.get(a)); store.delete(a); },
     unlink: async (p) => {
       unlinkCalls.push(p);
       if (failUnlinkFor && p === failUnlinkFor) throw new Error("EACCES " + p);
@@ -55,7 +49,6 @@ function memFs(initial = {}) {
   fs.store = store;
   fs.unlinkCalls = unlinkCalls;
   fs.setFailUnlink = (p) => { failUnlinkFor = p; };
-  fs.setMtime = (p, ms) => { mtimes.set(p, ms); };
   return { fs, store };
 }
 
@@ -63,13 +56,12 @@ function memFs(initial = {}) {
 function execStub(fs, custom = async () => { throw new Error("unexpected exec"); }) {
   const exec = async (cmd, args, opts) => {
     if (exec.calls) exec.calls.push({ cmd, args: Array.from(args || []), on: opts?.on || null });
-    if (cmd === "mktemp") {
-      const tmpl = args[args.length - 1];
-      let p = tmpl, n = 0;
-      while (fs.store.has(p)) { p = tmpl.replace(/X{6,}$/, () => String(++n).padStart(12, "0")); if (n > 100000) throw new Error("mktemp exhausted"); }
+    if (cmd === "sh" && args[2] === "loupe-alloc") {
+      // Exclusive O_EXCL temp allocation via noclobber redirect.
+      const p = args[3];
+      if (fs.store.has(p)) return { code: 9, stdout: "", stderr: "" };
       fs.store.set(p, new Uint8Array(0));
-      fs.setMtime(p, Date.now()); // a freshly allocated temp is brand new
-      return { code: 0, stdout: p + "\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
     }
     if (cmd === "rm") {
       const p = args[args.length - 1];
@@ -191,42 +183,48 @@ test("URL cache: curl args restrict protocols/size; HTML 404 rejected", async ()
 test("Windows platform: local copy and curl both go through powershell.exe/System32 curl", async () => {
   const { cacheImageSource } = await loadCache();
   const { fs, store } = memFs();
+  let stageDest = null;
   const exec = execStub(fs, async (cmd, args) => {
     if (cmd === "powershell.exe") {
       const text = String(args[3]);
-      // Stage command: src crosses Base64, tmpName is plain (`$t='...'`).
+      // Stage command: BOTH src and the ABSOLUTE dest cross as Base64 (#3).
       if (text.includes("[IO.FileInfo]") && text.includes("ERR:")) {
-        const srcB64 = text.match(/FromBase64String\('([^']+)'\)/)[1];
-        const src = Buffer.from(srcB64, "base64").toString();
+        const b64s = [...text.matchAll(/FromBase64String\('([^']+)'\)/g)].map((m) => m[1]);
+        const src = Buffer.from(b64s[0], "base64").toString();
+        const dest = Buffer.from(b64s[1], "base64").toString();
         if (!src.includes("plot.png")) throw new Error("unexpected source " + src);
-        const tmpName = text.match(/\$t='([^']+)'/)[1];
-        store.set(`${APP}/data/loupe/${tmpName}`, PNG);
-        return { code: 0, stdout: `${PNG.length}\n` };
+        assert.ok(dest.startsWith(`${APP}/data/loupe/`), "Windows copy uses the ABSOLUTE cache path, not a bare basename");
+        stageDest = dest;
+        store.set(dest, PNG);
+        return { code: 0, stdout: `1000\t${PNG.length}\n` };
       }
       // Alloc command: tmpName plain, dir Base64.
-      const allocTmp = text.match(/\$t='([^']+)'/);
-      if (allocTmp && text.includes("[IO.File]::Open")) {
+      if (text.includes("[IO.File]::Open")) {
+        const allocTmp = text.match(/\$t='([^']+)'/);
         store.set(`${APP}/data/loupe/${allocTmp[1]}`, new Uint8Array(0));
         return { code: 0, stdout: "OK" };
       }
       return { code: 0, stdout: "OK" };
     }
-    if (cmd === "curl.exe") { store.set(args[args.indexOf("-o") + 1], PNG); return { code: 0 }; }
     throw new Error("unexpected " + cmd);
   });
   const local = await cacheImageSource({ kind: "file", pathOrUrl: "C:/pics/plot.png", machine: null }, { exec, fs, appHomeDir: APP, platform: "windows" });
   assert.equal(local.width, 3);
+  assert.equal(local.mtimeSec, 1000, "cache key uses SOURCE mtime, not Date.now() (#3)");
+  assert.ok(stageDest && stageDest.startsWith(`${APP}/data/loupe/`), "Windows copy targeted the absolute cache path (not a bare basename)");
+  assert.ok(exec.calls.filter((c) => c.cmd === "powershell.exe").length >= 2, "both alloc and stage used PowerShell with the absolute path");
   assert.ok(exec.calls.some((c) => c.cmd === "powershell.exe" && c.args[1] === "-NonInteractive"), "PowerShell used for local Windows copy");
   assert.ok(!exec.calls.some((c) => c.cmd === "sh"), "POSIX sh never used on the Windows client");
   const { fs: fs2, store: store2 } = memFs();
   const exec2 = execStub(fs2, async (cmd, args) => {
     if (cmd === "powershell.exe") return { code: 0, stdout: "OK" };
-    if (cmd === "curl.exe") { store2.set(args[args.indexOf("-o") + 1], PNG); return { code: 0 }; }
+    if (cmd === "C:\\Windows\\System32\\curl.exe") { store2.set(args[args.indexOf("-o") + 1], PNG); return { code: 0 }; }
     throw new Error("unexpected " + cmd);
   });
   const url = await cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/w.png" }, { exec: exec2, fs: fs2, appHomeDir: APP, platform: "windows" });
   assert.equal(url.width, 3);
-  assert.ok(exec2.calls.some((c) => c.cmd === "curl.exe"), "System32 curl used for Windows URL download");
+  assert.ok(exec2.calls.some((c) => c.cmd === "C:\\Windows\\System32\\curl.exe"), "controlled absolute System32 curl.exe used (not bare PATH curl) (#6)");
+  assert.ok(!exec2.calls.some((c) => c.cmd === "curl.exe" || c.cmd === "curl"), "no bare/PATH curl ever invoked on Windows");
 });
 
 test("generated-name whitelist accepts _/-/CJK stems; blocks traversal, hidden, uppercase, wrong ext", async () => {
@@ -346,6 +344,40 @@ test("shared deadline aborts before pulling any transfer (<=0 boundary)", async 
   assert.equal(calls, 0, "no exec issued once budget spent");
 });
 
+test("budget crosses deadline while reading index: no publish, old index intact, no tmp residue (#8)", async () => {
+  const { cacheImageSource, makeCacheFileName } = await loadCache();
+  const src = "/tmp/budget.png";
+  const oldName = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const oldIndex = JSON.stringify({ entries: [{ cacheFile: oldName, bytes: PNG.length, lastAccessedAt: 1 }] });
+  const { fs, store } = memFs({
+    [src]: PNG,
+    [idxPath]: oldIndex,
+    [`${APP}/data/loupe/${oldName}`]: PNG,
+  });
+  const deadline = Date.now() + 1000;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  const origRead = fs.readFile;
+  let crossed = false;
+  fs.readFile = async (p, enc) => {
+    // Expire the budget exactly when commitIndex reads index.json.
+    if (p === idxPath && !crossed) { crossed = true; /* advance past deadline */ while (Date.now() < deadline) {} }
+    return origRead(p, enc);
+  };
+  await assert.rejects(
+    cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP }, deadline),
+    /budget exhausted/,
+  );
+  assert.equal(crossed, true, "the clock crossed the deadline at the publish boundary");
+  assert.equal(store.get(idxPath), oldIndex, "old index.json untouched — no new entry published");
+  const leftovers = [...store.keys()].filter((k) => k.startsWith(`${APP}/data/loupe/.tmp-loupe-`));
+  assert.equal(leftovers.length, 0, "staged temp cleaned up even though the queue aborted");
+});
+
 test("late SOF JPEG (>32 KiB EXIF) caches successfully through the production entry", async () => {
   const { cacheImageSource } = await loadCache();
   const { fs, store } = memFs();
@@ -416,6 +448,11 @@ test("production validation: cache hit with a CORRUPT cached file is re-staged, 
   const item = await cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP });
   assert.equal(item.format, "png");
   assert.ok(copies >= 1, "invalid cached hit triggered a real re-stage instead of returning garbage");
+  // #5: the formal copy at the returned path must now hold VALID bytes, not
+  // the stale corrupt HTML that triggered the re-stage.
+  const finalBytes = store.get(`${APP}/data/loupe/${item.cacheFile}`);
+  assert.ok(finalBytes, "a formal copy exists at the returned path");
+  assert.equal(Buffer.compare(Buffer.from(finalBytes), Buffer.from(PNG)), 0, "corrupt copy was overwritten with the re-staged valid PNG bytes");
 });
 
 test("remote small-file length mismatch is rejected (declared size vs decoded bytes)", async () => {
@@ -497,15 +534,18 @@ test("URL cache versions by actual downloaded content (equal-length replacement 
   assert.match(a.cacheFile, /^[0-9a-f]{12}-same\.png$/, "clean single extension");
 });
 
-test("reapStaleTmp: only whitelisted .tmp-loupe-* / tmp-loupe-idx-* are removed", async () => {
+test("reapStaleTmp: exact generated names by embedded timestamp; prefix-sharing user file kept (#7)", async () => {
   const { reapStaleTmp } = await loadCache();
-  const keep = ["abcdef123456-real.png", "index.json", "notes.txt", "plot.png.bak"];
-  const drop = [".tmp-loupe-abc123", "tmp-loupe-idx-1-abcd", ".tmp-loupe-other"];
+  const old = `.tmp-loupe-${Date.now() - 10 * 60 * 1000}-a1b2c3d4`;
+  const fresh = `.tmp-loupe-${Date.now()}-f1e2d3c4`;
+  const userFile = `.tmp-loupe-my-note.txt`; // shares prefix but not the generated shape
+  const keep = ["abcdef123456-real.png", "index.json", "notes.txt", "plot.png.bak", fresh, userFile];
+  const drop = [old];
   const initial = {};
   for (const n of [...keep, ...drop]) initial[`${APP}/data/loupe/${n}`] = "x";
   const { fs, store } = memFs(initial);
   const n = await reapStaleTmp({ fs, appHomeDir: APP });
-  assert.equal(n, drop.length, "all stale temps reaped");
+  assert.equal(n, drop.length, "only the expired generated temp reaped");
   for (const name of keep) assert.ok(store.has(`${APP}/data/loupe/${name}`), `${name} survived`);
   for (const name of drop) assert.ok(!store.has(`${APP}/data/loupe/${name}`), `${name} removed`);
 });
@@ -523,7 +563,10 @@ test("REAL fs/promises: 8 concurrent writers on one mod instance — 8/8 entries
   // Serialize real stat/copy/mktemp/rm through async child processes so the
   // single event loop is never blocked and all 8 tasks genuinely overlap.
   const realExec = async (cmd, args) => {
-    if (cmd === "mktemp") return { code: 0, stdout: execFileSync("mktemp", Array.from(args), { encoding: "utf8", timeout: 5000 }), stderr: "" };
+    if (cmd === "sh" && args[2] === "loupe-alloc") {
+      try { fs.writeFileSync(args[3], new Uint8Array(0), { flag: "wx" }); return { code: 0 }; }
+      catch (_) { return { code: 9 }; }
+    }
     if (cmd === "sh" && args[2] === "loupe-stat") {
       const st = fs.statSync(args[3]);
       return { code: 0, stdout: `${Math.floor(st.mtimeMs / 1000)}\t${st.size}\n` };
@@ -538,10 +581,8 @@ test("REAL fs/promises: 8 concurrent writers on one mod instance — 8/8 entries
   const realFs = {
     mkdir: (p, o) => fs.promises.mkdir(p, o),
     exists: async (p) => { try { await fs.promises.access(p); return true; } catch (_) { return false; } },
-    stat: (p) => fs.promises.stat(p),
     readFile: (p, enc) => fs.promises.readFile(p, enc),
     writeFile: (p, c) => fs.promises.writeFile(p, c),
-    rename: (a, b) => fs.promises.rename(a, b),
     unlink: (p) => fs.promises.unlink(p),
     readdir: (p) => fs.promises.readdir(p),
   };
@@ -579,8 +620,7 @@ test("regression: a concurrent transfer never reaps another transfer's in-flight
     if (cmd === "sh" && args[2] === "loupe-copy") {
       const src = args[3], tmp = args[4];
       if (src === "/work/a.png") { aTmp = tmp; await gate; }
-      store.set(tmp, PNG);
-      fs.setMtime(tmp, Date.now()); // a real mktemp temp is brand new
+      store.set(tmp, PNG); // the generated name already carries its timestamp
       return { code: 0, stdout: `${PNG.length}\n`, stderr: "" };
     }
     throw new Error("unexpected " + cmd);
