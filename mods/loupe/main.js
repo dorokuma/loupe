@@ -1,0 +1,525 @@
+// Loupe: right-side "recent images" panel + draggable floating window.
+// Pure QuickJS ESM. All process/file work happens via injected herdr APIs only.
+import { View, div, svg, image } from "gpui-kit";
+import { v_flex, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
+import {
+  theme, settings, props, checking, run, closeOverlay, openOverlay,
+  exec, hc, home, appHome, shared, setShared, notify, focused, spaces,
+  layout, window as herdrWindow, writeTextFile,
+} from "herdr";
+import * as fs from "fs/promises";
+import { discoverRecentImages } from "./discover.js";
+import { cacheImageSource, deleteCachedEntry, clearAllCache } from "./cache.js";
+import { computeFitBox } from "./image-meta.js";
+
+const ICON = (name) => `mods/loupe/icons/${name}.svg`;
+const PANEL_REFRESH_MS = 5000;
+const PREVIEW_BUDGET_MS = 25000;
+
+/**
+ * focused() has no `machine` field. Resolve the real machine through the
+ * focused space (spaces() exposes `machine`: string | null). null = this
+ * computer; a remote name makes exec/fs routes use herdr-core on that host.
+ */
+function focusedMachine() {
+  try {
+    const f = focused?.();
+    if (!f) return null;
+    const list = typeof spaces === "function" ? spaces() : [];
+    const space = list.find((s) => s && s.id === f.space);
+    return space && typeof space.machine === "string" ? space.machine : null;
+  } catch (_) { return null; }
+}
+
+function fmtBytes(n) {
+  const b = Number(n) || 0;
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+}
+function fmtAgo(sec) {
+  const s = Math.max(0, Math.floor(Date.now() / 1000 - (sec || 0)));
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
+  return `${Math.floor(s / 86400)}d ago`;
+}
+function baseName(p) {
+  const s = String(p || "").replace(/[?#].*$/, "");
+  const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  return i >= 0 ? s.slice(i + 1) : s;
+}
+function isVisibleInLayout(root, modName) {
+  if (!root || typeof root !== "object") return true;
+  let found = false, visible = false;
+  const walk = (node, vis) => {
+    if (!node || typeof node !== "object") return;
+    const v = vis && node.hidden !== true;
+    if (node.content && node.content.mod === modName) { found = true; if (v) visible = true; }
+    if (Array.isArray(node.children)) {
+      const active = node.type === "stack" && typeof node.active === "string" ? node.active : "";
+      for (const c of node.children) walk(c, active ? (v && c && c.id === active) : v);
+    }
+  };
+  walk(root, true);
+  return found ? visible : true;
+}
+function panelVisible() {
+  try {
+    if (herdrWindow && herdrWindow()?.visible === false) return false;
+    return isVisibleInLayout(layout?.(), "loupe");
+  } catch (_) { return true; }
+}
+function zoom() {
+  try { return Math.max(0.25, Number(settings?.()?.zoom) || 1); } catch (_) { return 1; }
+}
+
+/**
+ * The LOCAL client platform: "windows" | "macos" | "linux" (default). Remote
+ * work always goes through `exec(..., { on: machine })` on the target machine
+ * and never consults this.
+ */
+function localPlatform() {
+  try {
+    const p = herdrWindow?.()?.platform;
+    return p === "windows" ? "windows" : (p === "macos" ? "macos" : "linux");
+  } catch (_) { return "linux"; }
+}
+
+/** A small icon button used in both modes. */
+function iconButton(id, iconName, tip, onClick, t) {
+  return div().id(id).size(26).rounded(6).flex_none()
+    .flex().items_center().justify_center()
+    .text_color(t.muted).cursor_pointer()
+    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_click((_e, cx) => onClick(cx)).child(svg(ICON(iconName)).size(15));
+}
+
+/** Open an item in a floating window (shared by panel and link handler). */
+async function popWindow(item) {
+  if (!item) return;
+  const popDeadline = Date.now() + PREVIEW_BUDGET_MS;
+  try {
+    let full = item;
+    if (!full.relPath || !full.width) {
+      full = await cacheImageSource(
+        { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source },
+        { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
+        Date.now() + PREVIEW_BUDGET_MS,
+      );
+      if (Date.now() >= popDeadline) return; // drop popup at/past the shared budget
+    }
+    const budgetW = 960, budgetH = 740 - 68;
+    const s = Math.min(1, budgetW / (full.width || 800), budgetH / (full.height || 600));
+    const w = Math.min(960, Math.max(420, Math.round((full.width || 800) * s)));
+    const h = Math.min(740, Math.max(320, Math.round((full.height || 600) * s) + 68));
+    openOverlay({
+      mod: "loupe", kind: "window", key: "loupe",
+      width: w, height: h,
+      props: { mode: "window", item: full },
+    });
+  } catch (e) {
+    notify({ title: "Loupe", body: e && e.message ? e.message : String(e), level: "warning" });
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Floating window mode                                                */
+/* ------------------------------------------------------------------ */
+class WindowMode {
+  constructor(host) {
+    this.host = host;
+    const p = props() || {};
+    this.item = p.item || null;
+    this.mode = "fit";
+    this.scale = 1;
+    this.viewport = { width: 0, height: 0 };
+  }
+
+  close() { closeOverlay(props()?.overlay); }
+
+  zoomBy(factor) {
+    if (this.mode === "fit") { this.mode = "manual"; this.scale = 1; }
+    this.scale = Math.min(8, Math.max(0.1, this.scale * factor));
+    this.host.cxNotify();
+  }
+  setFit() { this.mode = "fit"; this.host.cxNotify(); }
+  setOneToOne() { this.mode = "manual"; this.scale = 1; this.host.cxNotify(); }
+
+  copyPath() {
+    try { this.host.cxWriteToClipboard(this.item?.displayPath || this.item?.pathOrUrl || ""); }
+    catch (_) { /* clipboard unavailable */ }
+  }
+
+  render(t) {
+    if (!this.item) {
+      return v_flex().size_full().bg(t.popover).items_center().justify_center().gap(12)
+        .child(svg(ICON("loupe")).size(36).text_color(t.muted))
+        .child(div().text_size(13).text_color(t.muted).child("No image to show"))
+        .child(div().id("lp-empty-refresh").px(14).py(7).rounded(7).bg(t.raised).text_color(t.foreground)
+          .cursor_pointer().on_click((_e, cx) => { this.host.refreshFromShared(cx); }).child("Refresh"));
+    }
+    const z = zoom();
+    const availW = Math.max(40, this.viewport.width / z - 16);
+    const availH = Math.max(40, this.viewport.height / z - 16);
+    const { drawW, drawH } = computeFitBox({
+      width: this.item.width || 800, height: this.item.height || 600,
+      availW, availH, mode: this.mode, scale: this.scale,
+    });
+    const label = this.mode === "fit" ? "Fit" : `${Math.round(this.scale * 100)}%`;
+    const barBtn = (id, txt, act) =>
+      div().id(id).h(26).min_w(30).px(8).rounded(6).flex_none()
+        .flex().items_center().justify_center().text_size(12).text_color(t.foreground)
+        .cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => act(cx)).child(txt);
+
+    return v_flex().id("lp-window-root").track_focus(this.host.handle).size_full().bg(t.popover)
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" || e.keystroke === "escape") { this.close(); cx.stop_propagation(); }
+      })
+      // Top bar: press on empty area drags the window; controls stop propagation.
+      .child(h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
+        .border_b(1).border_color(t.border)
+        .child(svg(ICON("loupe")).size(15).text_color(t.accent))
+        .child(div().text_size(13).font_semibold().text_color(t.foreground)
+          .truncate().child(baseName(this.item.displayPath || this.item.pathOrUrl)))
+        .child(div().text_size(11).text_color(t.dim).flex_none()
+          .child(`${this.item.width || "?"}x${this.item.height || "?"}`))
+        .child(div().flex_1())
+        .child(barBtn("lp-minus", "-", () => this.zoomBy(1 / 1.25)))
+        .child(barBtn("lp-fit", "Fit", () => this.setFit()))
+        .child(barBtn("lp-one", "1:1", () => this.setOneToOne()))
+        .child(barBtn("lp-plus", "+", () => this.zoomBy(1.25)))
+        .child(div().w(1).h(16).bg(t.border).flex_none())
+        .child(iconButton("lp-copy", "copy", "", () => this.copyPath(), t))
+        .child(div().text_size(11).text_color(t.dim).w(44).flex_none().child(label))
+        .child(iconButton("lp-close", "close", "", () => this.close(), t)))
+      // Canvas: scrollable, wheel/pinch zoom, size tracking.
+      .child(div().relative().flex_1().min_h(0).overflow_scroll()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_size_change((size, cx) => {
+          this.viewport = { width: size.width, height: size.height };
+          cx.notify();
+        })
+        .on_scroll_wheel((e) => {
+          // Only Ctrl+wheel zoom; plain wheel must keep scrolling the canvas.
+          if (e.modifiers && e.modifiers.control) this.zoomBy((e.delta?.y || 0) > 0 ? 1 / 1.1 : 1.1);
+        })
+        .on_pinch((e) => {
+          if (e.touch_phase === "moved" && Math.abs(e.delta) > 0.001) this.zoomBy(1 + e.delta);
+        })
+        .child(div().w(drawW + 16).h(drawH + 16).flex().items_center().justify_center()
+          .child(image(this.item.relPath).w(drawW).h(drawH).flex_none())))
+      // Bottom bar: full original path/URL + size.
+      .child(h_flex().flex_none().h(28).px(12).items_center().border_t(1).border_color(t.border)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(div().flex_1().truncate().text_size(11).text_color(t.dim)
+          .child(this.item.displayPath || this.item.pathOrUrl || ""))
+        .child(div().text_size(11).text_color(t.dim).flex_none().child(fmtBytes(this.item.bytes))));
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Right-side panel mode                                               */
+/* ------------------------------------------------------------------ */
+class PanelMode {
+  constructor(host) {
+    this.host = host;
+    this.bare = (props() || {}).bare === true;
+    this.items = [];
+    this.selected = 0;
+    this.preview = null; // cached item for the inline preview
+    this.previewFor = null;
+    this.loading = false;
+    this.error = null;
+    this.listScroll = ScrollHandle.new();
+    this.lastFocusKey = "";
+    this.scanGen = 0;       // monotonically increasing focus generation
+    this.scanInFlight = 0;  // merge overlapping scans
+    this.previewSeq = 0;    // monotonically increasing preview request id
+    this.panelWidth = 320;  // overridden by measured width via on_size_change
+  }
+
+  close() { run("layout.hide", { id: "loupe" }); }
+
+  refresh(cx) {
+    if (checking?.() || this.host.closed || !panelVisible()) return;
+    const f = focused?.() || {};
+    const machine = focusedMachine();
+    const focusKey = `${f.terminal || ""}|${f.cwd || ""}|${machine || ""}`;
+    // Merge in-flight scans: one task per focus generation, never overlap.
+    if (this.scanInFlight > 0 && focusKey === this.lastFocusKey) return;
+    const gen = ++this.scanGen;
+    this.lastFocusKey = focusKey;
+    this.scanInFlight++;
+    this.loading = true;
+    cx?.notify?.();
+    const ctx = {
+      exec, hc,
+      homeDir: home(), appHomeDir: appHome(),
+      platform: localPlatform(),
+      focusCtx: { terminal: f.terminal || null, machine, cwd: f.cwd || null },
+    };
+    const started = this.host.spawn(async () => {
+      try {
+        const items = await discoverRecentImages(ctx);
+        // Drop stale results from an older focus and from a hidden/closed panel.
+        if (gen !== this.scanGen || this.host.closed || !panelVisible()) return;
+        this.items = items;
+        if (this.selected >= this.items.length) this.selected = 0;
+        this.error = null;
+      } catch (e) {
+        if (gen !== this.scanGen || this.host.closed) return;
+        this.error = e && e.message ? e.message : String(e);
+      } finally {
+        // Always release the in-flight slot, even on an early stale/hidden
+        // return or an exception, so future refreshes are never wedged.
+        this.scanInFlight--;
+        // Only the current generation owns the loading indicator.
+        if (gen === this.scanGen) this.loading = false;
+        this.host.cxNotify();
+        if (gen === this.scanGen && !this.host.closed && panelVisible()) this.ensurePreview();
+      }
+    });
+    if (!started) {
+      // cx.spawn did not schedule (or threw synchronously): undo the slot and
+      // loading state we just set, or future refreshes would be wedged.
+      this.scanInFlight--;
+      if (gen === this.scanGen) this.loading = false;
+    }
+  }
+
+  ensurePreview(cx) {
+    const item = this.items[this.selected];
+    if (!item || this.host.closed || !panelVisible()) {
+      this.preview = null; this.previewFor = null; this.previewReqId = 0; return;
+    }
+    const key = `${item.machine ?? ""}|${item.pathOrUrl}`;
+    if (this.previewFor === key && this.preview) return;
+    if (this.previewFor === key && this.previewPending) return; // merge duplicate downloads
+    this.previewFor = key;
+    this.preview = null;
+    this.previewPending = true;
+    // Each request gets a unique identity so A→B→A (same key for A) cannot
+    // let the FIRST A task overwrite the THIRD task's result or clear its
+    // pending flag (both writes are guarded by key AND request id).
+    const reqId = ++this.previewSeq;
+    this.previewReqId = reqId;
+    const deadlineMs = Date.now() + PREVIEW_BUDGET_MS;
+    const started = this.host.spawn(async () => {
+      try {
+        const cached = await cacheImageSource(
+          { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source },
+          { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
+          deadlineMs,
+        );
+        if (Date.now() >= deadlineMs) return; // no preview at/past the budget
+        if (!this.host.closed && panelVisible() &&
+            this.previewFor === key && this.previewReqId === reqId) this.preview = cached;
+      } catch (_) { /* leave preview empty */ }
+      finally {
+        // Only the owning request clears its pending flag; a newer request to
+        // the same key must not be undone by an older task's completion.
+        if (this.previewFor === key && this.previewReqId === reqId) this.previewPending = false;
+        this.host.cxNotify();
+      }
+    });
+    if (!started && this.previewReqId === reqId) {
+      // Not scheduled / synchronous throw: drop our pending state.
+      this.previewPending = false;
+    }
+  }
+
+  async clearCache(cx) {
+    try { await clearAllCache({ fs, exec, appHomeDir: appHome(), writeTextFile }); this.preview = null; this.previewFor = null; }
+    catch (e) { this.error = e && e.message ? e.message : String(e); }
+    this.host.cxNotify();
+  }
+
+  async deleteOne(cx) {
+    if (!this.preview) return;
+    try { await deleteCachedEntry(this.preview.cacheFile, { fs, exec, appHomeDir: appHome(), writeTextFile }); }
+    catch (_) { /* ignore */ }
+    this.preview = null; this.previewFor = null;
+    this.host.cxNotify();
+  }
+
+  copyPath(cx) {
+    const item = this.items[this.selected];
+    if (!item) return;
+    this.host.cxWriteToClipboard(item.pathOrUrl || "");
+  }
+
+  badgeColor(source, t) {
+    return source === "terminal" ? t.accent : t.muted;
+  }
+  badgeText(source) {
+    return source === "terminal" ? "TERM" : String(source || "FILE").toUpperCase().slice(0, 4);
+  }
+
+  render(t) {
+    const body = v_flex().size_full().min_h(0);
+    if (!this.bare) body.bg(t.background).rounded(10).border_1().border_color(t.border);
+
+    // Header
+    body.child(h_flex().flex_none().h(40).px(10).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(svg(ICON("loupe")).size(15).text_color(t.accent))
+      .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Loupe · Recent"))
+      .child(div().text_size(11).text_color(t.dim).child(`(${this.items.length})`))
+      .child(div().flex_1())
+      .child(iconButton("lp-panel-refresh", "refresh", "", (cx) => this.refresh(cx), t))
+      .child(iconButton("lp-panel-clear", "trash", "", (cx) => this.clearCache(cx), t))
+      .child(iconButton("lp-panel-close", "close", "", () => this.close(), t)));
+
+    if (this.error) body.child(div().flex_none().px(10).py(6).text_size(11).text_color(t.accent).child(this.error));
+
+    // Inline preview card
+    if (this.items.length === 0) {
+      body.child(div().flex_none().py(28).flex().items_center().justify_center()
+        .child(div().text_size(12).text_color(t.muted).child(this.loading ? "Scanning…" : "No recent images")));
+    } else {
+      const item = this.items[this.selected];
+      const pv = this.preview;
+      // Measured via .on_size_change on the stable preview container (logical
+      // px); divide by zoom to get image-space width. Never hardcode 320.
+      const availW = Math.max(40, this.panelWidth / zoom() - 28);
+      const { drawW, drawH } = computeFitBox({
+        width: pv?.width || item.width || 800,
+        height: pv?.height || item.height || 600,
+        availW, availH: 240, mode: "fit", maxUpscale: 2,
+      });
+      const card = v_flex().id("loupe-preview").flex_none().px(10).py(8).gap(6).border_b(1).border_color(t.border)
+        .on_size_change((size, cx2) => {
+          const w = Number(size?.width) || 0;
+          if (w > 0 && Math.abs(w - this.panelWidth) > 0.5) { this.panelWidth = w; cx2?.notify?.(); }
+        });
+      if (pv && pv.relPath) {
+        card.child(div().h(drawH).flex().items_center().justify_center().bg(t.raised).rounded(8)
+          .child(image(pv.relPath).w(drawW).h(drawH).flex_none()));
+      } else {
+        card.child(div().h(90).flex().items_center().justify_center().bg(t.raised).rounded(8)
+          .child(div().text_size(11).text_color(t.dim).child("Loading preview…")));
+      }
+      card.child(h_flex().gap(6).items_center()
+        .child(div().text_size(10).font_semibold().text_color(this.badgeColor(item.source, t))
+          .child(this.badgeText(item.source)))
+        .child(div().flex_1().truncate().text_size(11).text_color(t.foreground).child(baseName(item.pathOrUrl)))
+        .child(iconButton("lp-pv-open", "expand", "", () => popWindow(pv || item), t))
+        .child(iconButton("lp-pv-copy", "copy", "", (cx) => this.copyPath(cx), t))
+        .child(iconButton("lp-pv-del", "trash", "", (cx) => this.deleteOne(cx), t)));
+      card.child(div().text_size(10).text_color(t.dim).truncate()
+        .child(`${pv?.width || "?"}x${pv?.height || "?"} · ${fmtBytes(pv?.bytes || item.bytes)} · ${fmtAgo(item.mtimeSec)}`));
+      body.child(card);
+    }
+
+    // Scrollable list with a paired Scrollbar.
+    const rows = this.items.map((item, i) => {
+      const active = i === this.selected;
+      let row = h_flex().id(`lp-row-${i}`).px(10).py(6).gap(6).items_center()
+        .cursor_pointer()
+        .on_mouse_down("left", (e, cx) => {
+          this.selected = i;
+          if (e.click_count >= 2) popWindow(this.preview || item);
+          this.host.cxNotify();
+          this.ensurePreview(cx);
+          cx.stop_propagation();
+        })
+        .when(active, (el) => el.bg(t.hover))
+        .when(item.kind !== "url" && item.machine === null, (el) => el.drag_paths([item.pathOrUrl]))
+        .child(div().w(30).flex_none().text_size(9).font_semibold().text_color(this.badgeColor(item.source, t))
+          .child(this.badgeText(item.source)))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().text_size(11).text_color(t.foreground).truncate().child(baseName(item.pathOrUrl)))
+          .child(div().text_size(10).text_color(t.dim).truncate().child(item.pathOrUrl)))
+        .child(div().text_size(10).text_color(t.dim).flex_none().child(fmtAgo(item.mtimeSec)));
+      return row;
+    });
+    body.child(div().relative().flex_1().min_h(0)
+      .child(div().id("loupe-list").size_full().overflow_y_scroll().track_scroll(this.listScroll)
+        .children(rows))
+      .child(Scrollbar.vertical("loupe-list").absolute().inset_0()));
+    return body;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* View host                                                          */
+/* ------------------------------------------------------------------ */
+export default class Loupe extends View {
+  init(_props, cx) {
+    this.handle = cx.focus_handle();
+    this.closed = false;
+    this.cxRef = cx;
+    this.panelWidth = 320;
+    this.windowMode = null;
+    this.panelMode = null;
+    this.timer = null;
+    const p = props() || {};
+    const isWindow = p.mode === "window" || Boolean(p.overlay);
+    if (isWindow) this.windowMode = new WindowMode(this);
+    else this.panelMode = new PanelMode(this);
+
+    // No side effects during `herdr-app check`.
+    if (checking?.()) return;
+
+    try { this.handle.focus(); } catch (_) { /* not focusable in overlay */ }
+    if (this.panelMode) {
+      try {
+        this.timer = cx.timer.every(PANEL_REFRESH_MS, (cx2) => {
+          if (this.closed || !panelVisible()) return;
+          // Periodic refresh is unconditional: new output must appear even
+          // when a previous scan already produced results. refresh() merges
+          // in-flight tasks and applies generation guards.
+          this.panelMode.refresh(cx2);
+        });
+      } catch (_) { this.timer = null; }
+      cx.spawn(async (cx2) => {
+        this.cxRef = cx2;
+        if (this.closed || !panelVisible()) return;
+        try {
+          const last = shared("loupe.last");
+          if (last && this.panelMode.items.length === 0) this.panelMode.refresh(cx2);
+        } catch (_) { /* no shared state yet */ }
+        this.panelMode.ensurePreview(cx2);
+      });
+    }
+  }
+
+  cxNotify() { try { this.cxRef?.notify?.(); } catch (_) { /* stale cx */ } }
+  cxWriteToClipboard(text) { try { this.cxRef?.write_to_clipboard?.(text); } catch (_) { /* unavailable */ } }
+  /** @returns {boolean} true only if cx.spawn actually scheduled the task. */
+  spawn(fn) {
+    const cx = this.cxRef;
+    if (typeof cx?.spawn !== "function") return false;
+    try {
+      cx.spawn(async (cx2) => { this.cxRef = cx2; await fn(); });
+      return true;
+    } catch (_) { return false; }
+  }
+  refreshFromShared(cx) {
+    if (this.windowMode) {
+      const last = shared("loupe.last");
+      // Best effort: open most recent cached image if we can derive one.
+      notify({ title: "Loupe", body: "Open an image from the terminal or the Loupe panel.", level: "info" });
+    }
+    cx?.notify?.();
+  }
+
+  async close() {
+    this.closed = true;
+    this.timer = null;
+    if (this.panelMode) { this.panelMode.scanGen++; this.panelMode.previewFor = null; }
+  }
+
+  render(cx) {
+    const t = theme();
+    if (this.windowMode) return this.windowMode.render(t);
+    if (this.panelMode) {
+      this.panelMode.host = this;
+      return this.panelMode.render(t);
+    }
+    return div().size_full();
+  }
+}

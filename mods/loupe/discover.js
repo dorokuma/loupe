@@ -1,0 +1,599 @@
+// Lightweight image discovery for agent terminal output and brain dirs.
+// Pure QuickJS ESM: no Buffer/URL/atob/btoa/timers/node:*.
+// All process work is injected via `exec` / `hc` so this module stays testable.
+//
+// Three-way dispatch on the LOCAL platform (`herdrWindow()?.platform`):
+//   remote (on != null)  POSIX `find` on the target machine (GNU -printf with a
+//                        BSD/macOS `-exec stat -f` fallback), zero shell syntax;
+//   local linux/macOS    direct POSIX `find` argv;
+//   local windows        `powershell.exe -NoProfile -NonInteractive -Command`
+//                        with Base64-encoded scan parameters (no quoting games).
+
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg)$/i;
+
+/** Windows temp-dir sentinel; expanded by the PowerShell host via $env:TEMP. */
+export const TEMP_PLACEHOLDER = "$env:TEMP";
+
+/** Normalize a possibly weird path: strip file URIs, %XX, :line:col / #L anchors, ~, relative cwd.
+ *  Understands POSIX paths AND Windows drive paths (`C:\...`, `file:///C:/...`). */
+export function parseRawLinkTarget(raw, cwd = null) {
+  if (typeof raw !== "string") return null;
+  let s = raw.trim();
+  // Strip surrounding quotes/backticks commonly found in terminal output.
+  s = s.replace(/^[`'"\s]+|[`'"\s]+$/g, "");
+  // file://localhost/path, file:///path, file:///C:/path, file://host/path (host ignored)
+  const fileUri = s.match(/^file:\/\/(?:localhost)?(\/[^?#\s]*)/i);
+  let isUrl = false;
+  if (fileUri) {
+    s = fileUri[1];
+    // file:///C:/... -> drop the URI leading slash before the drive letter.
+    if (/^\/[A-Za-z]:\//.test(s)) s = s.slice(1);
+  } else if (/^https?:\/\//i.test(s)) {
+    isUrl = true;
+  }
+  // HTTP(S): keep the original %XX escapes. Decoding them corrupts signed query
+  // strings and produces URLs curl rejects. file:// paths are decoded below.
+  if (isUrl) return s;
+  // Percent-decode file paths without `decodeURI` globals, byte-wise as UTF-8.
+  if (s.indexOf("%") >= 0) s = safeDecodePercent(s);
+
+  // Strip trailing coordinates: :line, :line:col, :line-col, #L5, #L5-L12.
+  // The `(?<![:\\/\w])` guard keeps Windows drive letters (`C:\dir\img.png:12`)
+  // intact while still trimming POSIX `/path/img.png:12:3`.
+  s = s.replace(/:(\d+)(?::(\d+))?$/, "");
+  s = s.replace(/#L\d+(?:-L?\d+)?$/i, "");
+
+  // Windows drive paths (C:\ / C:/) are already absolute; never cwd-join them.
+  const isWinDrive = /^[A-Za-z]:[\\/]/.test(s);
+  if (!isWinDrive) {
+    if (s.startsWith("~/")) s = s.replace(/^~/, HOME_PLACEHOLDER);
+    if (cwd && !s.startsWith("/") && !s.startsWith(HOME_PLACEHOLDER)) {
+      const base = cwd.replace(/\/+$/, "");
+      s = `${base}/${s}`;
+    }
+    s = normalizePath(s);
+  } else {
+    // Normalize backslashes to forward slashes for uniform downstream handling;
+    // lexical '.'/'..' collapse keeps the drive prefix.
+    s = s.replace(/\\/g, "/");
+    s = normalizeWindowsPath(s);
+  }
+  return s || null;
+}
+
+// A sentinel kept distinct from real paths; replaced by callers' homeDir when needed.
+const HOME_PLACEHOLDER = "\u0000HOME\u0000";
+/** True only when a parsed target still contains an unexpanded '~/' placeholder. */
+export function needsHomeExpansion(path) {
+  return typeof path === "string" && path.indexOf(HOME_PLACEHOLDER) >= 0;
+}
+export function expandHome(path, homeDir) {
+  if (typeof path !== "string" || path.indexOf(HOME_PLACEHOLDER) < 0) return path;
+  // With no trustworthy home, keep the literal '~/' rather than silently
+  // expanding against THIS machine's home (wrong for remote terminals).
+  if (homeDir == null || homeDir === "") return path.split(HOME_PLACEHOLDER).join("~");
+  return path.split(HOME_PLACEHOLDER).join(homeDir);
+}
+
+/** Resolve the home used to expand '~/' from a terminal. A remote terminal's
+ *  home is read on that machine; on failure we return null so the caller keeps
+ *  the literal '~/' for the remote shell to expand, never the local home(). */
+export async function resolveHomeFor(exec, machine, localHome) {
+  if (!machine || typeof exec !== "function") return localHome;
+  try {
+    const res = await exec("sh", ["-c", 'printf "%s" "$HOME"'], { on: machine, timeout: 5000 });
+    if (res && res.code === 0 && res.stdout && res.stdout.trim()) return res.stdout.trim();
+  } catch (_) { /* remote home unavailable: keep literal '~/' */ }
+  return null;
+}
+
+function safeDecodePercent(s) {
+  let out = "";
+  const bytes = [];
+  for (let i = 0; i < s.length; i++) {
+    if (s.charAt(i) === "%" && i + 2 < s.length && /^[0-9a-fA-F]{2}$/.test(s.substr(i + 1, 2))) {
+      bytes.push(parseInt(s.substr(i + 1, 2), 16));
+      i += 2;
+    } else {
+      if (bytes.length) { out += decodeUtf8Bytes(bytes); bytes.length = 0; }
+      out += s.charAt(i);
+    }
+  }
+  if (bytes.length) out += decodeUtf8Bytes(bytes);
+  return out;
+}
+
+function decodeUtf8Bytes(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b < 0x80) { out += String.fromCharCode(b); continue; }
+    let cp = 0, need = 0;
+    if ((b & 0xe0) === 0xc0) { cp = b & 0x1f; need = 1; }
+    else if ((b & 0xf0) === 0xe0) { cp = b & 0x0f; need = 2; }
+    else if ((b & 0xf8) === 0xf0) { cp = b & 0x07; need = 3; }
+    else { out += "\ufffd"; continue; }
+    if (i + need >= bytes.length) { out += "\ufffd"; break; }
+    let ok = true;
+    for (let j = 1; j <= need; j++) {
+      const c = bytes[i + j];
+      if ((c & 0xc0) !== 0x80) { ok = false; break; }
+      cp = (cp << 6) | (c & 0x3f);
+    }
+    if (!ok) { out += "\ufffd"; i += need; continue; }
+    if (cp <= 0xffff) out += String.fromCharCode(cp);
+    else {
+      cp -= 0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    }
+    i += need;
+  }
+  return out;
+}
+
+export function normalizePath(path) {
+  if (typeof path !== "string" || !path.startsWith("/")) return path;
+  const parts = path.split("/");
+  const out = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") { if (out.length) out.pop(); continue; }
+    out.push(part);
+  }
+  return "/" + out.join("/");
+}
+
+/** Lexical normalization of a forward-slash Windows drive path (`C:/a/./b`). */
+export function normalizeWindowsPath(path) {
+  if (typeof path !== "string" || !/^[A-Za-z]:\//.test(path)) return path;
+  const drive = path.slice(0, 3); // "C:/"
+  const parts = path.slice(3).split("/");
+  const out = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") { if (out.length) out.pop(); continue; }
+    out.push(part);
+  }
+  return drive + out.join("/");
+}
+
+/** Exclusion rules for agent-internal image directories (POSIX and Windows). */
+export function isExcludedAgentImage(absPath, { homeDir = "", appHomeDir = "" } = {}) {
+  if (typeof absPath !== "string") return true;
+  const p = /^[A-Za-z]:\//.test(absPath) ? normalizeWindowsPath(absPath) : normalizePath(absPath);
+  const segments = ["/.system_generated/", "/.user_uploaded/", "/node_modules/", "/.git/", "/.cache/", "/.venv/", "/venv/", "/target/", "/vendor/"];
+  for (const seg of segments) if (p.indexOf(seg) >= 0) return true;
+  for (const seg of ["\\.system_generated\\", "\\.user_uploaded\\", "\\node_modules\\", "\\.git\\"]) {
+    if (p.indexOf(seg) >= 0) return true;
+  }
+  if (p.indexOf("/tmp/herdr-") === 0 || p.indexOf("/tmp/dispatch-") === 0 || p.indexOf("/tmp/hm-") === 0) return true;
+  if (homeDir && p.indexOf(normalizePath(homeDir) + "/.local/state/herdr-core/") === 0) return true;
+  if (appHomeDir && (p === normalizePath(appHomeDir) || p.indexOf(normalizePath(appHomeDir) + "/") === 0)) return true;
+  return false;
+}
+
+/**
+ * Extract image references from raw terminal text, newest-first, deduplicated.
+ * Handles soft-wrapped long paths, Markdown images/links, file://, http(s),
+ * backticks, quotes, POSIX and Windows drive paths.
+ */
+export function extractTerminalImageRefs(rawText, { cwd = null, homeDir = "", appHomeDir = "" } = {}) {
+  if (typeof rawText !== "string" || !rawText) return [];
+  const lines = rawText.split(/\r?\n/);
+  // Rejoin soft-wrapped lines: previous line looks like an unfinished path/URL,
+  // next line starts with path characters and the pair ends in an image ext.
+  const joined = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const prev = joined.length ? joined[joined.length - 1] : null;
+    if (prev && !/\s$/.test(prev) && isOpenPathPrefix(prev) &&
+        /^\S+/.test(line) && !/^\s/.test(line)) {
+      joined[joined.length - 1] = prev + line.trim();
+    } else {
+      joined.push(line);
+    }
+  }
+
+  const found = [];
+  const seen = new Set();
+  for (let lineNo = joined.length - 1; lineNo >= 0; lineNo--) {
+    const line = joined[lineNo];
+    const refLine = lineNo + 1;
+    // 1) Markdown image/link: ![alt](target) / [name](target)
+    for (const m of line.matchAll(/!?\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g)) addRef(m[1], refLine);
+    // 2) file:// URIs and http(s) URLs anywhere
+    for (const m of line.matchAll(/file:\/\/[^\s`"')\]]+/gi)) addRef(m[0], refLine);
+    for (const m of line.matchAll(/https?:\/\/[^\s`"')\]]+/gi)) addRef(m[0], refLine);
+    // 3) Backtick-quoted, double/single-quoted absolute or relative image paths
+    for (const m of line.matchAll(/[`"']([^`"'\s]+\.(?:png|jpe?g|webp|gif|svg))[`"']/gi)) addRef(m[1], refLine);
+    // 4a) Bare Windows drive paths: C:\dir\img.png (or C:/dir/img.png)
+    for (const m of line.matchAll(/[A-Za-z]:\\(?:[\w\-.() ]+(?:\\|\/))+[\w\-. ]+\.(?:png|jpe?g|webp|gif|svg)/gi)) addRef(m[0], refLine);
+    // 4b) Bare absolute paths or paths containing '/' with an image extension
+    for (const m of line.matchAll(/(?:^|[\s(,=])((?:\/|\.{1,2}\/|[\w.-]+\/)[\w.\/-]+\.(?:png|jpe?g|webp|gif|svg))/gi)) addRef(m[1], refLine);
+  }
+
+  function addRef(raw, atLine) {
+    if (!raw || !IMAGE_EXT_RE.test(raw.replace(/[#?].*$/, ""))) return;
+    const parsed = parseRawLinkTarget(raw, cwd);
+    if (!parsed) return;
+    const abs = expandHome(parsed, homeDir);
+    if (isExcludedAgentImage(abs, { homeDir, appHomeDir })) return;
+    const key = /^https?:\/\//i.test(abs) ? abs : (/^[A-Za-z]:\//.test(abs) ? abs : normalizePath(abs));
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push({
+      kind: /^https?:\/\//i.test(abs) ? "url" : "file",
+      pathOrUrl: abs,
+      raw,
+      line: atLine,
+    });
+  }
+  // Lines were iterated backwards, so `found` is already newest-first.
+  return found;
+}
+
+function isOpenPathPrefix(text) {
+  const t = text.replace(/\s+$/, "");
+  // Only join a wrapped *filesystem path* that ends mid-segment (ends with '/'
+  // or a partial filename). A complete URL already ends at its own line.
+  if (/^https?:\/\//i.test(t) || /\.(?:png|jpe?g|webp|gif|svg)$/i.test(t)) return false;
+  return /(?:file:\/\/|\/|(?:^|[\s(,=])[\w.-]+\/|[A-Za-z]:\\)/.test(t) && !/[\s>)"'`]$/.test(t);
+}
+
+/** GNU find -printf / BSD stat -f tab line -> { mtimeSec, bytes, path }. */
+function parseFindLine(line) {
+  const tab = line.indexOf("\t");
+  if (tab < 0) return null;
+  const tab2 = line.indexOf("\t", tab + 1);
+  if (tab2 < 0) return null;
+  const mtime = Number(line.slice(0, tab));
+  const bytes = Number(line.slice(tab + 1, tab2));
+  const path = line.slice(tab2 + 1);
+  if (!Number.isFinite(mtime) || !Number.isFinite(bytes) || !path) return null;
+  return { mtimeSec: Math.floor(mtime), bytes, path };
+}
+
+/** The prune group shared by every `find` branch (real argv primitives). */
+const PRUNE_GROUP = [
+  "-name", ".system_generated", "-o", "-name", ".user_uploaded", "-o",
+  "-name", "node_modules", "-o", "-name", ".git", "-o", "-name", ".cache", "-o",
+  "-name", "vendor", "-o", "-name", "target", ")", "-prune", "-o",
+];
+const NAME_GROUP = [
+  "-iname", "*.png", "-o", "-iname", "*.jpg", "-o", "-iname", "*.jpeg", "-o",
+  "-iname", "*.webp", "-o", "-iname", "*.gif", "-o", "-iname", "*.svg", ")",
+];
+
+/**
+ * Build the POSIX `find` argv directly: NO `sh -c` at all, so parentheses /
+ * quotes are real find primitives and never shell syntax. The directory is
+ * argv[0] (after `find`), passed verbatim — a directory named `$(touch …)` is
+ * inert. `style` picks the metadata emitter:
+ *   "gnu"       `find -printf` (GNU/Linux)
+ *   "bsd-remote" `-exec stat -f` (remote macOS/BSD; `stat -f` is BSD-only)
+ */
+export function buildFindArgs(dir, maxDepth, days, style = "gnu") {
+  const head = [
+    String(dir),
+    "-maxdepth", String(maxDepth),
+    "(", ...PRUNE_GROUP,
+    "-type", "f", "-mtime", `-${days}`,
+    "(", ...NAME_GROUP,
+  ];
+  if (style === "bsd-remote") {
+    // BSD/macOS find has no -printf. `-exec stat -f '%m\t%s\t%N' {} +` is
+    // valid BSD syntax: the `{}` placeholder is REQUIRED (without it find
+    // passes no filename and stat errors out), and `+` batches matches into
+    // one stat invocation. GNU find never sees this style.
+    return [...head, "-exec", "stat", "-f", "%m\t%s\t%N", "{}", "+"];
+  }
+  return [...head, "-printf", "%T@\\t%s\\t%p\\n"];
+}
+
+/**
+ * A COMPLETE option-rejection phrase, and ONLY at the diagnostic position
+ * directly after `find:`: `<rejection word> <predicate|primary|option> [--]
+ * '-printf'`, or `-printf: <rejection word>`. Anchoring matters because find
+ * QUOTES the offending path — GNU find uses curly quotes:
+ * `find: ‘/work/invalid option -printf/loop/pics’: Too many levels of symbolic links`.
+ * A directory may legitimately spell a rejection word next to a
+ * standalone-looking `-printf`, so a line-wide search (or one that only strips
+ * two ASCII quote styles) reads that directory error as an option rejection and
+ * buys a second scan (#7). The optional `…/` prefix allows an absolute
+ * `/usr/bin/find:` diagnostic.
+ */
+const PRINTF_REJECTION = /^\s*(?:[^:\n]*\/)?find:\s*(?:(?:unknown|invalid|illegal|unrecognized|unexpected|bad)\s+(?:predicate|primary|option)\s+(?:--\s*)?['"‘’`]?-printf['"‘’`]?|-printf:\s*(?:unknown|invalid|illegal|not supported|unsupported))/i;
+
+/**
+ * True ONLY when the target's find explicitly rejects `-printf` (GNU-only).
+ * A plain `No such file or directory`, permission error, or any unrelated
+ * failure must NOT trigger a BSD retry: that would run `find` twice and could
+ * double-report or mask the real error. Requiring a STANDALONE `-printf` token
+ * keeps a missing directory like `/work/-printf-invalid` (whose path merely
+ * contains the letters) on the single-scan path (#7).
+ */
+function printfUnsupported(res) {
+  if (!res || res.code === 0) return false;
+  // Judge ONE diagnostic line at a time. A path may contain both a
+  // standalone-looking "-printf" token and a rejection word ("invalid"), so a
+  // whole-stderr scan would read a plain missing directory such as
+  // `find: '/work/invalid -printf': No such file or directory` as an option
+  // rejection and issue a second find. A line that reports a FILE or I/O
+  // problem (missing, permission, `Input/output error`, `Not a directory`) is
+  // never an option rejection — the I/O error must not buy a second scan (#7).
+  const lines = String(res.stderr || "").split(/\r?\n/);
+  for (const line of lines) {
+    if (/no such file or directory|permission denied|input\/output error|not a directory/i.test(line)) continue;
+    // PRINTF_REJECTION is anchored after `find:`, so the quoted path itself can
+    // never be read as a rejection: a path-level failure such as
+    // `find: ‘/work/invalid option -printf/loop/pics’: Too many levels of symbolic links`
+    // (GNU curly quotes included) is a directory error, not an option rejection,
+    // and must not buy a second scan (#5, #7).
+    if (PRINTF_REJECTION.test(line)) return true;
+  }
+  return false;
+}
+
+/**
+ * Run one find scan, choosing the metadata emitter by target capability.
+ * Remote: try GNU -printf via direct argv first (zero sh -c), and fall back to
+ * BSD `-exec stat -f … {} +` only when the target's find rejects -printf.
+ * Local: fixed by platform (linux -> GNU, macos -> BSD).
+ */
+async function runFind(exec, dir, depth, days, { on, isRemote, platform }) {
+  const opts = isRemote ? { on, timeout: 15000 } : { timeout: 15000 };
+  if (!isRemote) {
+    return exec("find", buildFindArgs(dir, depth, days, platform === "macos" ? "bsd-remote" : "gnu"), opts);
+  }
+  const gnu = await exec("find", buildFindArgs(dir, depth, days, "gnu"), opts);
+  if (gnu.code === 0 || !printfUnsupported(gnu)) return gnu;
+  // Target find has no -printf: retry with the valid BSD form.
+  return exec("find", buildFindArgs(dir, depth, days, "bsd-remote"), opts);
+}
+
+async function scanDirs(exec, dirs, { maxDepth, days, on = null, homeDir, appHomeDir, scanHomeDir = null, platform = "linux", tmpDirs = null }) {
+  const results = [];
+  const isRemote = on != null;
+  for (const rawDir of dirs) {
+    if (!rawDir) continue;
+    // Windows drive paths: scan via THIS machine's PowerShell (never POSIX
+    // find) — and ONLY when the target IS this machine. A remote focus
+    // (on != null) has no local enumeration that could stand in for its drive
+    // path: running PowerShell here would report this box's files as the
+    // remote machine's, so an unsupported remote drive path is skipped (#4).
+    if (/^[A-Za-z]:[\\/]/.test(rawDir)) {
+      if (isRemote) continue;
+      const win = await scanDirsWindows(exec, [rawDir], { maxDepth, days, homeDir, appHomeDir });
+      for (const e of win) results.push(e);
+      continue;
+    }
+    // Normalize first: trailing slashes produce equivalent paths, and the
+    // root/home guards below must compare canonical forms. Use the TARGET
+    // machine's home when scanning remote, never the local one.
+    const dir = normalizePath(rawDir);
+    if (!dir || dir === "/" || dir.indexOf("\u0000") >= 0) continue;
+    // Reject '~' placeholders that were never expanded against the right host.
+    if (dir.indexOf(HOME_PLACEHOLDER) >= 0) continue;
+    // Never scan inside the app cache dir (originals/user files live there too).
+    if (appHomeDir && dir.indexOf(normalizePath(appHomeDir) + "/") === 0) continue;
+    // scanHomeDir actually drives depth: the home root itself is depth 1.
+    const depth = scanHomeDir != null && dir === normalizePath(scanHomeDir) ? 1 : maxDepth;
+    try {
+      const res = await runFind(exec, dir, depth, days, { on, isRemote, platform });
+      if (res.code !== 0) continue;
+      for (const line of res.stdout.split(/\r?\n/)) {
+        const entry = parseFindLine(line);
+        if (!entry || !IMAGE_EXT_RE.test(entry.path)) continue;
+        if (isExcludedAgentImage(entry.path, { homeDir, appHomeDir })) continue;
+        results.push(entry);
+      }
+    } catch (_) {
+      // A missing dir or unsupported find is not fatal; skip to next source.
+    }
+  }
+  // /tmp on local macOS also lives under /private/tmp (same files via the
+  // firmlink, but a BSD box may only expose one of the two). The extra scan
+  // runs only when tmpDirs is non-empty (callers pass null to suppress it).
+  if (!isRemote && platform === "macos" && Array.isArray(tmpDirs)) {
+    for (const alt of tmpDirs) {
+      const dir = normalizePath(alt);
+      if (appHomeDir && dir.indexOf(normalizePath(appHomeDir) + "/") === 0) continue;
+      try {
+        const res = await exec("find", buildFindArgs(dir, 2, days, "bsd-remote"), { timeout: 15000 });
+        if (res.code !== 0) continue;
+        for (const line of res.stdout.split(/\r?\n/)) {
+          const entry = parseFindLine(line);
+          if (!entry || !IMAGE_EXT_RE.test(entry.path)) continue;
+          if (isExcludedAgentImage(entry.path, { homeDir, appHomeDir })) continue;
+          results.push(entry);
+        }
+      } catch (_) { /* private tmp absent on this box: fine */ }
+    }
+  }
+  return results;
+}
+
+/** Base64-encode a string's UTF-8 bytes in pure QuickJS (no btoa/Buffer). */
+function utf8ToBase64(str) {
+  const bytes = [];
+  for (let i = 0; i < str.length; i++) {
+    let cp = str.charCodeAt(i);
+    if (cp < 0x80) bytes.push(cp);
+    else if (cp < 0x800) { bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)); }
+    else if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
+      const lo = str.charCodeAt(i + 1);
+      if (lo >= 0xdc00 && lo <= 0xdfff) {
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+        i++;
+        bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+      } else { bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
+    } else { bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
+  }
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i], b1 = bytes[i + 1], b2 = bytes[i + 2];
+    out += alphabet[b0 >> 2];
+    out += alphabet[((b0 & 3) << 4) | ((b1 == null ? 0 : b1) >> 4)];
+    out += b1 == null ? "=" : alphabet[((b1 & 15) << 2) | ((b2 == null ? 0 : b2) >> 6)];
+    out += b2 == null ? "=" : alphabet[b2 & 63];
+  }
+  return out;
+}
+
+/** PowerShell single-quote escaping (' -> '') for embedding inside a script. */
+function psQuote(s) {
+  // Escape only: callers wrap the result in single quotes themselves.
+  return String(s).replace(/'/g, "''");
+}
+
+/**
+ * Local Windows scan: one `powershell.exe -NoProfile -NonInteractive` call per
+ * directory, with the payload handed over as Base64 (no quoting games, UTF-8
+ * safe). Output is one tab-separated line per hit: mtime\tsize\tpath.
+ */
+export function buildWindowsScanCommand(dirs, days, maxDepth) {
+  // Every runtime value (dirs, days, depth) crosses as ONE Base64 block so no
+  // quoting or escaping rule of powershell.exe can be tripped; $env:TEMP and
+  // $env:USERPROFILE expand inside the host itself.
+  const payload = utf8ToBase64(JSON.stringify({ dirs, days, depth: maxDepth }));
+  return [
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;",
+    `$a=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(payload)}'));`,
+    "$o=@();",
+    "try{$o=$a|ConvertFrom-Json}catch{$o=$null};",
+    "if($null -eq $o){exit 0};",
+    "$ex=@('.system_generated','.user_uploaded','node_modules','.git','.cache','vendor','target');",
+    "$ext=@('.png','.jpg','.jpeg','.webp','.gif','.svg');",
+    "$cut=(Get-Date).AddDays(-[double]$o.days);",
+    "$roots=@($o.dirs)|ForEach-Object{ if($_ -eq '$env:TEMP' -and $env:TEMP){$env:TEMP}elseif($_ -like '\\$env:*'){''}else{$_} };",
+    "$roots=$roots|Where-Object{$_};",
+    "foreach($dir in $roots){",
+    "  if(-not (Test-Path -LiteralPath $dir)){continue};",
+    "  try{",
+    "    Get-ChildItem -LiteralPath $dir -Recurse -File -Depth ([int]$o.depth) -Force -ErrorAction SilentlyContinue|",
+    "      Where-Object{",
+    "        ($ex -notcontains $_.Directory.Parent.Name) -and",
+    "        ($ext -contains $_.Extension.ToLower()) -and",
+    "        ($_.LastWriteTime -ge $cut)",
+    "      }|ForEach-Object{",
+    "        '{0}\t{1}\t{2}' -f [Math]::Floor(($_.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds),$_.Length,$_.FullName",
+    "      };",
+    "  }catch{ }",
+    "}",
+  ].join("\n");
+}
+
+async function scanDirsWindows(exec, dirs, { maxDepth, days, homeDir, appHomeDir }) {
+  if (typeof exec !== "function") return [];
+  try {
+    const res = await exec("powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", buildWindowsScanCommand(dirs, days, maxDepth)],
+      { timeout: 20000 });
+    if (!res || res.code !== 0) return [];
+    const out = [];
+    for (const line of String(res.stdout || "").split(/\r?\n/)) {
+      const entry = parseFindLine(line);
+      if (!entry || !IMAGE_EXT_RE.test(entry.path)) continue;
+      if (isExcludedAgentImage(entry.path, { homeDir, appHomeDir })) continue;
+      out.push(entry);
+    }
+    return out;
+  } catch (_) { return []; }
+}
+
+/**
+ * Discover recent images from the focused terminal and agent scan directories.
+ * `deps`: { exec, hc, homeDir, appHomeDir, focusCtx, platform }
+ * platform: "linux" (default) | "macos" | "windows" — only affects LOCAL scans.
+ */
+export async function discoverRecentImages({ exec, hc, homeDir = "", appHomeDir = "", focusCtx = {}, platform = "linux" } = {}) {
+  const out = [];
+  const seen = new Set();
+  const machine = focusCtx.machine ?? null;
+  const isWindows = machine === null && platform === "windows";
+  const dedupeKey = (m, p) => `${m ?? "local"}|${/^[A-Za-z]:[\\/]/.test(p) ? p : normalizePath(p)}`;
+
+  const add = (entry) => {
+    if (!entry || !entry.pathOrUrl) return;
+    const key = dedupeKey(entry.machine ?? null, entry.pathOrUrl);
+    if (seen.has(key)) {
+      // Prefer terminal label when a path also came from a directory scan.
+      const existing = out.find((x) => dedupeKey(x.machine ?? null, x.pathOrUrl) === key);
+      if (existing && entry.source === "terminal" && existing.source !== "terminal") {
+        existing.source = "terminal";
+        if (entry.mtimeSec) existing.mtimeSec = entry.mtimeSec;
+      }
+      return;
+    }
+    seen.add(key);
+    out.push(entry);
+  };
+
+  // Source 1: focused terminal via `hc read <tid> --lines 150`.
+  if (focusCtx.terminal && typeof hc === "function") {
+    try {
+      const res = await hc(["read", focusCtx.terminal, "--lines", "150"]);
+      if (res.code === 0 && res.stdout) {
+        const refsHome = await resolveHomeFor(exec, machine, homeDir);
+        const refs = extractTerminalImageRefs(res.stdout, {
+          cwd: focusCtx.cwd, homeDir: refsHome ?? "", appHomeDir,
+        });
+        for (const ref of refs) {
+          add({
+            ...ref,
+            machine: machine,
+            source: "terminal",
+            mtimeSec: Math.floor(Date.now() / 1000),
+            bytes: 0,
+          });
+        }
+      }
+    } catch (_) { /* terminal gone: skip */ }
+  }
+
+  // Source 2: agent brain dirs + cwd + temp dir (platform-aware).
+  const home = homeDir || "";
+  const brains = isWindows
+    ? [
+        `${home}\\AppData\\Roaming\\antigravity-cli\\brain`,
+        `${home}\\AppData\\Roaming\\agy-cli\\brain`,
+      ]
+    : [
+        `${home}/.gemini/antigravity-cli/brain`,
+        `${home}/.agy-pro-home/.gemini/antigravity-cli/brain`,
+        `${home}/.agy-pro-jp-home/.gemini/antigravity-cli/brain`,
+      ].filter((p) => p.length > 6);
+  const localDirs = await scanDirs(exec, brains, { maxDepth: 3, days: 14, homeDir, appHomeDir, platform });
+  for (const e of localDirs) add({ ...e, kind: "file", pathOrUrl: e.path, machine: null, source: "agy" });
+
+  const remoteHome = machine ? await resolveHomeFor(exec, machine, null) : homeDir;
+  // Canonical cwd BEFORE the root/tmp guards: trailing slashes and lexical
+  // '.', '..' must not smuggle '/' or '/tmp/' past the skip rule.
+  const cwd = focusCtx.cwd
+    ? (/^[A-Za-z]:[\\/]/.test(focusCtx.cwd) ? focusCtx.cwd.replace(/\\/g, "/") : normalizePath(focusCtx.cwd))
+    : null;
+  const cwdIsRootish = cwd && (cwd === "/" || /^([A-Za-z]:\/)?$/.test(cwd));
+  if (cwd && !cwdIsRootish && cwd !== "/tmp") {
+    // scanHomeDir determines depth (1 at home itself, 3 elsewhere) inside
+    // scanDirs; pass the target machine's home, never the local one.
+    const cwdDirs = await scanDirs(exec, [cwd], {
+      maxDepth: 3, days: 7, on: machine, homeDir, appHomeDir,
+      scanHomeDir: remoteHome, platform, tmpDirs: [],
+    });
+    for (const e of cwdDirs) add({ ...e, kind: "file", pathOrUrl: e.path, machine, source: "cwd" });
+  }
+  if (isWindows) {
+    const tmpDirs = await scanDirsWindows(exec, [TEMP_PLACEHOLDER], { maxDepth: 2, days: 7, homeDir, appHomeDir });
+    for (const e of tmpDirs) add({ ...e, kind: "file", pathOrUrl: e.path, machine: null, source: "tmp" });
+  } else {
+    const tmpDirs = await scanDirs(exec, ["/tmp"], {
+      maxDepth: 2, days: 7, on: machine, homeDir, appHomeDir,
+      scanHomeDir: remoteHome, platform, tmpDirs: ["/tmp", "/private/tmp"],
+    });
+    for (const e of tmpDirs) add({ ...e, kind: "file", pathOrUrl: e.path, machine, source: "tmp" });
+  }
+
+  out.sort((a, b) => (b.mtimeSec || 0) - (a.mtimeSec || 0));
+  return out.slice(0, 40);
+}

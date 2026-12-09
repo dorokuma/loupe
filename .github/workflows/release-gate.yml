@@ -1,0 +1,185 @@
+name: Release Gate
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      pack:
+        description: "Also pack the four release assets"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  release-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run CI gate (syntax, JSON, QuickJS purity, docs, tests)
+        run: bash scripts/release-check.sh --ci
+
+      - name: Verify release tag
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          VERSION=$(cat VERSION)
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "tag $GITHUB_REF_NAME does not match VERSION v$VERSION: refusing to export release assets for the wrong version"
+            exit 1
+          fi
+          if [ "$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")" != "$(git rev-parse HEAD)" ]; then
+            echo "tag $GITHUB_REF_NAME does not point at this checkout's HEAD"
+            exit 1
+          fi
+          echo "tag $GITHUB_REF_NAME matches VERSION and points at HEAD"
+
+      - name: Pack release assets
+        if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.pack) }}
+        run: bash scripts/release-check.sh --out dist
+
+      - name: Upload release assets
+        if: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.pack) }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: ignore
+
+  windows-gate:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JS syntax
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path mods/loupe/*.js | ForEach-Object {
+            node --check $_.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Check install.ps1 PowerShell syntax
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path 'install.ps1').Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors -and $errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
+
+      - name: Run tests
+        shell: pwsh
+        run: |
+          $files = Get-ChildItem -Path tests/*.test.mjs | ForEach-Object { $_.FullName }
+          $env:NODE_OPTIONS = '--experimental-vm-modules'
+          node --test --test-reporter=spec @files
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Exercise install.ps1 in an isolated sandbox (Windows PowerShell 5.1)
+        # `shell: powershell` is the real Windows PowerShell 5.1 engine.
+        # `pwsh` is PowerShell 7 and would NOT prove the 5.1 File.Replace /
+        # StrictMode fixes the reviewer flagged.
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sb = Join-Path $env:TEMP 'loupe-ci-sb'
+          $sandboxHome = Join-Path $sb 'home'
+          if (Test-Path -LiteralPath $sb) { Remove-Item -LiteralPath $sb -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $sandboxHome | Out-Null
+          $env:HERDR_APP_HOME = $sandboxHome
+          $script = (Resolve-Path 'install.ps1').Path
+
+          # First install: '{}' layout (empty property set) + empty global keys.
+          $layoutDir = Join-Path $sandboxHome 'layouts'
+          New-Item -ItemType Directory -Force -Path $layoutDir | Out-Null
+          [IO.File]::WriteAllText((Join-Path $layoutDir 'Magpie.json'), '{}')
+          [IO.File]::WriteAllText((Join-Path $sandboxHome 'keys.json'), '{"global":{}}')
+          & $script
+          if ($LASTEXITCODE -ne 0) { throw "first install failed: $LASTEXITCODE" }
+          if (-not (Test-Path -LiteralPath (Join-Path $sandboxHome 'mods\loupe\mod.json'))) { throw 'first install did not publish the mod' }
+          $lf = [IO.File]::ReadAllText((Join-Path $layoutDir 'Magpie.json')) | ConvertFrom-Json
+          if (@($lf.link_handlers) -notcontains 'loupe') { throw 'first install did not add loupe to layout link_handlers' }
+          $kf = [IO.File]::ReadAllText((Join-Path $sandboxHome 'keys.json')) | ConvertFrom-Json
+          if ($kf.global.'ctrl-shift-i' -ne 'layout.toggle:loupe') { throw 'first install did not write the managed key' }
+          $mf = [IO.File]::ReadAllText((Join-Path $sandboxHome 'data\loupe\install-manifest.json')) | ConvertFrom-Json
+          if ([int]$mf.version -ne 3 -or $mf.mod -ne 'loupe') { throw 'first install wrote a bad manifest' }
+
+          # Reinstall over existing config/keys: the 5.1 File.Replace $null bug
+          # used to throw here; raw-byte snapshots must restore faithfully.
+          # Before it, replace the empty layout with a REAL container ('sheet'
+          # holding a 'panel' block): '{}' has no container, so the first
+          # install inserted no managed block and the uninstall could skip the
+          # block removal entirely without failing this gate.
+          $sheetLayout = '{"version":1,"root":{"id":"sheet","type":"container","children":[{"id":"panel","type":"block","children":[]}]}}'
+          [IO.File]::WriteAllText((Join-Path $layoutDir 'Magpie.json'), $sheetLayout)
+          & $script
+          if ($LASTEXITCODE -ne 0) { throw "reinstall failed: $LASTEXITCODE" }
+          $mf2 = [IO.File]::ReadAllText((Join-Path $sandboxHome 'data\loupe\install-manifest.json')) | ConvertFrom-Json
+          if ([int]$mf2.version -ne 3 -or $mf2.mod -ne 'loupe') { throw 'reinstall wrote a bad manifest' }
+          # The managed block must now be IN the layout (right after the panel)
+          # and 'loupe' must be back in link_handlers: that is the state the
+          # uninstall below has to clean up.
+          $layoutAfterReinstall = [IO.File]::ReadAllText((Join-Path $layoutDir 'Magpie.json')) | ConvertFrom-Json
+          if (@($layoutAfterReinstall.link_handlers) -notcontains 'loupe') { throw 'reinstall did not add loupe to layout link_handlers' }
+          if ($null -eq $mf2.blocks -or @($mf2.blocks).Count -ne 1) { throw 'reinstall did not record exactly one managed block' }
+          $sheetKids = @($layoutAfterReinstall.root.children)
+          if ($sheetKids.Count -ne 2) { throw "reinstall did not insert the managed block into the sheet container (children: $($sheetKids.Count))" }
+          if ($sheetKids[0].id -ne 'panel' -or $sheetKids[1].id -ne 'loupe') { throw 'the managed block was not inserted right after the panel' }
+
+          # Uninstall after the user deleted the managed shortcut (last key).
+          $keysPath = Join-Path $sandboxHome 'keys.json'
+          $kb = [IO.File]::ReadAllText($keysPath) | ConvertFrom-Json
+          if ($null -ne $kb.global.PSObject.Properties['ctrl-shift-i']) {
+            $kb.global.PSObject.Properties.Remove('ctrl-shift-i')
+          }
+          [IO.File]::WriteAllText($keysPath, ($kb | ConvertTo-Json -Depth 40))
+          & $script -Uninstall
+          if ($LASTEXITCODE -ne 0) { throw "uninstall failed: $LASTEXITCODE" }
+          if (Test-Path -LiteralPath (Join-Path $sandboxHome 'mods\loupe')) { throw 'uninstall left the mod directory behind' }
+          $kAfter = [IO.File]::ReadAllText($keysPath) | ConvertFrom-Json
+          if ($null -ne $kAfter.global.PSObject.Properties['ctrl-shift-i']) { throw 'uninstall left the managed key behind' }
+
+          # The shortcut above was already deleted BEFORE the uninstall, so its
+          # absence proves nothing about the managed layout/manifest. Check the
+          # layout and the manifest explicitly: the managed block must be gone,
+          # 'loupe' must be out of link_handlers, and the manifest file must not
+          # exist any more.
+          $layoutPath = Join-Path $layoutDir 'Magpie.json'
+          $layoutText = [IO.File]::ReadAllText($layoutPath)
+          if ($layoutText -match '"id"\s*:\s*"loupe"') { throw 'uninstall left the managed loupe block in the layout' }
+          $lfAfter = $layoutText | ConvertFrom-Json
+          if (@($lfAfter.link_handlers) -contains 'loupe') { throw 'uninstall left loupe in the layout link_handlers' }
+          if (Test-Path -LiteralPath (Join-Path $sandboxHome 'data\loupe\install-manifest.json')) { throw 'uninstall left the install manifest behind' }
+
+          # No .loupe-stage-* / old-dir residue anywhere under the sandbox.
+          $residue = Get-ChildItem -LiteralPath (Join-Path $sandboxHome 'mods') -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like '.loupe-*' }
+          if ($residue) { throw "leftover staging dirs: $($residue.Name -join ', ')" }
+          Write-Output 'install.ps1 first/reinstall/uninstall sandbox checks passed (Windows PowerShell 5.1)'

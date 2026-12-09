@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" fill="none">
+  <defs>
+    <linearGradient id="bgD" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0c0e12"/>
+      <stop offset="0.5" stop-color="#101319"/>
+      <stop offset="1" stop-color="#0a0c10"/>
+    </linearGradient>
+    <radialGradient id="glowD" cx="0.16" cy="0.5" r="0.55">
+      <stop offset="0" stop-color="#e8a94c" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#e8a94c" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ruleD" x1="0" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#e8a94c" stop-opacity="0"/>
+      <stop offset="0.15" stop-color="#e8a94c" stop-opacity="0.85"/>
+      <stop offset="0.85" stop-color="#7fb2e6" stop-opacity="0.75"/>
+      <stop offset="1" stop-color="#7fb2e6" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="wordD" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f6f8fb"/>
+      <stop offset="1" stop-color="#c6cfdb"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="320" fill="url(#bgD)"/>
+  <rect width="1200" height="320" fill="url(#glowD)"/>
+  <!-- optical scale ruler -->
+  <g stroke="#2a3038" stroke-width="1">
+    <path d="M0 296 H1200"/>
+  </g>
+  <g stroke="#3a424c" stroke-width="1">
+    <path d="M80 296 V306"/><path d="M240 296 V304"/><path d="M400 296 V306"/>
+    <path d="M560 296 V304"/><path d="M720 296 V306"/><path d="M880 296 V304"/>
+    <path d="M1040 296 V306"/><path d="M1120 296 V304"/>
+  </g>
+  <rect x="0" y="0" width="1200" height="3" fill="url(#ruleD)"/>
+  <!-- loupe glyph -->
+  <g transform="translate(96 92)">
+    <circle cx="42" cy="42" r="40" stroke="#e8a94c" stroke-width="3.4" stroke-opacity="0.9"/>
+    <circle cx="42" cy="42" r="30" stroke="#e8a94c" stroke-width="1.2" stroke-opacity="0.4"/>
+    <path d="M70 70 L104 104" stroke="#c6cfdb" stroke-width="6" stroke-linecap="round" stroke-opacity="0.85"/>
+    <g stroke="#e8a94c" stroke-width="1.6" stroke-linecap="round" stroke-opacity="0.75">
+      <path d="M42 24 V30"/><path d="M42 54 V60"/><path d="M24 42 H30"/><path d="M54 42 H60"/>
+    </g>
+    <circle cx="42" cy="42" r="3" fill="#f5c66a"/>
+  </g>
+  <!-- wordmark -->
+  <text x="248" y="150" font-family="'Iowan Old Style','Palatino Linotype',Georgia,serif" font-size="86" letter-spacing="2" fill="url(#wordD)">Loupe</text>
+  <text x="252" y="196" font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif" font-size="20" letter-spacing="0.4" fill="#8b95a3">A native optical lightbox for agent-generated images in Herdr.</text>
+  <!-- right-side fine tick cluster -->
+  <g stroke="#7fb2e6" stroke-width="1" stroke-opacity="0.5">
+    <path d="M980 120 V132"/><path d="M1000 116 V136"/><path d="M1020 120 V132"/>
+    <path d="M1040 112 V140"/><path d="M1060 120 V132"/><path d="M1080 116 V136"/><path d="M1100 120 V132"/>
+  </g>
+  <text x="978" y="164" font-family="'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" fill="#5c6674">f/1.4 · 1024×768 · 100%</text>
+</svg>

@@ -1,1 +1,20 @@
+# Build / dev artifacts
+mods/*/gpui-kit.d.ts
+mods/*/jsconfig.json
+herdr.d.ts
+
+# Local scratch
 *.bak*
+*.error
+*.reset-*
+*.old-*
+*.loupetmp-*
+.tmp-loupe-*
+
+# OS noise
+.DS_Store
+Thumbs.db
+
+# Local cache / data
+data/
+.agents/notes/
