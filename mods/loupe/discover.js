@@ -291,19 +291,27 @@ export function buildFindArgs(dir, maxDepth, days, style = "gnu") {
 }
 
 /**
+ * A STANDALONE `-printf` option token: delimited by start-of-line, whitespace
+ * or a quote on the left and by whitespace, a quote, or punctuation on the
+ * right. A path segment such as `/work/-printf-invalid` is neither (it has '/'
+ * before and '-' after), so it can never be read as an option rejection (#7).
+ */
+const PRINTF_OPTION_TOKEN = /(?:^|[\s'"`(])-printf(?:['"`])?(?=$|[\s:.,;)]|['"`])/im;
+/** Rejection wording that appears next to a rejected option in find diagnostics. */
+const PRINTF_REJECTION = /unknown|invalid|illegal|unrecognized|unexpected|bad option|not supported|unsupported|no such predicate/i;
+
+/**
  * True ONLY when the target's find explicitly rejects `-printf` (GNU-only).
  * A plain `No such file or directory`, permission error, or any unrelated
  * failure must NOT trigger a BSD retry: that would run `find` twice and could
- * double-report or mask the real error. Match the option name in the same
- * diagnostic as the rejection wording (#8).
+ * double-report or mask the real error. Requiring a STANDALONE `-printf` token
+ * keeps a missing directory like `/work/-printf-invalid` (whose path merely
+ * contains the letters) on the single-scan path (#7).
  */
 function printfUnsupported(res) {
   if (!res || res.code === 0) return false;
   const err = String(res.stderr || "");
-  return /unknown predicate[^\n]*-printf/i.test(err)
-    || /illegal option[^\n]*printf/i.test(err)
-    || /invalid predicate[^\n]*-printf/i.test(err)
-    || /-printf[^\n]*(?:not supported|unsupported|unknown|invalid|illegal)/i.test(err);
+  return PRINTF_OPTION_TOKEN.test(err) && PRINTF_REJECTION.test(err);
 }
 
 /**

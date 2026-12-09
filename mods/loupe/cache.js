@@ -120,6 +120,14 @@ function timeoutFor(deadlineMs, capMs) {
 function budgetSpent(deadlineMs) {
   return remainingMs(deadlineMs) <= 0;
 }
+/** True only for a genuinely absent path: the ONE error that means "empty". */
+function isMissingDirError(e) {
+  return !!e && (e.code === "ENOENT" || /ENOENT|no such file or directory/i.test(String(e.message)));
+}
+/** Message of a thrown value, for a stable error prefix. */
+function errText(e) {
+  return e && e.message ? String(e.message) : String(e);
+}
 
 let TMP_SEQ = 0;
 /**
@@ -236,8 +244,14 @@ async function readIndex(fs, indexPath) {
   return { entries: [], rawText: raw };
 }
 
-/** LRU eviction, deadline-aware. Only successful unlinks decrement the quota. */
-async function evictLocked(fs, ctx, index, protect, expected) {
+/**
+ * LRU eviction, deadline-aware. Only successful unlinks decrement the quota.
+ * `mustFinish` is for the quota close-out INSIDE a commit that already
+ * published: the deadline may have crossed during that publish, but the caller
+ * cannot return success while leaving the cache over quota (a 61st file would
+ * survive the transaction).
+ */
+async function evictLocked(fs, ctx, index, protect, expected, mustFinish = false) {
   let count = index.entries.length;
   let total = index.entries.reduce((s, e) => s + (e.bytes || 0), 0);
   const protectedSet = new Set(protect);
@@ -247,7 +261,7 @@ async function evictLocked(fs, ctx, index, protect, expected) {
   let snapshot = expected;
   for (const e of cands) {
     if (count <= MAX_CACHE_FILES && total <= MAX_CACHE_TOTAL_BYTES) break;
-    if (ctx.spent()) break;
+    if (!mustFinish && ctx.spent()) break;
     try { await fs.unlink(`${ctx.dir}/${e.cacheFile}`); } catch (_) { continue; }
     total -= e.bytes || 0;
     count--;
@@ -305,6 +319,11 @@ async function commitIndex(deps, staged, target, deadlineMs) {
       // abort with the old index and no formal copy left behind (#8).
       if (ctx.spent()) throw new Error("image transfer budget exhausted");
       try { await fs2.writeFile(dest, bytes); } catch (e) {
+        // A brand-new formal copy can exist as a PARTIAL write (disk full,
+        // quota, I/O error). It has no index entry and no quota record, so
+        // withdraw it before throwing. An OVERWRITE of a pre-existing copy is
+        // left alone: that copy is still the valid, versioned one (#4).
+        if (!destExisted) { try { await fs2.unlink(dest); } catch (_) { /* absent / best effort */ } }
         throw new Error("publish write failed: " + (e && e.message ? e.message : String(e)));
       }
       published = true;
@@ -340,7 +359,11 @@ async function commitIndex(deps, staged, target, deadlineMs) {
       }
       throw new Error("index commit failed: " + (e && e.message ? e.message : String(e)));
     }
-    await evictLocked(fs2, ctx, index, [name], expected);
+    // Quota close-out of THIS transaction: mustFinish, because the entry is
+    // already published — returning success while a deadline crossed during
+    // the index write blocks eviction would leave the cache over the limit
+    // (61 files, a 61st index entry) (#3).
+    await evictLocked(fs2, ctx, index, [name], expected, true);
     return { cacheFile: name, meta };
   }, deadlineMs);
 }
@@ -856,7 +879,15 @@ export function clearAllCache(deps, deadlineMs = null) {
       const index = await readIndex(fs2, ctx.indexPath);
       let expected = index.rawText;
       let names;
-      try { names = await fs2.readdir(ctx.dir); } catch (_) { names = []; }
+      // A FAILED enumeration is not an empty directory: treating it as one
+      // would commit an empty index and drop the accounting (and quota) for
+      // copies we could not even see. Only ENOENT really means "nothing there";
+      // anything else keeps the current snapshot and reports the error (#5).
+      try { names = await fs2.readdir(ctx.dir); }
+      catch (e) {
+        if (!isMissingDirError(e)) throw new Error("cache enumeration failed: " + errText(e));
+        names = [];
+      }
       for (const name of names) {
         if (!isGeneratedCacheName(name)) continue;
         if (ctx.spent()) break;
@@ -866,8 +897,15 @@ export function clearAllCache(deps, deadlineMs = null) {
       }
       // After clearing, drop index entries whose file is gone (covers residue
       // that survived a failed unlink earlier and entries never re-checked).
+      // A failed re-read must NOT become "nothing is left": that would drop
+      // still-present residue from the index. Keep the last committed snapshot
+      // and surface the error instead (#5).
       let after;
-      try { after = new Set(await fs2.readdir(ctx.dir)); } catch (_) { after = new Set(); }
+      try { after = new Set(await fs2.readdir(ctx.dir)); }
+      catch (e) {
+        if (!isMissingDirError(e)) throw new Error("cache enumeration failed: " + errText(e));
+        after = new Set();
+      }
       const remaining = index.entries.filter((e) => after.has(e.cacheFile));
       const out = { entries: remaining };
       await ctx.save(out, expected);

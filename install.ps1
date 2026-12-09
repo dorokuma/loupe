@@ -217,21 +217,37 @@
   $Tmp = $null
   $Stage = $null
   $OldModBackup = $null
-  # rel -> { Existed=[bool], Bytes=[byte[]|null] }. Snapshot the ORIGINAL BYTES
-  # (not text): BOM, encoding and newline style are preserved byte-for-byte on
-  # restore. $DoneSteps is the publish journal, appended as each mutation
-  # COMMITS, and undone in strict reverse order.
+  # On-disk copy of the ORIGINAL config bytes, kept until the transaction (or a
+  # full rollback) succeeds. An in-memory snapshot dies with the process: if the
+  # manifest write fails on a full disk, restoring from RAM can fail the same
+  # way and the original bytes would be gone. This directory is the recovery
+  # source and is only removed once the live tree is confirmed good.
+  $BackupDir = Join-Path (Join-Path $HerdrHome 'mods') ".$ModName-backup-$([Guid]::NewGuid().ToString('N'))"
+  $KeepBackup = $false
+  # rel -> { Existed=[bool], Bytes=[byte[]|null], BackupPath=[string|null] }.
+  # Snapshot the ORIGINAL BYTES (not text): BOM, encoding and newline style are
+  # preserved byte-for-byte on restore. $DoneSteps is the publish journal,
+  # appended as each mutation COMMITS, and undone in strict reverse order.
   $FileBackups = @{}
   $DoneSteps = @()
 
   function Backup-Config($Rel) {
     if ($FileBackups.ContainsKey($Rel)) { return }
     $p = Join-Path $HerdrHome $Rel
+    # Same shape as the live tree, under the persistent backup directory.
+    $bak = Join-Path $BackupDir $Rel
+    $bakDir = Split-Path -Parent $bak
+    if (-not (Test-Path -LiteralPath $bakDir)) { New-Item -ItemType Directory -Force -Path $bakDir | Out-Null }
     if (Test-Path -LiteralPath $p) {
-      # ReadAllBytes keeps BOM / original encoding / newline bytes intact.
-      $FileBackups[$Rel] = [PSCustomObject]@{ Existed = $true; Bytes = [IO.File]::ReadAllBytes($p) }
+      # ReadAllBytes keeps BOM / original encoding / newline bytes intact; the
+      # SAME bytes are written to disk so a failed rollback can still recover.
+      $bytes = [IO.File]::ReadAllBytes($p)
+      [IO.File]::WriteAllBytes($bak, $bytes)
+      $FileBackups[$Rel] = [PSCustomObject]@{ Existed = $true; Bytes = $bytes; BackupPath = $bak }
     } else {
-      $FileBackups[$Rel] = [PSCustomObject]@{ Existed = $false; Bytes = $null }
+      # Absent before the transaction: a marker file records that fact.
+      [IO.File]::WriteAllBytes("$bak.absent", [byte[]]@())
+      $FileBackups[$Rel] = [PSCustomObject]@{ Existed = $false; Bytes = $null; BackupPath = $null }
     }
   }
 
@@ -240,6 +256,9 @@
   # first `Move-Item` never reaches a restore that could delete the old mod
   # still sitting at the destination.
   function Restore-Transaction {
+    # $true only when EVERY recorded step was undone; a failed step leaves the
+    # on-disk backup directory in place for manual recovery.
+    $ok = $true
     for ($i = $DoneSteps.Count - 1; $i -ge 0; $i--) {
       $step = $DoneSteps[$i]
       try {
@@ -261,8 +280,13 @@
           'wrote-keys'    { Restore-ConfigBytes 'keys.json' }
           'wrote-manifest'{ Restore-ConfigBytes $ManifestRel }
         }
-      } catch { Write-Output "warning: could not undo '$step' during rollback: $($_.Exception.Message)" }
+      } catch {
+        $ok = $false
+        # Warning stream (not output) so the returned flag stays a clean bool.
+        Write-Warning "could not undo '$step' during rollback: $($_.Exception.Message)"
+      }
     }
+    return $ok
   }
 
   # Restore one config from its captured byte snapshot. Only called for files
@@ -538,8 +562,25 @@
         Remove-Item -LiteralPath $OldModBackup -Recurse -Force -ErrorAction SilentlyContinue
         $OldModBackup = $null
       }
+      # Transaction committed: the original config bytes are no longer needed.
+      if (Test-Path -LiteralPath $BackupDir) { Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue }
+      $BackupDir = $null
     } catch {
-      Restore-Transaction
+      $restoreOk = Restore-Transaction
+      if ($restoreOk) {
+        # Every mutation was undone, so the live tree matches its pre-transaction
+        # state and the on-disk copy of the old config bytes can go.
+        if (Test-Path -LiteralPath $BackupDir) { Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue }
+        $BackupDir = $null
+      } else {
+        # Keep the ORIGINAL config bytes on disk and report where they are: an
+        # in-memory snapshot dies with this process.
+        $KeepBackup = $true
+        [Console]::Error.WriteLine("install.ps1: rollback FAILED. Original config bytes were KEPT for manual recovery at: $BackupDir")
+        if ($null -ne $OldModBackup -and (Test-Path -LiteralPath $OldModBackup)) {
+          [Console]::Error.WriteLine("install.ps1: the previous mod directory was KEPT at: $OldModBackup")
+        }
+      }
       throw
     }
 
@@ -559,6 +600,11 @@
     }
     if ($null -ne $Tmp -and (Test-Path -LiteralPath $Tmp)) {
       Remove-Item -LiteralPath $Tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    # A kept backup directory is the ONLY copy of the original config bytes:
+    # never reap it when the rollback did not fully succeed.
+    if (-not $KeepBackup -and $null -ne $BackupDir -and (Test-Path -LiteralPath $BackupDir)) {
+      Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
 

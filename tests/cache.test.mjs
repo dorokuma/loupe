@@ -343,6 +343,63 @@ test("clearAllCache: failed unlink keeps that entry in index (no residue escape)
   assert.ok(!idx.entries.some((e) => e.cacheFile === n2), "successfully deleted entry removed");
 });
 
+test("clearAllCache: a failed directory read never commits an empty index (#5)", async () => {
+  const { clearAllCache } = await loadCache();
+  const n1 = "abcdef123456-aaa.png", n2 = "abcdef123456-bbb.png";
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const seeded = JSON.stringify({ entries: [
+    { cacheFile: n1, bytes: 1, lastAccessedAt: 1 }, { cacheFile: n2, bytes: 2, lastAccessedAt: 2 },
+  ] });
+  const seedStore = () => ({ [idxPath]: seeded, [`${APP}/data/loupe/${n1}`]: PNG, [`${APP}/data/loupe/${n2}`]: PNG });
+
+  // Case 1: the FIRST readdir fails -> the error propagates and the existing
+  // snapshot is untouched (previously it was read as "empty directory").
+  {
+    const { fs, store } = memFs(seedStore());
+    const realReaddir = fs.readdir;
+    let calls = 0;
+    fs.readdir = async (p2) => {
+      calls++;
+      if (calls === 1) { const e = new Error("EIO readdir failed"); e.code = "EIO"; throw e; }
+      return realReaddir(p2);
+    };
+    await assert.rejects(
+      clearAllCache({ exec: execStub(fs), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+      /cache enumeration failed/,
+    );
+    assert.equal(store.get(idxPath), seeded, "index untouched — no empty-index commit");
+    assert.ok(store.has(`${APP}/data/loupe/${n1}`), "nothing was deleted on a failed enumeration");
+  }
+
+  // Case 2: n1 cannot be unlinked, n2 can, then the FINAL readdir fails. The
+  // still-present n1 must stay in the index (it was emptied before the fix).
+  {
+    const { fs, store } = memFs(seedStore());
+    fs.setFailUnlink(`${APP}/data/loupe/${n1}`);
+    const realReaddir = fs.readdir;
+    let calls = 0;
+    fs.readdir = async (p2) => {
+      calls++;
+      if (calls === 2) { const e = new Error("EIO readdir failed"); e.code = "EIO"; throw e; }
+      return realReaddir(p2);
+    };
+    await assert.rejects(
+      clearAllCache({ exec: execStub(fs), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+      /cache enumeration failed/,
+    );
+    assert.ok(store.has(`${APP}/data/loupe/${n1}`), "undeleted residue still on disk");
+    const idx = JSON.parse(store.get(idxPath));
+    assert.ok(idx.entries.some((e) => e.cacheFile === n1), "undeleted residue is still accounted for in the index");
+  }
+
+  // ENOENT really is "nothing there": still a clean, empty result.
+  {
+    const { fs } = memFs();
+    fs.readdir = async (p2) => { const e = new Error("ENOENT " + p2); e.code = "ENOENT"; throw e; };
+    assert.equal(await clearAllCache({ exec: execStub(fs), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }), 0);
+  }
+});
+
 test("malicious index via evictIfNeeded: traversal entry is never deleted", async () => {
   const { evictIfNeeded, MAX_CACHE_FILES, makeCacheFileName } = await loadCache();
   const names = Array.from({ length: MAX_CACHE_FILES + 5 }, (_, i) =>
@@ -400,6 +457,49 @@ test("host writeTextFile: consecutive commits + multi-save eviction chain expect
   const idx = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
   assert.equal(Object.prototype.hasOwnProperty.call(idx, "rawText"), false, "rawText never leaks into index.json");
   assert.ok(idx.entries.length <= MAX_CACHE_FILES, "eviction kept the cache at capacity");
+});
+
+test("61st commit that crosses the deadline in the index write still finishes the quota eviction (#3)", async () => {
+  const { cacheImageSource, MAX_CACHE_FILES, makeCacheFileName } = await loadCache();
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const names = Array.from({ length: MAX_CACHE_FILES }, (_, i) =>
+    makeCacheFileName({ kind: "file", machine: null, pathOrUrl: `/tmp/full${i}.png`, mtimeSec: i, size: 1 }));
+  const entries = names.map((cacheFile, i) => ({ cacheFile, bytes: 1, lastAccessedAt: 1000 + i }));
+  const initial = { [idxPath]: JSON.stringify({ entries }) };
+  for (const n of names) initial[`${APP}/data/loupe/${n}`] = PNG;
+  initial["/tmp/61st.png"] = PNG;
+  const { fs, store } = memFs(initial);
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  const deadline = Date.now() + 1000;
+  let now = Date.now();
+  const realWriteTextFile = fs.writeTextFile;
+  let saves = 0;
+  fs.writeTextFile = async (p2, text, expected) => {
+    const res = await realWriteTextFile(p2, text, expected);
+    // The HOST write of the 61st entry crosses the deadline. Before the fix the
+    // eviction loop then saw a spent budget, skipped the eviction and still
+    // returned success with 61 files / 61 entries.
+    if (p2 === idxPath && ++saves === 1) now = deadline + 1;
+    return res;
+  };
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mod = (await loadModule("cache.js", ctx, {})).namespace;
+  const item = await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/61st.png" },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }, deadline);
+  assert.equal(typeof item.cacheFile, "string", "the call still returned a normal result");
+  const idx = JSON.parse(store.get(idxPath));
+  assert.ok(idx.entries.length <= mod.MAX_CACHE_FILES,
+    `index length ${idx.entries.length} stays <= ${mod.MAX_CACHE_FILES}`);
+  assert.ok(saves >= 2, "the quota close-out save happened after the deadline crossing");
+  assert.ok(idx.entries.some((e) => e.cacheFile === item.cacheFile), "the new entry is indexed");
+  const cacheDir = `${APP}/data/loupe`;
+  const disk = [...store.keys()].filter((k) => k.startsWith(cacheDir + "/") && /^[0-9a-f]{12}-/.test(k.slice(cacheDir.length + 1)));
+  assert.ok(disk.length <= mod.MAX_CACHE_FILES, `disk copy count ${disk.length} stays <= ${mod.MAX_CACHE_FILES}`);
 });
 
 test("eviction removes OLDEST lastAccessedAt first and only decrements on successful unlink", async () => {
@@ -516,6 +616,63 @@ test("budget expires AFTER the formal copy write: new copy withdrawn, old index 
   );
   assert.equal(store.has(dest), false, "the not-yet-accounted new copy was withdrawn");
   assert.equal(store.get(idxPath), oldIndex, "old index.json left intact");
+});
+
+test("publish write failure withdraws a NEW partial copy and keeps a pre-existing one (#4)", async () => {
+  const { cacheImageSource, makeCacheFileName } = await loadCache();
+  const src = "/tmp/partial.png";
+  const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const stageExec = (fs, store) => execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+
+  // Case 1: brand-new destination. A partial write (disk full) lands a few
+  // bytes and then throws: that fragment has no index entry, so it must go.
+  {
+    const { fs, store } = memFs({ [src]: PNG });
+    store.set(src, PNG);
+    const exec = stageExec(fs, store);
+    const realWrite = fs.writeFile;
+    fs.writeFile = async (p2, c) => {
+      if (p2 === dest) { store.set(p2, PNG.slice(0, 4)); throw new Error("ENOSPC: no space left on device"); }
+      return realWrite(p2, c);
+    };
+    await assert.rejects(
+      cacheImageSource({ kind: "file", pathOrUrl: src }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+      /publish write failed/,
+    );
+    assert.equal(store.has(dest), false, "the partially written NEW copy was withdrawn");
+    assert.equal(store.has(idxPath), false, "no index was written for the failed publish");
+    assert.equal([...store.keys()].some((k) => k.includes(".tmp-loupe-")), false, "no staged temp residue");
+  }
+
+  // Case 2: destination already exists (a corrupt prior copy being replaced).
+  // The pre-existing file must NOT be deleted on a failed write.
+  {
+    const corrupt = Buffer.from("<html>corrupt</html>");
+    const { fs, store } = memFs({
+      [src]: PNG,
+      [dest]: corrupt,
+      [idxPath]: JSON.stringify({ entries: [{ cacheFile, bytes: corrupt.length, lastAccessedAt: 1 }] }),
+    });
+    const exec = stageExec(fs, store);
+    const realWrite = fs.writeFile;
+    fs.writeFile = async (p2, c) => {
+      if (p2 === dest) throw new Error("ENOSPC: no space left on device");
+      return realWrite(p2, c);
+    };
+    await assert.rejects(
+      cacheImageSource({ kind: "file", pathOrUrl: src }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+      /publish write failed/,
+    );
+    assert.ok(store.has(dest), "the pre-existing destination was NOT deleted");
+    assert.equal(String(store.get(dest)), String(corrupt), "its bytes are untouched");
+    assert.equal(fs.unlinkCalls.includes(dest), false, "no unlink of a pre-existing destination");
+  }
 });
 
 test("late SOF JPEG (>32 KiB EXIF) caches successfully through the production entry", async () => {

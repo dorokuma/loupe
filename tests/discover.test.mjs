@@ -271,29 +271,84 @@ test("remote scans try GNU -printf first, fall back to BSD on -printf unsupporte
 test("BSD find: production argv ({} + -f) is used and returns image paths (pure mock, no GNU stat)", async () => {
   const imgPath = "/remote/bsd/pic.png";
   const calls = [];
-  await discoverRecentImages({
+  // RECORD ONLY inside the mock: an assertion thrown here would be swallowed by
+  // the scanner's own catch (discover.js), so the test could pass with zero
+  // images. Every argv/result assertion runs AFTER the call returns (#6).
+  const items = await discoverRecentImages({
     exec: async (cmd, args, opts) => {
       if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
       if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
       calls.push({ args: plain(args), bsd: args.includes("-exec"), gnu: args.includes("-printf"), on: opts?.on || null });
       if (args.includes("-printf")) return { code: 1, stdout: "", stderr: "find: unknown predicate '-printf'" };
-      // The BSD branch must use `-exec stat -f ... {} +` (BSD stat has no -c).
-      assert.ok(args.includes("-exec"), "BSD fallback uses -exec");
-      assert.ok(args.includes("stat"), "BSD fallback invokes stat");
-      assert.ok(args.includes("-f"), "BSD stat uses -f, not GNU -c");
-      assert.ok(!args.includes("-c"), "never passes GNU stat -c to BSD");
-      assert.ok(args.includes("{}"), "{} filename placeholder present");
-      assert.equal(args[args.length - 1], "+", "batched with +");
-      assert.ok(args.indexOf("{}") < args.indexOf("+"), "{} precedes +");
       return { code: 0, stdout: `1700000000\t12345\t${imgPath}`, stderr: "" };
     },
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
     homeDir: "/nonexistent", appHomeDir: "/nonexistent-app", platform: "linux",
     focusCtx: { terminal: null, machine: "vps/bsd", cwd: "/remote/bsd" },
   });
-  assert.ok(calls.some((c) => c.bsd), "BSD fallback was actually used");
-  const bsd = calls.find((c) => c.bsd);
-  assert.equal(bsd.on, "vps/bsd", "BSD fallback stays on the remote machine");
+  const bsdCalls = calls.filter((c) => c.bsd);
+  assert.ok(bsdCalls.length > 0, "BSD fallback was actually used");
+  for (const c of bsdCalls) {
+    // The BSD branch must use `-exec stat -f ... {} +` (BSD stat has no -c).
+    assert.ok(c.args.includes("-exec"), "BSD fallback uses -exec");
+    assert.ok(c.args.includes("stat"), "BSD fallback invokes stat");
+    assert.ok(c.args.includes("-f"), "BSD stat uses -f, not GNU -c");
+    assert.ok(!c.args.includes("-c"), "never passes GNU stat -c to BSD");
+    assert.ok(c.args.includes("{}"), "{} filename placeholder present");
+    assert.equal(c.args[c.args.length - 1], "+", "batched with +");
+    assert.ok(c.args.indexOf("{}") < c.args.indexOf("+"), "{} precedes +");
+    assert.equal(c.on, "vps/bsd", "BSD fallback stays on the remote machine");
+  }
+  // The scan must actually RETURN the image: a silently-caught assertion above
+  // could otherwise hide a zero-image result.
+  assert.ok(items.length > 0, "the BSD scan returned at least one image");
+  const hit = items.find((x) => x.pathOrUrl === imgPath);
+  assert.ok(hit, "the BSD-reported image path is returned");
+  assert.equal(hit.machine, "vps/bsd", "returned image carries the remote machine");
+  assert.equal(hit.bytes, 12345, "size parsed from the BSD stat line");
+  assert.equal(hit.mtimeSec, 1700000000, "mtime parsed from the BSD stat line");
+});
+
+test("remote find: a missing directory NAMED -printf-invalid never triggers the BSD retry (#7)", async () => {
+  const dir = "/work/-printf-invalid";
+  const calls = [];
+  await discoverRecentImages({
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
+      if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
+      calls.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
+      // The path merely CONTAINS "-printf-invalid"; the option itself was fine.
+      if (args[0] === dir) return { code: 1, stdout: "", stderr: `find: '${dir}': No such file or directory` };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    homeDir: "/nonexistent", appHomeDir: "/nonexistent-app", platform: "linux",
+    focusCtx: { terminal: null, machine: "vps/diag", cwd: dir },
+  });
+  const hits = calls.filter((c) => c.dir === dir);
+  assert.equal(hits.length, 1, "exactly one find for the -printf-named directory (no BSD retry)");
+  assert.ok(hits[0].gnu && !hits[0].bsd, "only the GNU -printf attempt ran");
+  assert.equal(hits[0].on, "vps/diag", "the single attempt stayed on the remote machine");
+
+  // The opposite direction still works: a REAL option rejection retries once.
+  for (const stderr of ["find: -printf: unknown primary or operator", "find: illegal option -- -printf"]) {
+    const c2 = [];
+    await discoverRecentImages({
+      exec: async (cmd, args, opts) => {
+        if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
+        if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
+        c2.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
+        if (args.includes("-printf")) return { code: 1, stdout: "", stderr };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+      homeDir: "/nonexistent", appHomeDir: "/nonexistent-app", platform: "linux",
+      focusCtx: { terminal: null, machine: "vps/bsd2", cwd: "/proj" },
+    });
+    const proj = c2.filter((c) => c.dir === "/proj");
+    assert.equal(proj.length, 2, `a real -printf rejection still retries once: ${stderr}`);
+    assert.ok(proj[1].bsd, `BSD fallback issued for: ${stderr}`);
+  }
 });
 
 test("remote find: plain 'No such file or directory' does NOT retry BSD (exactly one exec)", async () => {

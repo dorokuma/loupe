@@ -151,6 +151,18 @@ jobs:
           $kAfter = [IO.File]::ReadAllText($keysPath) | ConvertFrom-Json
           if ($null -ne $kAfter.global.PSObject.Properties['ctrl-shift-i']) { throw 'uninstall left the managed key behind' }
 
+          # The shortcut above was already deleted BEFORE the uninstall, so its
+          # absence proves nothing about the managed layout/manifest. Check the
+          # layout and the manifest explicitly: the managed block must be gone,
+          # 'loupe' must be out of link_handlers, and the manifest file must not
+          # exist any more.
+          $layoutPath = Join-Path $layoutDir 'Magpie.json'
+          $layoutText = [IO.File]::ReadAllText($layoutPath)
+          if ($layoutText -match '"id"\s*:\s*"loupe"') { throw 'uninstall left the managed loupe block in the layout' }
+          $lfAfter = $layoutText | ConvertFrom-Json
+          if (@($lfAfter.link_handlers) -contains 'loupe') { throw 'uninstall left loupe in the layout link_handlers' }
+          if (Test-Path -LiteralPath (Join-Path $sandboxHome 'data\loupe\install-manifest.json')) { throw 'uninstall left the install manifest behind' }
+
           # No .loupe-stage-* / old-dir residue anywhere under the sandbox.
           $residue = Get-ChildItem -LiteralPath (Join-Path $sandboxHome 'mods') -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -like '.loupe-*' }

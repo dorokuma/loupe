@@ -71,7 +71,9 @@ fi
 TMP_DIR=""
 # Every stage dir this script creates is recorded here so the EXIT trap can
 # reap it on ANY path: FIFO / invalid JSON / preflight failure / normal
-# rollback. IV_KEEP_STAGE=1 is the sole opt-out, for manual rollback recovery.
+# rollback. IV_KEEP_STAGE=1 is the sole opt-out, and it is held for the WHOLE
+# transaction window (set before run_transaction, released only by a confirmed
+# exit 0/1) so a signal cannot delete the only backup.
 # A Bash ARRAY keeps paths with spaces / glob metacharacters intact: quote
 # every expansion below (never `for d in $STAGE_DIRS`, which would split and
 # glob and could feed a wrong path to `rm -rf`).
@@ -82,7 +84,10 @@ cleanup_tmp() {
   for d in "${STAGE_DIRS[@]}"; do
     [ -z "$d" ] && continue
     if [ "${IV_KEEP_STAGE:-0}" = "1" ]; then
-      [ -d "$d" ] && echo "install.sh: kept stage for manual recovery: $d" >&2
+      # NEVER reap a stage that may hold the only copy of the old mod/config:
+      # the transaction was interrupted by a signal or its rollback did not
+      # confirm, so print where the backups are instead of deleting them.
+      [ -d "$d" ] && echo "install.sh: KEPT stage for manual recovery: $d (old mod/config backups: $d/backup)" >&2
     else
       rm -rf -- "$d"
     fi
@@ -161,22 +166,33 @@ fi
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
-# Handle a finished transaction by its exit status:
-#   0 = ok (caller continues)
-#   2 = publish failed and was rolled back cleanly -> normal cleanup, exit 1
-#   3 = ROLLBACK FAILED -> the stage holds the only backups; keep it, print the
-#       path (python already did), and preserve the outer exit code 3.
-#   *  = any other failure -> normal cleanup, exit 1
+# Handle a finished transaction by its exit status. The caller sets
+# IV_KEEP_STAGE=1 BEFORE starting the transaction, so a SIGINT/SIGTERM that
+# kills the python child mid-flight can never make the EXIT trap reap the stage
+# that holds the only backup. Only a CONFIRMED state releases it:
+#   0 = published -> IV_KEEP_STAGE=0, the caller finishes and cleans up
+#   1 = publish failed and was rolled back cleanly -> IV_KEEP_STAGE=0, exit 1
+#   3 = ROLLBACK FAILED -> the stage holds the only backups; keep it and
+#       preserve the outer exit code 3
+#   * = any other exit (crash, killed): the live state is unconfirmed, so keep
+#       the stage as well and exit 1
 tx_status() {
-  local rc=$?
+  local rc=$1
+  shift
   case "$rc" in
-    0) return 0 ;;
+    0)
+      IV_KEEP_STAGE=0
+      return 0 ;;
+    1)
+      # Rollback completed: the live tree is back to its pre-transaction state.
+      IV_KEEP_STAGE=0
+      echo "install.sh: $* (transaction exit $rc)" >&2
+      exit 1 ;;
     3)
-      IV_KEEP_STAGE=1
       echo "install.sh: transaction rollback FAILED (exit 3). Backup stage was KEPT for manual recovery." >&2
       exit 3 ;;
     *)
-      echo "install.sh: $* (transaction exit $rc)" >&2
+      echo "install.sh: $* (transaction exit $rc); live state unconfirmed, so the stage was KEPT for manual recovery." >&2
       exit 1 ;;
   esac
 }
@@ -197,6 +213,9 @@ journal = os.path.join(stage, "journal.json")
 backup_root = os.path.join(stage, "backup")
 steps_done = []
 inject = os.environ.get("LOUPE_TEST_FAIL_STEP", "")
+# Test-only: the rollback of this rel is SKIPPED (so it fails for real and its
+# backup stays in stage/backup) instead of merely appending a message after a
+# complete restore. Used to prove the exit-3 "keep the stage" path end to end.
 rb_fail = os.environ.get("LOUPE_TEST_ROLLBACK_FAIL", "")
 
 def save_journal():
@@ -384,11 +403,12 @@ try:
         raise RuntimeError("INJECTED failure after all publish steps")
 except BaseException as e:
     errors = []
-    if rb_fail:
-        # Test-only: force a rollback failure on the named step so the exit-3
-        # "keep the backup stage" path can be exercised deterministically.
-        errors.append(rb_fail + ": INJECTED rollback failure")
     for s in reversed(steps_done):
+        if rb_fail and s["rel"] == rb_fail:
+            # Test-only: the rollback of this step really fails — it is SKIPPED,
+            # so the backup it would have restored stays under stage/backup.
+            errors.append(s["rel"] + ": INJECTED rollback failure (step skipped)")
+            continue
         try:
             rollback_step(s)
         except BaseException as re:
@@ -398,7 +418,7 @@ except BaseException as e:
         sys.stderr.write("BACKUP KEPT at: " + backup_root + "  (restore entries manually)\n")
         sys.exit(3)
     sys.stderr.write("publish failed, rolled back in reverse order: " + str(e) + "\n")
-    sys.exit(2)
+    sys.exit(1)
 print("transaction complete: %d step(s)" % len(plan["publish"]))
 PY
 }
@@ -563,7 +583,13 @@ with open(os.path.join(stage, "plan.json"), "w", encoding="utf-8") as f:
     json.dump({"publish": publish}, f)
 PY
 
-  run_transaction || tx_status "uninstall transaction failed (rolled back or see message above)"
+  # Hold the stage until the transaction CONFIRMS (exit 0 or 1): a signal that
+  # kills the transaction mid-flight must not let the EXIT trap reap the only
+  # backup of the old mod / config files.
+  IV_KEEP_STAGE=1
+  tx_rc=0
+  run_transaction || tx_rc=$?
+  tx_status "$tx_rc" "uninstall transaction failed (rolled back or see message above)"
   rm -rf -- "$stage"
   echo "Uninstall complete."
 }
@@ -797,7 +823,12 @@ with open(os.path.join(stage, "missing"), "w", encoding="utf-8") as f:
     f.write("".join(m + "\n" for m in missing))
 PY
 
-  run_transaction || tx_status "install transaction failed (rolled back or see message above)"
+  # Same hold as uninstall: only a confirmed transaction (exit 0 or 1) releases
+  # the stage to the EXIT trap; a signal or an unconfirmed exit keeps it.
+  IV_KEEP_STAGE=1
+  tx_rc=0
+  run_transaction || tx_rc=$?
+  tx_status "$tx_rc" "install transaction failed (rolled back or see message above)"
   if [ -s "$stage/missing" ]; then
     echo "warning: herdr-app has not written these files yet:"
     while IFS= read -r rel; do echo "  - $rel"; done < "$stage/missing"
