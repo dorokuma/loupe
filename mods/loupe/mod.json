@@ -1,0 +1,23 @@
+{
+  "place": "none",
+  "title": "Loupe",
+  "overlay": { "kind": "window", "width": 760, "height": 560 },
+  "link_handlers": [
+    { "kind": "file", "pattern": "(?i)\\.(?:png|jpe?g|webp|gif|svg)$" },
+    { "kind": "url", "pattern": "(?i)^https?://[^?#]+\\.(?:png|jpe?g|webp|gif|svg)(?:[?#].*)?$" }
+  ],
+  "palette": [
+    {
+      "title": "Toggle Loupe panel",
+      "command": "layout.toggle",
+      "args": { "id": "loupe" },
+      "words": "loupe image viewer screenshot recent pig agy lightbox"
+    },
+    {
+      "title": "Open Loupe window",
+      "command": "mod.open",
+      "args": { "name": "loupe" },
+      "words": "loupe image float window lightbox"
+    }
+  ]
+}

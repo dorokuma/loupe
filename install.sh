@@ -1,0 +1,766 @@
+#!/usr/bin/env bash
+# install.sh — install / uninstall the Loupe mod into Herdr's config directory.
+#
+# ZERO Node.js dependency: the JSON AST patching and the publish transaction run
+# on the system's python3, so this works on a fresh macOS/Linux box that has
+# never installed Node.
+#
+# Two modes, picked automatically:
+#   local   run from a clone or an unpacked release: the script sits next to
+#           mods/loupe, and that tree is what gets installed.
+#   remote  piped into bash (curl -fsSL https://dorokuma.github.io/loupe | bash):
+#           there is no tree beside the script, so the release archive is
+#           downloaded from GitHub, its SHA-256 verified, and only then unpacked.
+#
+# Safety: every config edit is staged, validated, and published through a
+# journaled transaction that rolls back in reverse order on any failure. Config
+# files are read through lstat (FIFO/symlink/dir refused), their permission bits
+# are preserved, and a semantically unchanged file is never rewritten.
+set -euo pipefail
+umask 077
+
+# Local mode only when this script is a real file sitting in a checkout; a piped
+# install (curl | bash, cat install.sh | bash) always resolves the release.
+SRC_DIR=""
+if [ -n "${BASH_SOURCE[0]:-}" ] && [ -f "${BASH_SOURCE[0]}" ]; then
+  SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd || true)"
+fi
+MOD_NAME="loupe"
+MANIFEST_REL="data/loupe/install-manifest.json"
+RELEASE_BASE="${LOUPE_RELEASE_BASE:-https://github.com/dorokuma/loupe/releases}"
+
+# ---------------------------------------------------------------- target dir --
+if [ -n "${HERDR_APP_HOME:-}" ]; then
+  HERDR_HOME="$HERDR_APP_HOME"
+elif [ -n "${XDG_CONFIG_HOME:-}" ]; then
+  HERDR_HOME="$XDG_CONFIG_HOME/herdr-app"
+else
+  if [ -z "${HOME:-}" ] || [ "${HOME:-}" = "/" ]; then
+    echo "install.sh: HOME is unset or '/' and neither HERDR_APP_HOME nor XDG_CONFIG_HOME is set." >&2
+    echo "Refusing to install into '/.config/herdr-app': set HOME or HERDR_APP_HOME and run again." >&2
+    exit 1
+  fi
+  HERDR_HOME="$HOME/.config/herdr-app"
+fi
+case "$HERDR_HOME" in
+  ""|"/")
+    echo "install.sh: refusing to install into '${HERDR_HOME:-<empty>}'." >&2
+    exit 1 ;;
+esac
+
+ACTION="install"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --uninstall) ACTION="uninstall" ;;
+    -h|--help)
+      echo "Usage: $0 [--uninstall]"
+      echo "  HERDR_APP_HOME=<dir> overrides the install target (default: ~/.config/herdr-app)."
+      echo "  LOUPE_VERSION=X.Y.Z pins the release instead of resolving releases/latest."
+      exit 0 ;;
+    *) echo "install.sh: unknown option: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "install.sh: python3 is required (the installer patches JSON with it, not Node)." >&2
+  exit 1
+fi
+
+# ------------------------------------------------------------ source tree --
+TMP_DIR=""
+cleanup_tmp() { [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"; }
+trap cleanup_tmp EXIT INT TERM
+
+if [ -n "$SRC_DIR" ] && [ -d "$SRC_DIR/mods/$MOD_NAME" ]; then
+  MOD_SRC="$SRC_DIR/mods/$MOD_NAME"
+else
+  # remote bootstrap: download + verify + unpack, nothing is touched before the
+  # checksum passes.
+  command -v curl >/dev/null 2>&1 || { echo "install.sh: curl is needed to download the release, and is not on PATH." >&2; exit 1; }
+  CURL_PROTO_ARGS=()
+  case "$RELEASE_BASE" in https://*) CURL_PROTO_ARGS=(--proto =https --proto-redir =https) ;; esac
+  V="${LOUPE_VERSION:-}"
+  if [ -z "$V" ]; then
+    LATEST="$(curl -fsSLI ${CURL_PROTO_ARGS[@]+"${CURL_PROTO_ARGS[@]}"} -o /dev/null -w '%{url_effective}' --max-time 30 -- "$RELEASE_BASE/latest" 2>/dev/null || true)"
+    case "$LATEST" in */tag/v*) V="${LATEST##*/tag/v}" ;; esac
+  fi
+  if ! [[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "install.sh: could not resolve a valid release version (got '${V}')." >&2
+    echo "Set LOUPE_VERSION=X.Y.Z and run again." >&2
+    exit 1
+  fi
+  get() { local n=0; until curl -fsSL ${CURL_PROTO_ARGS[@]+"${CURL_PROTO_ARGS[@]}"} --max-time "$1" -o "$2" -- "$3"; do n=$((n+1)); [ "$n" -lt 3 ] || return 1; sleep 2; done; }
+  TMP_DIR="$(mktemp -d)"
+  TARBALL_URL="$RELEASE_BASE/download/v${V}/loupe-${V}.tar.gz"
+  if ! get 120 "$TMP_DIR/pkg.tgz" "$TARBALL_URL" || ! get 30 "$TMP_DIR/pkg.sha256" "$TARBALL_URL.sha256"; then
+    echo "install.sh: download failed: $TARBALL_URL (or its .sha256)" >&2
+    exit 1
+  fi
+  WANT="$(awk '{print $1; exit}' "$TMP_DIR/pkg.sha256" | tr -d '[:space:]' | tr 'A-F' 'a-f')"
+  if command -v sha256sum >/dev/null 2>&1; then
+    GOT="$(sha256sum "$TMP_DIR/pkg.tgz" | cut -d' ' -f1 | tr 'A-F' 'a-f')"
+  else
+    GOT="$(shasum -a 256 "$TMP_DIR/pkg.tgz" | cut -d' ' -f1 | tr 'A-F' 'a-f')"
+  fi
+  if [ -z "$WANT" ] || [ "$WANT" != "$GOT" ]; then
+    echo "install.sh: checksum mismatch for loupe-${V}.tar.gz" >&2
+    echo "  published: ${WANT:-<empty>}" >&2
+    echo "  actual:    $GOT" >&2
+    echo "Nothing was installed; refusing to unpack an archive that fails verification." >&2
+    exit 1
+  fi
+  mkdir -p "$TMP_DIR/x"
+  tar xzf "$TMP_DIR/pkg.tgz" -C "$TMP_DIR/x"
+  MOD_SRC="$TMP_DIR/x/loupe-${V}/mods/$MOD_NAME"
+  if [ ! -d "$MOD_SRC" ]; then
+    echo "install.sh: the release is missing mods/$MOD_NAME; nothing was installed." >&2
+    exit 1
+  fi
+fi
+
+# WSL: this only reaches the Linux filesystem. A Herdr on the Windows host reads
+# %USERPROFILE%\.config\herdr-app there — say so, but continue.
+if [ -z "${HERDR_APP_HOME:-}" ] && { [ -n "${WSL_DISTRO_NAME:-}" ] || grep -qi microsoft /proc/version 2>/dev/null; }; then
+  echo "install.sh: this looks like WSL. If your Herdr runs on the Windows host," >&2
+  echo "install there instead: run install.ps1 in Windows PowerShell." >&2
+  echo "(Continuing: this install is what a Herdr running inside WSL reads.)" >&2
+fi
+
+# ------------------------------------------------------------- herdr-app bin --
+HERDR_APP_BIN=""
+if command -v herdr-app >/dev/null 2>&1; then
+  HERDR_APP_BIN="herdr-app"
+else
+  for c in "${HOME:-}/.local/bin/herdr-app" "/opt/homebrew/bin/herdr-app" "/usr/local/bin/herdr-app"; do
+    if [ -x "$c" ]; then HERDR_APP_BIN="$c"; break; fi
+  done
+fi
+
+fail() { echo "install.sh: $*" >&2; exit 1; }
+
+# --------------------------------------------------------------- transaction --
+# Shared publish transaction (python3). argv: home stage. Reads stage/plan.json:
+#   {"publish":[{op,rel,...}]}. Ops: writeFile(newFile), mkdir, swapDir(newDir),
+#   removeDir. Backups live under stage/backup; a journal records the exact
+#   phase each step reached so rollback reverses only what actually changed.
+run_transaction() {
+  python3 - "$HERDR_HOME" "$stage" <<'PY'
+import json, os, shutil, stat, sys
+
+home, stage = sys.argv[1], sys.argv[2]
+with open(os.path.join(stage, "plan.json"), "r", encoding="utf-8") as f:
+    plan = json.load(f)
+journal = os.path.join(stage, "journal.json")
+backup_root = os.path.join(stage, "backup")
+steps_done = []
+inject = os.environ.get("LOUPE_TEST_FAIL_STEP", "")
+
+def save_journal():
+    with open(journal, "w", encoding="utf-8") as f:
+        json.dump(steps_done, f)
+
+def backup_path(rel):
+    return os.path.join(backup_root, rel)
+
+def write_private(path, data, mode=0o600):
+    # Private from creation: never a 0644 window. fchmod sets the EXACT mode,
+    # so the shell umask (077) cannot silently downgrade a preserved 0644.
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, data)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+def lstat_or_absent(p):
+    try:
+        return os.lstat(p)
+    except FileNotFoundError:
+        return None
+
+def publish_step(step):
+    live = os.path.join(home, step["rel"])
+    op = step["op"]
+    if op == "writeFile":
+        backup = backup_path(step["rel"])
+        os.makedirs(os.path.dirname(backup), exist_ok=True)
+        st = lstat_or_absent(live)
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise RuntimeError("refusing to publish over a non-regular file (symlink?): " + step["rel"])
+        orig_mode = None
+        if st is not None:
+            orig_mode = st.st_mode & 0o777
+            with open(live, "rb") as f:
+                orig = f.read()
+            with open(step["newFile"], "rb") as f:
+                incoming = f.read()
+            if orig == incoming:
+                # Byte-identical: nothing to publish and no journal step, so a
+                # rollback for this rel is a no-op, not a destructive delete.
+                write_private(backup + ".absent", b"", 0o600)
+                return
+            write_private(backup, orig, 0o600)
+        else:
+            write_private(backup + ".absent", b"", 0o600)
+        os.makedirs(os.path.dirname(live), exist_ok=True)
+        rec = dict(step)
+        rec["phase"] = "backup-ready"
+        rec["origMode"] = orig_mode
+        steps_done.append(rec)
+        save_journal()
+        if inject == "before-write:" + step["rel"]:
+            raise RuntimeError("INJECTED failure at before-write:" + step["rel"])
+        tmp = os.path.join(os.path.dirname(live), "." + os.path.basename(live) + ".loupetmp-" + str(os.getpid()))
+        try:
+            pub_mode = orig_mode if orig_mode is not None else 0o600
+            with open(step["newFile"], "rb") as f:
+                payload = f.read()
+            write_private(tmp, payload, pub_mode)
+            os.replace(tmp, live)
+            rec["phase"] = "written"
+            save_journal()
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
+        if inject == "after-write:" + step["rel"]:
+            raise RuntimeError("INJECTED failure at after-write:" + step["rel"])
+    elif op == "mkdir":
+        os.makedirs(os.path.dirname(backup_path(step["rel"])), exist_ok=True)
+        existed = os.path.isdir(live)
+        write_private(backup_path(step["rel"] + (".existed" if existed else ".absent")), b"", 0o600)
+        rec = dict(step)
+        rec["phase"] = "backup-ready"
+        rec["existedBefore"] = existed
+        steps_done.append(rec)
+        save_journal()
+        if inject == "before-mkdir:" + step["rel"]:
+            raise RuntimeError("INJECTED failure at before-mkdir:" + step["rel"])
+        os.makedirs(live, exist_ok=True)
+        rec["phase"] = "created"
+        save_journal()
+    elif op == "swapDir":
+        backup = backup_path(step["rel"])
+        os.makedirs(os.path.dirname(backup), exist_ok=True)
+        rec = dict(step)
+        rec["phase"] = "registered"
+        rec["hadOld"] = os.path.isdir(live)
+        steps_done.append(rec)
+        save_journal()
+        if inject == "before-move-old:" + step["rel"]:
+            raise RuntimeError("INJECTED failure at before-move-old:" + step["rel"])
+        if rec["hadOld"]:
+            os.rename(live, backup)
+        else:
+            write_private(backup + ".absent", b"", 0o600)
+        rec["phase"] = "moved-old"
+        save_journal()
+        os.rename(step["newDir"], live)
+        rec["phase"] = "moved-new"
+        save_journal()
+    elif op == "removeDir":
+        backup = backup_path(step["rel"])
+        os.makedirs(os.path.dirname(backup), exist_ok=True)
+        rec = dict(step)
+        rec["phase"] = "registered"
+        rec["hadOld"] = os.path.isdir(live)
+        steps_done.append(rec)
+        save_journal()
+        if rec["hadOld"]:
+            os.rename(live, backup)
+        else:
+            write_private(backup + ".absent", b"", 0o600)
+        rec["phase"] = "removed"
+        save_journal()
+    else:
+        raise RuntimeError("unknown publish op: " + op)
+
+def restore_file(rel, backup, rec):
+    live = os.path.join(home, rel)
+    cur = lstat_or_absent(live)
+    if cur is not None and not stat.S_ISREG(cur.st_mode):
+        raise RuntimeError("refusing rollback over a non-regular file (symlink?): " + rel)
+    tmp = os.path.join(os.path.dirname(live), "." + os.path.basename(live) + ".louperestore-" + str(os.getpid()))
+    try:
+        mode = rec.get("origMode") if rec.get("origMode") is not None else 0o600
+        with open(backup, "rb") as f:
+            data = f.read()
+        write_private(tmp, data, mode)
+        os.replace(tmp, live)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+def rollback_step(step):
+    live = os.path.join(home, step["rel"])
+    backup = backup_path(step["rel"])
+    op = step["op"]
+    if op == "writeFile":
+        if step.get("phase") != "written":
+            return
+        if os.path.exists(backup + ".absent"):
+            if os.path.exists(live):
+                os.remove(live)
+        elif os.path.exists(backup):
+            restore_file(step["rel"], backup, step)
+        else:
+            raise RuntimeError("backup missing for rollback: " + step["rel"])
+    elif op == "mkdir":
+        if step.get("phase") == "created" and step.get("existedBefore") is False and os.path.isdir(live):
+            shutil.rmtree(live, ignore_errors=True)
+    elif op == "swapDir":
+        phase = step.get("phase")
+        if phase in ("registered", "backup-ready"):
+            return
+        if phase == "moved-old":
+            if os.path.isdir(backup):
+                os.rename(backup, live)
+            return
+        if phase == "moved-new":
+            if os.path.isdir(live):
+                shutil.rmtree(live, ignore_errors=True)
+            if os.path.isdir(backup):
+                os.rename(backup, live)
+            return
+    elif op == "removeDir":
+        if os.path.isdir(backup):
+            if os.path.isdir(live):
+                shutil.rmtree(live, ignore_errors=True)
+            os.rename(backup, live)
+
+try:
+    for step in plan["publish"]:
+        publish_step(step)
+    if inject == "AFTER_PUBLISH":
+        raise RuntimeError("INJECTED failure after all publish steps")
+except BaseException as e:
+    errors = []
+    for s in reversed(steps_done):
+        try:
+            rollback_step(s)
+        except BaseException as re:
+            errors.append(s["rel"] + ": " + str(re))
+    if errors:
+        sys.stderr.write("ROLLBACK FAILED (manual intervention required): " + "; ".join(errors) + "\n")
+        sys.stderr.write("BACKUP KEPT at: " + backup_root + "  (restore entries manually)\n")
+        sys.exit(3)
+    sys.stderr.write("publish failed, rolled back in reverse order: " + str(e) + "\n")
+    sys.exit(2)
+print("transaction complete: %d step(s)" % len(plan["publish"]))
+PY
+}
+
+# --------------------------------------------------------------- uninstall --
+do_uninstall() {
+  echo "Uninstalling $MOD_NAME from $HERDR_HOME ..."
+  stage="$HERDR_HOME/mods/.loupe-stage-$$-$RANDOM"
+  mkdir -p "$stage" || fail "failed to create staging dir"
+  python3 - "$HERDR_HOME" "$stage" <<'PY' || fail "uninstall planning failed (configs unchanged)"
+import json, os, stat, sys
+
+home, stage = sys.argv[1], sys.argv[2]
+ID = "loupe"
+LAYOUT = "layouts/Magpie.json"
+KEYS = "keys.json"
+MANIFEST = "data/loupe/install-manifest.json"
+ALLOWED_CONTAINERS = ("sheet", "work-body")
+
+def abs_path(rel):
+    return os.path.join(home, rel)
+
+def write_private(path, data, mode=0o600):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, data)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+def read_json(rel, fallback):
+    p = abs_path(rel)
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return fallback
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("refusing to read non-regular config: " + rel)
+    with open(p, "r", encoding="utf-8") as f:
+        raw = f.read()
+    try:
+        return json.loads(raw)
+    except Exception as e:
+        raise RuntimeError("invalid JSON: " + rel + ": " + str(e))
+
+def deep_equal(a, b):
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(deep_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(deep_equal(a[k], b[k]) for k in a)
+    return a == b
+
+def find_container(obj, cid):
+    found = [None]
+    def walk(n):
+        if not isinstance(n, dict):
+            return
+        if n.get("id") == cid and isinstance(n.get("children"), list):
+            found[0] = n
+        if isinstance(n.get("children"), list):
+            for c in n["children"]:
+                walk(c)
+        else:
+            for v in n.values():
+                if isinstance(v, dict):
+                    walk(v)
+    walk(obj)
+    return found[0]
+
+def collect_id_candidates(obj):
+    out = []
+    for cid in ALLOWED_CONTAINERS:
+        c = find_container(obj, cid)
+        if not c or not isinstance(c.get("children"), list):
+            continue
+        for i, n in enumerate(c["children"]):
+            if isinstance(n, dict) and n.get("id") == ID:
+                out.append({"containerId": cid, "index": i, "node": n})
+    return out
+
+def make_block(bare):
+    b = {"id": ID, "type": "block", "hidden": False, "size": {"px": 340}, "min": 240, "max": 760, "content": {"mod": ID}}
+    if bare:
+        b["content"]["props"] = {"bare": True}
+    return b
+
+def is_canonical_node(node, container_id):
+    return isinstance(node, dict) and deep_equal(node, make_block(container_id == "sheet"))
+
+def migrate(raw):
+    m = raw if isinstance(raw, dict) else {}
+    if int(m.get("version", 0) or 0) >= 3:
+        return m
+    out = {
+        "version": 3, "mod": ID,
+        "linkHandler": ID if (m.get("addedLinkHandler") is True or m.get("linkHandler") == ID) else None,
+        "blocks": list(m.get("blocks") or []),
+        "keys": list(m.get("keys") or []),
+        "installedAt": m.get("installedAt"), "updatedAt": m.get("updatedAt"),
+    }
+    if m.get("addedBlockId") == ID and not out["blocks"]:
+        live = read_json(LAYOUT, None)
+        if live:
+            cands = collect_id_candidates(live)
+            if len(cands) == 1 and is_canonical_node(cands[0]["node"], cands[0]["containerId"]):
+                out["blocks"].append(cands[0])
+    if m.get("addedKey") == "ctrl-shift-i" and not out["keys"]:
+        out["keys"].append({"key": "ctrl-shift-i", "value": "layout.toggle:" + ID})
+    return out
+
+manifest = migrate(read_json(MANIFEST, {}))
+publish = []
+
+layout = read_json(LAYOUT, None)
+if layout:
+    before = json.dumps(layout, sort_keys=True)
+    if manifest.get("linkHandler") == ID and isinstance(layout.get("link_handlers"), list):
+        if ID in layout["link_handlers"]:
+            layout["link_handlers"].remove(ID)
+        if not layout["link_handlers"]:
+            del layout["link_handlers"]
+    cands = collect_id_candidates(layout)
+    blocks = [b for b in (manifest.get("blocks") or [])
+              if isinstance(b, dict) and b.get("containerId") in ALLOWED_CONTAINERS and isinstance(b.get("index"), int)]
+    if len(cands) == 1 and len(blocks) == 1:
+        b, c = blocks[0], cands[0]
+        if (c["containerId"] == b["containerId"] and c["index"] == b["index"]
+                and is_canonical_node(c["node"], c["containerId"]) and deep_equal(c["node"], b.get("node"))):
+            container = find_container(layout, b["containerId"])
+            if container:
+                del container["children"][b["index"]]
+    if json.dumps(layout, sort_keys=True) != before:
+        out = os.path.join(stage, "new", LAYOUT)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        write_private(out, (json.dumps(layout, indent=2) + "\n").encode("utf-8"), 0o600)
+        publish.append({"op": "writeFile", "rel": LAYOUT, "newFile": out})
+
+keys = read_json(KEYS, None)
+if keys:
+    before = json.dumps(keys, sort_keys=True)
+    glob = keys.get("global") if isinstance(keys.get("global"), dict) else {}
+    for k in (manifest.get("keys") or []):
+        if (isinstance(k, dict) and k.get("key") == "ctrl-shift-i"
+                and k.get("value") == "layout.toggle:" + ID and glob.get("ctrl-shift-i") == k.get("value")):
+            del glob["ctrl-shift-i"]
+    if json.dumps(keys, sort_keys=True) != before:
+        out = os.path.join(stage, "new", KEYS)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        write_private(out, (json.dumps(keys, indent=2) + "\n").encode("utf-8"), 0o600)
+        publish.append({"op": "writeFile", "rel": KEYS, "newFile": out})
+
+publish.append({"op": "removeDir", "rel": "mods/" + ID})
+publish.append({"op": "removeDir", "rel": "data/" + ID})
+with open(os.path.join(stage, "plan.json"), "w", encoding="utf-8") as f:
+    json.dump({"publish": publish}, f)
+PY
+
+  run_transaction || fail "uninstall transaction failed (rolled back or see message above)"
+  rm -rf "$stage"
+  echo "Uninstall complete."
+}
+
+# ----------------------------------------------------------------- install --
+do_install() {
+  [ -d "$MOD_SRC" ] || fail "source mod not found: $MOD_SRC"
+  if [ -n "$HERDR_APP_BIN" ]; then
+    echo "Preflight: $HERDR_APP_BIN check $MOD_SRC"
+    "$HERDR_APP_BIN" check "$MOD_SRC" || fail "herdr-app check failed; refusing to install"
+  else
+    echo "install.sh: herdr-app not found; skipping the preflight check (install it to validate mods)." >&2
+  fi
+
+  stage="$HERDR_HOME/mods/.loupe-stage-$$-$RANDOM"
+  mkdir -p "$stage/mod/icons" "$HERDR_HOME/mods" || fail "failed to create staging dirs"
+
+  local f
+  for f in "$MOD_SRC"/*.js "$MOD_SRC"/mod.json "$MOD_SRC"/VERSION; do
+    [ -f "$f" ] || continue
+    cp -f "$f" "$stage/mod/$(basename "$f")" || fail "staging copy failed: $f"
+  done
+  cp -f "$MOD_SRC"/icons/*.svg "$stage/mod/icons/" || fail "staging icons failed"
+  if [ -n "$HERDR_APP_BIN" ]; then
+    "$HERDR_APP_BIN" check "$stage/mod" || fail "staged mod failed herdr-app check"
+  fi
+
+  python3 - "$HERDR_HOME" "$stage" <<'PY' || fail "config validation/patch staging failed"
+import datetime, json, os, stat, sys
+
+home, stage = sys.argv[1], sys.argv[2]
+ID = "loupe"
+LAYOUT = "layouts/Magpie.json"
+KEYS = "keys.json"
+MANIFEST = "data/loupe/install-manifest.json"
+ALLOWED_CONTAINERS = ("sheet", "work-body")
+
+def abs_path(rel):
+    return os.path.join(home, rel)
+
+def write_private(path, data, mode=0o600):
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    try:
+        os.write(fd, data)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+def read_json(rel, fallback):
+    p = abs_path(rel)
+    try:
+        st = os.lstat(p)
+    except FileNotFoundError:
+        return fallback
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError("refusing to read non-regular config: " + rel)
+    with open(p, "r", encoding="utf-8") as f:
+        raw = f.read()
+    try:
+        return json.loads(raw)
+    except Exception as e:
+        raise RuntimeError("invalid JSON: " + rel + ": " + str(e))
+
+def deep_equal(a, b):
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, list):
+        return len(a) == len(b) and all(deep_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, dict):
+        if set(a.keys()) != set(b.keys()):
+            return False
+        return all(deep_equal(a[k], b[k]) for k in a)
+    return a == b
+
+def find_container(obj, cid):
+    found = [None]
+    def walk(n):
+        if not isinstance(n, dict):
+            return
+        if n.get("id") == cid and isinstance(n.get("children"), list):
+            found[0] = n
+        if isinstance(n.get("children"), list):
+            for c in n["children"]:
+                walk(c)
+        else:
+            for v in n.values():
+                if isinstance(v, dict):
+                    walk(v)
+    walk(obj)
+    return found[0]
+
+def find_first_container(obj):
+    sheet = find_container(obj, "sheet")
+    if sheet:
+        return sheet, "sheet", True
+    wb = find_container(obj, "work-body")
+    if wb:
+        return wb, "work-body", False
+    return None, None, False
+
+def collect_id_candidates(obj):
+    out = []
+    for cid in ALLOWED_CONTAINERS:
+        c = find_container(obj, cid)
+        if not c or not isinstance(c.get("children"), list):
+            continue
+        for i, n in enumerate(c["children"]):
+            if isinstance(n, dict) and n.get("id") == ID:
+                out.append({"containerId": cid, "index": i, "node": n})
+    return out
+
+def make_block(bare):
+    b = {"id": ID, "type": "block", "hidden": False, "size": {"px": 340}, "min": 240, "max": 760, "content": {"mod": ID}}
+    if bare:
+        b["content"]["props"] = {"bare": True}
+    return b
+
+def is_canonical_node(node, container_id):
+    return isinstance(node, dict) and deep_equal(node, make_block(container_id == "sheet"))
+
+def migrate(raw):
+    m = raw if isinstance(raw, dict) else {}
+    if int(m.get("version", 0) or 0) >= 3:
+        return m
+    out = {
+        "version": 3, "mod": ID,
+        "linkHandler": ID if (m.get("addedLinkHandler") is True or m.get("linkHandler") == ID) else None,
+        "blocks": list(m.get("blocks") or []),
+        "keys": list(m.get("keys") or []),
+        "installedAt": m.get("installedAt"), "updatedAt": m.get("updatedAt"),
+    }
+    if m.get("addedBlockId") == ID and not out["blocks"]:
+        live = read_json(LAYOUT, None)
+        if live:
+            cands = collect_id_candidates(live)
+            if len(cands) == 1 and is_canonical_node(cands[0]["node"], cands[0]["containerId"]):
+                out["blocks"].append(cands[0])
+    if m.get("addedKey") == "ctrl-shift-i" and not out["keys"]:
+        out["keys"].append({"key": "ctrl-shift-i", "value": "layout.toggle:" + ID})
+    return out
+
+old = migrate(read_json(MANIFEST, {}))
+manifest = {
+    "version": 3, "mod": ID,
+    "linkHandler": ID if old.get("linkHandler") == ID else None,
+    "blocks": list(old.get("blocks") or []),
+    "keys": list(old.get("keys") or []),
+    "installedAt": old.get("installedAt") or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "updatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+}
+
+publish = []
+missing = []
+layout = read_json(LAYOUT, None)
+if layout is None:
+    missing.append(LAYOUT)
+if layout:
+    before = json.dumps(layout, sort_keys=True)
+    if not isinstance(layout.get("link_handlers"), list):
+        layout["link_handlers"] = []
+    if ID not in layout["link_handlers"]:
+        layout["link_handlers"].append(ID)
+        manifest["linkHandler"] = ID
+    cands = collect_id_candidates(layout)
+    legal_blocks = [b for b in (manifest.get("blocks") or [])
+                    if isinstance(b, dict) and b.get("containerId") in ALLOWED_CONTAINERS and isinstance(b.get("index"), int)]
+    managed = []
+    if len(cands) == 1 and len(legal_blocks) == 1:
+        b, c = legal_blocks[0], cands[0]
+        if (c["containerId"] == b["containerId"] and c["index"] == b["index"]
+                and is_canonical_node(c["node"], c["containerId"]) and deep_equal(c["node"], b.get("node"))):
+            managed = [b]
+    manifest["blocks"] = managed
+    container, container_id, bare = find_first_container(layout)
+    if container and not managed and not cands:
+        block = make_block(bare)
+        children = container["children"]
+        panel_idx = next((i for i, c in enumerate(children) if isinstance(c, dict) and c.get("id") == "panel"), -1)
+        index = panel_idx + 1 if panel_idx >= 0 else len(children)
+        children.insert(index, block)
+        manifest["blocks"] = [{"containerId": container_id, "index": index, "node": json.loads(json.dumps(block))}]
+    if json.dumps(layout, sort_keys=True) != before:
+        out = os.path.join(stage, "new", LAYOUT)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        write_private(out, (json.dumps(layout, indent=2) + "\n").encode("utf-8"), 0o600)
+        publish.append({"op": "writeFile", "rel": LAYOUT, "newFile": out})
+
+keys = read_json(KEYS, None)
+if keys is None:
+    missing.append(KEYS)
+if keys:
+    before = json.dumps(keys, sort_keys=True)
+    if not isinstance(keys.get("global"), dict):
+        keys["global"] = {}
+    glob = keys["global"]
+    WANT, VALUE = "ctrl-shift-i", "layout.toggle:" + ID
+    owned = [k for k in manifest["keys"] if isinstance(k, dict) and k.get("key") == WANT
+             and k.get("value") == VALUE and glob.get(WANT) == VALUE]
+    manifest["keys"] = owned
+    if WANT not in glob:
+        taken = any(ID in str(v) for v in glob.values())
+        if not taken:
+            glob[WANT] = VALUE
+            if not any(k.get("key") == WANT for k in manifest["keys"]):
+                manifest["keys"].append({"key": WANT, "value": VALUE})
+    if json.dumps(keys, sort_keys=True) != before:
+        out = os.path.join(stage, "new", KEYS)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        write_private(out, (json.dumps(keys, indent=2) + "\n").encode("utf-8"), 0o600)
+        publish.append({"op": "writeFile", "rel": KEYS, "newFile": out})
+
+m_out = os.path.join(stage, "new", MANIFEST)
+os.makedirs(os.path.dirname(m_out), exist_ok=True)
+write_private(m_out, (json.dumps(manifest, indent=2) + "\n").encode("utf-8"), 0o600)
+for f in (os.path.join(stage, "new", LAYOUT), os.path.join(stage, "new", KEYS), m_out):
+    if os.path.exists(f):
+        with open(f, "r", encoding="utf-8") as fh:
+            json.load(fh)
+
+publish.insert(0, {"op": "swapDir", "rel": "mods/" + ID, "newDir": os.path.join(stage, "mod")})
+publish.append({"op": "mkdir", "rel": "data/loupe"})
+publish.append({"op": "writeFile", "rel": MANIFEST, "newFile": m_out})
+with open(os.path.join(stage, "plan.json"), "w", encoding="utf-8") as f:
+    json.dump({"publish": publish}, f)
+# herdr-app writes its default layout/keys on first launch; report the gap so the
+# installer can say "run it once, then run me again" instead of silently skipping.
+with open(os.path.join(stage, "missing"), "w", encoding="utf-8") as f:
+    f.write("".join(m + "\n" for m in missing))
+PY
+
+  run_transaction || fail "install transaction failed (rolled back or see message above)"
+  if [ -s "$stage/missing" ]; then
+    echo "warning: herdr-app has not written these files yet:"
+    while IFS= read -r rel; do echo "  - $rel"; done < "$stage/missing"
+    echo "  Start herdr-app once so it writes them, then run this installer again to"
+    echo "  add the Loupe panel and shortcut. The mod files are already in place."
+    rm -rf "$stage"
+    echo "Mod files installed: $HERDR_HOME/mods/$MOD_NAME (panel and shortcut pending)"
+  else
+    rm -rf "$stage"
+    echo "Install complete: $HERDR_HOME/mods/$MOD_NAME"
+  fi
+  echo "Run 'herdr-app check $HERDR_HOME/mods/$MOD_NAME' to verify the installed copy."
+}
+
+if [ "$ACTION" = "uninstall" ]; then do_uninstall; else do_install; fi

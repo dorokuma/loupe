@@ -1,0 +1,18 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
+adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-09
+
+### Added
+
+- **Loupe mod (`mods/loupe/`)**: a native optical lightbox for agent-generated images in Herdr — click any `file://`/`http(s)` image path in a terminal to open it in a draggable floating window (fit / 1:1 / zoom / copy path / Escape), or browse the `Loupe · Recent` side panel that scans the focused terminal, agent brain directories, the working directory and the temp dir.
+- **Three-way cross-platform kernel (`discover.js`, `cache.js`)**: local Linux and macOS scan with POSIX `find` (macOS uses BSD `stat -f`, never GNU `-printf`); the Windows client scans with `powershell.exe -NoProfile -NonInteractive` and a Base64 payload; every remote machine is reached through `exec(..., { on: machine })` with a BSD/GNU-compatible probe. Path parsing understands POSIX and Windows drive paths plus `file:///C:/...`.
+- **Zero-Node.js runtime cache (`cache.js`)**: `index.json`, LRU eviction, single delete and clear run as pure QuickJS through a per-`appHome` in-memory serial queue with same-dir temp + atomic replace and `finally` cleanup — the desktop client needs no Node.js at all. Remote pulls use one-shot base64 (≤4 MiB) or bounded `dd` chunks (4–20 MiB); URL downloads are protocol- and size-restricted `curl`; local copies are kernel-exclusive `mktemp` (POSIX) or PowerShell `CreateNew` (Windows). Generated filenames pass a single whitelist; originals are never touched.
+- **Zero-Node.js installers (`install.sh`, `install.ps1`)**: local or remote (`curl … | bash` / `irm … | iex`) install with `sha256` verification, `python3` (not Node) AST patching of `Magpie.json` / `keys.json`, permission-preserving writes, FIFO/symlink refusal, semantically-unchanged files never rewritten, v0.1.13 `work-body` and v0.1.20 `sheet` mounts, idempotent `link_handlers` merge, `ctrl-shift-i` only when free, and a journaled transaction that rolls back in reverse order. `--uninstall` / `-Uninstall` removes only the unique canonical node and preserves later user edits.
+- **Release infrastructure**: `VERSION`, `LICENSE` (MIT), this changelog, `.gitattributes` (LF for scripts/VERSION), `Makefile`, `scripts/release-check.sh` (`--ci` / `--out DIR` packing the four release assets), and `.github/workflows/release-gate.yml` (Linux `--ci` + tag pack, Windows `pwsh` JS/`install.ps1` AST/`node --test`).
+- **Bilingual docs & visuals**: `README.md` / `README.zh-CN.md` with a dark/light `<picture>` hero, four flat-square badges, one-line install blocks and a Mermaid architecture sketch; `assets/logo-*.svg`, `assets/hero-*.svg` and a rendered `assets/preview.png`.

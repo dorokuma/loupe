@@ -1,0 +1,7 @@
+* text=auto eol=lf
+*.sh text eol=lf
+VERSION text eol=lf
+mods/loupe/VERSION text eol=lf
+*.ps1 text eol=crlf
+*.svg text eol=lf
+*.mjs text eol=lf

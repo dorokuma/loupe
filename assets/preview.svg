@@ -1,0 +1,237 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="860" viewBox="0 0 1440 860" fill="none">
+  <defs>
+    <linearGradient id="desk" x1="0" y1="0" x2="1440" y2="860" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0a0c10"/>
+      <stop offset="1" stop-color="#0e1116"/>
+    </linearGradient>
+    <linearGradient id="panel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#141821"/>
+      <stop offset="1" stop-color="#10141b"/>
+    </linearGradient>
+    <linearGradient id="loupe" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#171b24"/>
+      <stop offset="1" stop-color="#12151c"/>
+    </linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1b2a3a"/>
+      <stop offset="0.5" stop-color="#3a4f63"/>
+      <stop offset="0.75" stop-color="#c98a5a"/>
+      <stop offset="1" stop-color="#e8b878"/>
+    </linearGradient>
+    <linearGradient id="water" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#e8b878"/>
+      <stop offset="0.4" stop-color="#6b7d8f"/>
+      <stop offset="1" stop-color="#22303d"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fff3d6"/>
+      <stop offset="0.6" stop-color="#ffd98a"/>
+      <stop offset="1" stop-color="#ffd98a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="thumb1" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b3f52"/><stop offset="1" stop-color="#d99a5a"/>
+    </linearGradient>
+    <linearGradient id="thumb2" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1f3b2f"/><stop offset="1" stop-color="#5fb08a"/>
+    </linearGradient>
+    <linearGradient id="thumb3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2a2440"/><stop offset="1" stop-color="#9a7fe0"/>
+    </linearGradient>
+    <filter id="shadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="18" stdDeviation="28" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <filter id="soft" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="8" stdDeviation="14" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <rect width="1440" height="860" fill="url(#desk)"/>
+  <!-- ambient glow -->
+  <ellipse cx="720" cy="380" rx="520" ry="320" fill="#e8a94c" fill-opacity="0.05"/>
+
+  <!-- window chrome -->
+  <rect x="0" y="0" width="1440" height="44" fill="#0c0f14"/>
+  <rect x="0" y="44" width="1440" height="1" fill="#1c222b"/>
+  <circle cx="26" cy="22" r="6" fill="#e0574f"/>
+  <circle cx="48" cy="22" r="6" fill="#e0b44f"/>
+  <circle cx="70" cy="22" r="6" fill="#5fb07a"/>
+  <text x="104" y="27" font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,sans-serif" font-size="13" fill="#8b95a3">herdr-app</text>
+  <g font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,sans-serif" font-size="12" fill="#6b7482">
+    <text x="1180" y="27">space · studio</text>
+  </g>
+
+  <!-- ============ left terminal panel ============ -->
+  <g filter="url(#soft)">
+    <rect x="28" y="76" width="410" height="740" rx="14" fill="url(#panel)" stroke="#1e2530"/>
+  </g>
+  <rect x="28" y="76" width="410" height="40" rx="14" fill="#171c25"/>
+  <rect x="28" y="104" width="410" height="12" fill="#171c25"/>
+  <text x="48" y="101" font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,sans-serif" font-size="12" fill="#aab4c0">Terminal</text>
+  <circle cx="404" cy="96" r="4" fill="#5fb07a"/>
+  <text x="414" y="101" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="10" fill="#5c6674">pig</text>
+
+  <!-- terminal lines -->
+  <g font-family="'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">
+    <text x="48" y="146" fill="#6b7482">$ pig "a calm lake at golden hour, 1024x768"</text>
+    <text x="48" y="172" fill="#8b95a3">· rendering … 4 steps</text>
+    <text x="48" y="198" fill="#5fb07a">✓ wrote</text>
+    <text x="120" y="198" font-size="11" fill="#e8a94c">file:///…/.gemini/brain/1770-lake.png</text>
+    <text x="48" y="232" fill="#6b7482">$ agy --out ./charts</text>
+    <text x="48" y="258" fill="#5fb07a">✓ saved</text>
+    <text x="132" y="258" fill="#e8a94c">/work/proj/charts/sales-q4.png</text>
+    <text x="48" y="292" fill="#6b7482">$ ls /tmp</text>
+    <text x="48" y="318" fill="#8b95a3">shot-9f2.png   thumb.webp   notes.md</text>
+    <text x="48" y="352" fill="#6b7482"># click any image path to open it in Loupe</text>
+    <text x="48" y="378" fill="#6b7482">$ </text>
+    <rect x="74" y="366" width="7" height="15" fill="#e8a94c" fill-opacity="0.9"/>
+  </g>
+  <!-- divider + hint card -->
+  <rect x="48" y="410" width="370" height="1" fill="#1e2530"/>
+  <g>
+    <rect x="48" y="432" width="370" height="74" rx="10" fill="#11151c" stroke="#232b36"/>
+    <text x="64" y="456" font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,sans-serif" font-size="11" fill="#8b95a3">Loupe intercepts</text>
+    <text x="64" y="476" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="11" fill="#7fb2e6">file://</text>
+    <text x="120" y="476" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="11" fill="#8b95a3">and</text>
+    <text x="150" y="476" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="11" fill="#7fb2e6">https://</text>
+    <text x="208" y="476" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="11" fill="#8b95a3">image links</text>
+    <text x="64" y="494" font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,sans-serif" font-size="10" fill="#5c6674">png · jpg · jpeg · webp · gif · svg</text>
+  </g>
+  <!-- palette hint -->
+  <g>
+    <rect x="48" y="520" width="370" height="40" rx="10" fill="#11151c" stroke="#232b36"/>
+    <rect x="60" y="532" width="16" height="16" rx="4" fill="#e8a94c" fill-opacity="0.16"/>
+    <text x="66" y="544" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="10" fill="#e8a94c">⌘</text>
+    <text x="86" y="544" font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,sans-serif" font-size="11" fill="#aab4c0">Ctrl+Shift+I  Toggle Loupe panel</text>
+  </g>
+
+  <!-- ============ center floating Loupe window ============ -->
+  <g filter="url(#shadow)">
+    <rect x="470" y="120" width="560" height="536" rx="16" fill="url(#loupe)" stroke="#2a323d"/>
+  </g>
+  <!-- top bar -->
+  <rect x="470" y="120" width="560" height="44" rx="16" fill="#1b2029"/>
+  <rect x="470" y="150" width="560" height="14" fill="#1b2029"/>
+  <g>
+    <circle cx="492" cy="142" r="7" stroke="#e8a94c" stroke-width="2"/>
+    <path d="M497 147 L502 152" stroke="#e8a94c" stroke-width="2" stroke-linecap="round"/>
+    <text x="514" y="147" font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,sans-serif" font-size="13" font-weight="600" fill="#e9edf2">1770-lake.png</text>
+    <text x="700" y="147" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="11" fill="#5c6674">1024×768</text>
+    <!-- zoom controls -->
+    <g font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="11" fill="#aab4c0">
+      <rect x="820" y="130" width="26" height="24" rx="6" fill="#242b36"/><text x="831" y="146">−</text>
+      <rect x="850" y="130" width="34" height="24" rx="6" fill="#242b36"/><text x="859" y="146">Fit</text>
+      <rect x="888" y="130" width="30" height="24" rx="6" fill="#242b36"/><text x="896" y="146">1:1</text>
+      <rect x="922" y="130" width="26" height="24" rx="6" fill="#242b36"/><text x="933" y="146">+</text>
+      <rect x="956" y="130" width="26" height="24" rx="6" fill="#242b36"/><text x="966" y="146">⧉</text>
+      <rect x="990" y="130" width="26" height="24" rx="6" fill="#242b36"/><text x="1000" y="146">×</text>
+    </g>
+  </g>
+
+  <!-- canvas: generated image -->
+  <rect x="486" y="180" width="528" height="396" rx="8" fill="#0d1117" stroke="#232b36"/>
+  <g clip-path="none">
+    <rect x="494" y="188" width="512" height="380" rx="6" fill="url(#sky)"/>
+    <!-- sun -->
+    <circle cx="820" cy="330" r="70" fill="url(#sun)"/>
+    <circle cx="820" cy="330" r="26" fill="#fff3d6"/>
+    <!-- mountains -->
+    <path d="M494 420 L600 320 L690 400 L760 340 L860 430 L1006 360 L1006 500 L494 500 Z" fill="#1c2a36" fill-opacity="0.92"/>
+    <path d="M494 452 L620 372 L720 440 L840 380 L1006 452 L1006 500 L494 500 Z" fill="#12202a"/>
+    <!-- water -->
+    <rect x="494" y="500" width="512" height="68" fill="url(#water)"/>
+    <g stroke="#fff3d6" stroke-opacity="0.28" stroke-width="2">
+      <path d="M760 512 H880"/><path d="M740 524 H900"/><path d="M770 536 H860"/><path d="M730 548 H910"/>
+    </g>
+    <!-- birds -->
+    <g stroke="#0d1117" stroke-width="2" stroke-linecap="round" fill="none" stroke-opacity="0.6">
+      <path d="M640 250 q8 -8 16 0 q8 -8 16 0"/>
+      <path d="M700 232 q6 -6 12 0 q6 -6 12 0"/>
+    </g>
+  </g>
+  <!-- selection crosshair overlay (loupe feel) -->
+  <g stroke="#e8a94c" stroke-width="1" stroke-opacity="0.45" stroke-dasharray="4 6">
+    <rect x="740" y="300" width="160" height="120" rx="4"/>
+  </g>
+
+  <!-- bottom path bar -->
+  <rect x="470" y="612" width="560" height="44" rx="0" fill="#12161d"/>
+  <rect x="470" y="640" width="560" height="16" rx="16" fill="#12161d"/>
+  <text x="490" y="639" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="11" fill="#5c6674">/home/you/.gemini/brain/media/1770-lake.png</text>
+  <text x="960" y="639" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="11" fill="#5c6674">212 KB</text>
+
+  <!-- ============ right drawer: Loupe · Recent ============ -->
+  <g filter="url(#soft)">
+    <rect x="1054" y="120" width="358" height="640" rx="16" fill="url(#panel)" stroke="#2a323d"/>
+  </g>
+  <rect x="1054" y="120" width="358" height="48" rx="16" fill="#171c25"/>
+  <rect x="1054" y="152" width="358" height="16" fill="#171c25"/>
+  <g>
+    <circle cx="1078" cy="146" r="7" stroke="#e8a94c" stroke-width="2"/>
+    <path d="M1083 151 L1088 156" stroke="#e8a94c" stroke-width="2" stroke-linecap="round"/>
+    <text x="1098" y="150" font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,sans-serif" font-size="13" font-weight="600" fill="#e9edf2">Loupe · Recent</text>
+    <text x="1230" y="150" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="11" fill="#5c6674">(4)</text>
+    <g fill="#6b7482" font-family="'SF Pro Text',sans-serif" font-size="13">
+      <text x="1330" y="150">⟳</text>
+      <text x="1356" y="150">🗑</text>
+      <text x="1382" y="150">×</text>
+    </g>
+  </g>
+
+  <!-- preview card -->
+  <rect x="1068" y="182" width="330" height="196" rx="10" fill="#11151c" stroke="#232b36"/>
+  <rect x="1076" y="190" width="314" height="140" rx="7" fill="url(#sky)"/>
+  <circle cx="1230" cy="252" r="26" fill="url(#sun)"/>
+  <path d="M1076 300 L1140 250 L1200 292 L1250 262 L1310 306 L1390 268 L1390 330 L1076 330 Z" fill="#12202a"/>
+  <rect x="1076" y="312" width="314" height="18" fill="#22303d"/>
+  <g font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,sans-serif">
+    <rect x="1076" y="340" width="30" height="14" rx="3" fill="#e8a94c" fill-opacity="0.16"/>
+    <text x="1083" y="351" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="9" font-weight="600" fill="#e8a94c">TERM</text>
+    <text x="1114" y="351" font-size="11" fill="#e9edf2">1770-lake.png</text>
+    <text x="1360" y="351" font-size="12" fill="#6b7482">⤢</text>
+  </g>
+  <text x="1078" y="370" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="10" fill="#5c6674">1024×768 · 212 KB · just now</text>
+
+  <!-- list rows -->
+  <g font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,sans-serif">
+    <!-- row 1 -->
+    <rect x="1068" y="394" width="330" height="58" rx="8" fill="#171d26"/>
+    <rect x="1078" y="402" width="42" height="42" rx="6" fill="url(#thumb1)"/>
+    <rect x="1128" y="406" width="30" height="13" rx="3" fill="#e8a94c" fill-opacity="0.16"/>
+    <text x="1135" y="416" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="8.5" font-weight="600" fill="#e8a94c">TERM</text>
+    <text x="1164" y="416" font-size="11" fill="#e9edf2">1770-lake.png</text>
+    <text x="1128" y="434" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="9" fill="#5c6674">/home/you/.gemini/brain/media</text>
+    <text x="1378" y="416" font-size="10" fill="#5c6674">now</text>
+    <!-- row 2 -->
+    <rect x="1068" y="458" width="330" height="58" rx="8" fill="#12161d"/>
+    <rect x="1078" y="466" width="42" height="42" rx="6" fill="url(#thumb2)"/>
+    <rect x="1128" y="470" width="26" height="13" rx="3" fill="#5fb07a" fill-opacity="0.16"/>
+    <text x="1133" y="480" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="8.5" font-weight="600" fill="#5fb07a">AGY</text>
+    <text x="1160" y="480" font-size="11" fill="#e9edf2">sales-q4.png</text>
+    <text x="1128" y="498" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="9" fill="#5c6674">/work/proj/charts/sales-q4.png</text>
+    <text x="1378" y="480" font-size="10" fill="#5c6674">2m</text>
+    <!-- row 3 -->
+    <rect x="1068" y="522" width="330" height="58" rx="8" fill="#12161d"/>
+    <rect x="1078" y="530" width="42" height="42" rx="6" fill="url(#thumb3)"/>
+    <rect x="1128" y="534" width="26" height="13" rx="3" fill="#7fb2e6" fill-opacity="0.16"/>
+    <text x="1133" y="544" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="8.5" font-weight="600" fill="#7fb2e6">TMP</text>
+    <text x="1160" y="544" font-size="11" fill="#e9edf2">shot-9f2.png</text>
+    <text x="1128" y="562" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="9" fill="#5c6674">/tmp/shot-9f2.png</text>
+    <text x="1378" y="544" font-size="10" fill="#5c6674">8m</text>
+    <!-- row 4 -->
+    <rect x="1068" y="586" width="330" height="58" rx="8" fill="#12161d"/>
+    <rect x="1078" y="594" width="42" height="42" rx="6" fill="#1b2a36"/>
+    <path d="M1078 636 L1096 612 L1110 626 L1120 618 L1120 636 Z" fill="#2b3f52"/>
+    <rect x="1128" y="598" width="30" height="13" rx="3" fill="#e8a94c" fill-opacity="0.16"/>
+    <text x="1135" y="608" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="8.5" font-weight="600" fill="#e8a94c">TERM</text>
+    <text x="1164" y="608" font-size="11" fill="#e9edf2">thumb.webp</text>
+    <text x="1128" y="626" font-family="'JetBrains Mono',ui-monospace,Menlo,monospace" font-size="9" fill="#5c6674">/tmp/thumb.webp</text>
+    <text x="1378" y="608" font-size="10" fill="#5c6674">11m</text>
+  </g>
+
+  <!-- scrollbar -->
+  <rect x="1398" y="182" width="4" height="120" rx="2" fill="#2a323d"/>
+  <rect x="1398" y="182" width="4" height="46" rx="2" fill="#3a4452"/>
+
+  <!-- footer caption -->
+  <text x="28" y="842" font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,sans-serif" font-size="11" fill="#3f4855">Loupe · floating lightbox + recent panel, rendered natively in GPUI</text>
+</svg>
