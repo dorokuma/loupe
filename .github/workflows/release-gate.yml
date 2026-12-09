@@ -133,10 +133,25 @@ jobs:
 
           # Reinstall over existing config/keys: the 5.1 File.Replace $null bug
           # used to throw here; raw-byte snapshots must restore faithfully.
+          # Before it, replace the empty layout with a REAL container ('sheet'
+          # holding a 'panel' block): '{}' has no container, so the first
+          # install inserted no managed block and the uninstall could skip the
+          # block removal entirely without failing this gate.
+          $sheetLayout = '{"version":1,"root":{"id":"sheet","type":"container","children":[{"id":"panel","type":"block","children":[]}]}}'
+          [IO.File]::WriteAllText((Join-Path $layoutDir 'Magpie.json'), $sheetLayout)
           & $script
           if ($LASTEXITCODE -ne 0) { throw "reinstall failed: $LASTEXITCODE" }
           $mf2 = [IO.File]::ReadAllText((Join-Path $sandboxHome 'data\loupe\install-manifest.json')) | ConvertFrom-Json
           if ([int]$mf2.version -ne 3 -or $mf2.mod -ne 'loupe') { throw 'reinstall wrote a bad manifest' }
+          # The managed block must now be IN the layout (right after the panel)
+          # and 'loupe' must be back in link_handlers: that is the state the
+          # uninstall below has to clean up.
+          $layoutAfterReinstall = [IO.File]::ReadAllText((Join-Path $layoutDir 'Magpie.json')) | ConvertFrom-Json
+          if (@($layoutAfterReinstall.link_handlers) -notcontains 'loupe') { throw 'reinstall did not add loupe to layout link_handlers' }
+          if ($null -eq $mf2.blocks -or @($mf2.blocks).Count -ne 1) { throw 'reinstall did not record exactly one managed block' }
+          $sheetKids = @($layoutAfterReinstall.root.children)
+          if ($sheetKids.Count -ne 2) { throw "reinstall did not insert the managed block into the sheet container (children: $($sheetKids.Count))" }
+          if ($sheetKids[0].id -ne 'panel' -or $sheetKids[1].id -ne 'loupe') { throw 'the managed block was not inserted right after the panel' }
 
           # Uninstall after the user deleted the managed shortcut (last key).
           $keysPath = Join-Path $sandboxHome 'keys.json'

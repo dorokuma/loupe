@@ -310,8 +310,18 @@ const PRINTF_REJECTION = /unknown|invalid|illegal|unrecognized|unexpected|bad op
  */
 function printfUnsupported(res) {
   if (!res || res.code === 0) return false;
-  const err = String(res.stderr || "");
-  return PRINTF_OPTION_TOKEN.test(err) && PRINTF_REJECTION.test(err);
+  // Judge ONE diagnostic line at a time. A path may contain both a
+  // standalone-looking "-printf" token and a rejection word ("invalid"), so a
+  // whole-stderr scan would read a plain missing directory such as
+  // `find: '/work/invalid -printf': No such file or directory` as an option
+  // rejection and issue a second find. A line that reports a missing path or a
+  // permission problem is never a rejection (#7).
+  const lines = String(res.stderr || "").split(/\r?\n/);
+  for (const line of lines) {
+    if (/no such file or directory|permission denied/i.test(line)) continue;
+    if (PRINTF_OPTION_TOKEN.test(line) && PRINTF_REJECTION.test(line)) return true;
+  }
+  return false;
 }
 
 /**

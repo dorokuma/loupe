@@ -392,6 +392,23 @@ test("clearAllCache: a failed directory read never commits an empty index (#5)",
     assert.ok(idx.entries.some((e) => e.cacheFile === n1), "undeleted residue is still accounted for in the index");
   }
 
+  // Case 3: a CONCRETE errno is authoritative. An EACCES diagnostic whose
+  // path merely CONTAINS "enoent" is not a missing directory: the enumeration
+  // must fail and keep the index (it used to be read as "empty" and committed).
+  {
+    const home = "/home/enoent/cache";
+    const enoentIdx = `${home}/data/loupe/index.json`;
+    const seeded2 = JSON.stringify({ entries: [{ cacheFile: n1, bytes: 1, lastAccessedAt: 1 }] });
+    const { fs, store } = memFs({ [enoentIdx]: seeded2, [`${home}/data/loupe/${n1}`]: PNG });
+    fs.readdir = async (p2) => { const e = new Error(`EACCES: permission denied, scandir '${p2}'`); e.code = "EACCES"; throw e; };
+    await assert.rejects(
+      clearAllCache({ exec: execStub(fs), fs, appHomeDir: home, writeTextFile: fs.writeTextFile }),
+      /cache enumeration failed/,
+    );
+    assert.equal(store.get(enoentIdx), seeded2, "index untouched — an EACCES path is not 'missing'");
+    assert.ok(store.has(`${home}/data/loupe/${n1}`), "nothing was deleted on a failed enumeration");
+  }
+
   // ENOENT really is "nothing there": still a clean, empty result.
   {
     const { fs } = memFs();
@@ -500,6 +517,44 @@ test("61st commit that crosses the deadline in the index write still finishes th
   const cacheDir = `${APP}/data/loupe`;
   const disk = [...store.keys()].filter((k) => k.startsWith(cacheDir + "/") && /^[0-9a-f]{12}-/.test(k.slice(cacheDir.length + 1)));
   assert.ok(disk.length <= mod.MAX_CACHE_FILES, `disk copy count ${disk.length} stays <= ${mod.MAX_CACHE_FILES}`);
+});
+
+test("quota close-out with EVERY older copy undeletable withdraws the new copy and throws (#3)", async () => {
+  const { cacheImageSource, MAX_CACHE_FILES, makeCacheFileName } = await loadCache();
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const names = Array.from({ length: MAX_CACHE_FILES }, (_, i) =>
+    makeCacheFileName({ kind: "file", machine: null, pathOrUrl: `/tmp/locked${i}.png`, mtimeSec: i, size: 1 }));
+  const entries = names.map((cacheFile, i) => ({ cacheFile, bytes: 1, lastAccessedAt: 1000 + i }));
+  const initial = { [idxPath]: JSON.stringify({ entries }) };
+  for (const n of names) initial[`${APP}/data/loupe/${n}`] = PNG;
+  initial["/tmp/61st-locked.png"] = PNG;
+  const { fs, store } = memFs(initial);
+  // Windows-style lock: EVERY older copy refuses to unlink (EACCES). The quota
+  // close-out cannot reach the limit, so it must withdraw the new copy instead
+  // of returning success for a 61-file cache.
+  const locked = new Set(names.map((n) => `${APP}/data/loupe/${n}`));
+  fs.unlink = async (p2) => {
+    fs.unlinkCalls.push(p2);
+    if (locked.has(p2)) throw new Error("EACCES " + p2);
+    if (!store.has(p2)) throw new Error("ENOENT " + p2);
+    store.delete(p2);
+  };
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: "/tmp/61st-locked.png", mtimeSec: 1000, size: PNG.length });
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  await assert.rejects(
+    cacheImageSource({ kind: "file", pathOrUrl: "/tmp/61st-locked.png" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+    /cache quota exceeded: unable to evict locked entries/,
+  );
+  assert.equal(store.has(dest), false, "the new copy was withdrawn from disk");
+  const idx = JSON.parse(store.get(idxPath));
+  assert.equal(idx.entries.length, MAX_CACHE_FILES, "the index is back to the locked entries only");
+  assert.equal(idx.entries.some((e) => e.cacheFile === cacheFile), false, "no index entry for the withdrawn copy");
+  assert.ok(store.has(`${APP}/data/loupe/${names[0]}`), "the locked copies are untouched (no data loss)");
 });
 
 test("eviction removes OLDEST lastAccessedAt first and only decrements on successful unlink", async () => {
@@ -672,6 +727,38 @@ test("publish write failure withdraws a NEW partial copy and keeps a pre-existin
     assert.ok(store.has(dest), "the pre-existing destination was NOT deleted");
     assert.equal(String(store.get(dest)), String(corrupt), "its bytes are untouched");
     assert.equal(fs.unlinkCalls.includes(dest), false, "no unlink of a pre-existing destination");
+  }
+
+  // Case 3: a REMOTE small file always arrives with `bytes`, so the commit
+  // used to rewrite the formal path even when it already held a valid copy of
+  // this exact versioned key — an ENOSPC there truncated the good copy. The
+  // commit must REUSE the valid copy: no write to the formal path at all.
+  {
+    const remoteSrc = "/remote/hit.png";
+    const remoteFile = makeCacheFileName({ kind: "file", machine: "vps/hit", pathOrUrl: remoteSrc, mtimeSec: 1000, size: PNG.length });
+    const remoteDest = `${APP}/data/loupe/${remoteFile}`;
+    const b64 = Buffer.from(PNG).toString("base64");
+    const { fs, store } = memFs({
+      [remoteDest]: PNG,
+      [idxPath]: JSON.stringify({ entries: [{ cacheFile: remoteFile, bytes: PNG.length, lastAccessedAt: 1 }] }),
+    });
+    let destWrites = 0;
+    const realWrite = fs.writeFile;
+    fs.writeFile = async (p2, c) => {
+      if (p2 === remoteDest) { destWrites++; throw new Error("ENOSPC: no space left on device"); }
+      return realWrite(p2, c);
+    };
+    const exec = execStub(fs, async (cmd, args) => {
+      if (cmd === "sh" && args[2] === "loupe-remote") return { code: 0, stdout: `1000\t${PNG.length}\n${b64}`, stderr: "" };
+      throw new Error("unexpected exec " + cmd);
+    });
+    const item = await cacheImageSource({ kind: "file", pathOrUrl: remoteSrc, machine: "vps/hit" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+    assert.equal(item.cacheFile, remoteFile, "the valid existing copy is what the caller gets back");
+    assert.equal(destWrites, 0, "a valid existing copy is never rewritten (ENOSPC cannot truncate it)");
+    assert.deepEqual(Array.from(store.get(remoteDest)), Array.from(PNG), "its bytes are preserved exactly");
+    const idx3 = JSON.parse(store.get(idxPath));
+    assert.equal(idx3.entries.length, 1, "still exactly one index entry for the key");
+    assert.ok(idx3.entries[0].lastAccessedAt >= 1, "the existing entry was refreshed, not duplicated");
   }
 });
 

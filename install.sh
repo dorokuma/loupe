@@ -401,7 +401,13 @@ try:
         publish_step(step)
     if inject == "AFTER_PUBLISH":
         raise RuntimeError("INJECTED failure after all publish steps")
-except BaseException as e:
+# ONLY an ordinary error rolls back and exits 1 (clean) or 3 (rollback failed).
+# KeyboardInterrupt is a BaseException on purpose: a SIGINT/SIGTERM must NOT be
+# turned into a "clean rollback" exit 1 that lets the caller reap the stage —
+# after a swapDir the old mod already sits in stage/backup, and a rollback that
+# skips it would leave the parent deleting the only backup. It escapes, the
+# interpreter dies by SIGINT (status 130), and tx_status keeps the stage.
+except Exception as e:
     errors = []
     for s in reversed(steps_done):
         if rb_fail and s["rel"] == rb_fail:

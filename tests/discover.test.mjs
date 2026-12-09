@@ -309,7 +309,7 @@ test("BSD find: production argv ({} + -f) is used and returns image paths (pure 
   assert.equal(hit.mtimeSec, 1700000000, "mtime parsed from the BSD stat line");
 });
 
-test("remote find: a missing directory NAMED -printf-invalid never triggers the BSD retry (#7)", async () => {
+test("remote find: a missing directory whose PATH contains -printf never triggers the BSD retry (#7)", async () => {
   const dir = "/work/-printf-invalid";
   const calls = [];
   await discoverRecentImages({
@@ -329,6 +329,31 @@ test("remote find: a missing directory NAMED -printf-invalid never triggers the 
   assert.equal(hits.length, 1, "exactly one find for the -printf-named directory (no BSD retry)");
   assert.ok(hits[0].gnu && !hits[0].bsd, "only the GNU -printf attempt ran");
   assert.equal(hits[0].on, "vps/diag", "the single attempt stayed on the remote machine");
+
+  // A path with a SPACE before "-printf" makes find quote the whole argument,
+  // so one diagnostic line can hold both a standalone-looking "-printf" token
+  // and the word "invalid" (the path) next to "No such file or directory". The
+  // rejection must be judged LINE BY LINE: this is a plain missing directory,
+  // not an option rejection, so no second find may be issued.
+  {
+    const dir2 = "/work/invalid -printf";
+    const calls2 = [];
+    await discoverRecentImages({
+      exec: async (cmd, args, opts) => {
+        if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
+        if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
+        calls2.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
+        if (args[0] === dir2) return { code: 1, stdout: "", stderr: `find: '${dir2}': No such file or directory` };
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+      homeDir: "/nonexistent", appHomeDir: "/nonexistent-app", platform: "linux",
+      focusCtx: { terminal: null, machine: "vps/diag2", cwd: dir2 },
+    });
+    const hits2 = calls2.filter((c) => c.dir === dir2);
+    assert.equal(hits2.length, 1, "exactly one find for the spaced -printf path (no BSD retry)");
+    assert.ok(hits2[0].gnu && !hits2[0].bsd, "only the GNU -printf attempt ran");
+  }
 
   // The opposite direction still works: a REAL option rejection retries once.
   for (const stderr of ["find: -printf: unknown primary or operator", "find: illegal option -- -printf"]) {

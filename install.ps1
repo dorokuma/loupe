@@ -223,7 +223,12 @@
   # way and the original bytes would be gone. This directory is the recovery
   # source and is only removed once the live tree is confirmed good.
   $BackupDir = Join-Path (Join-Path $HerdrHome 'mods') ".$ModName-backup-$([Guid]::NewGuid().ToString('N'))"
-  $KeepBackup = $false
+  # Conservative default: KEEP. It is cleared ONLY when the publish fully
+  # succeeded or Restore-Transaction confirmed every step was undone, so a
+  # Ctrl+C in the middle of the transaction — or of the rollback itself — can
+  # never let the finally block below delete the only copy of the original
+  # config bytes.
+  $KeepBackup = $true
   # rel -> { Existed=[bool], Bytes=[byte[]|null], BackupPath=[string|null] }.
   # Snapshot the ORIGINAL BYTES (not text): BOM, encoding and newline style are
   # preserved byte-for-byte on restore. $DoneSteps is the publish journal,
@@ -565,6 +570,7 @@
       # Transaction committed: the original config bytes are no longer needed.
       if (Test-Path -LiteralPath $BackupDir) { Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue }
       $BackupDir = $null
+      $KeepBackup = $false
     } catch {
       $restoreOk = Restore-Transaction
       if ($restoreOk) {
@@ -572,6 +578,7 @@
         # state and the on-disk copy of the old config bytes can go.
         if (Test-Path -LiteralPath $BackupDir) { Remove-Item -LiteralPath $BackupDir -Recurse -Force -ErrorAction SilentlyContinue }
         $BackupDir = $null
+        $KeepBackup = $false
       } else {
         # Keep the ORIGINAL config bytes on disk and report where they are: an
         # in-memory snapshot dies with this process.

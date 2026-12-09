@@ -122,7 +122,15 @@ function budgetSpent(deadlineMs) {
 }
 /** True only for a genuinely absent path: the ONE error that means "empty". */
 function isMissingDirError(e) {
-  return !!e && (e.code === "ENOENT" || /ENOENT|no such file or directory/i.test(String(e.message)));
+  if (!e) return false;
+  // A concrete errno is authoritative: ONLY ENOENT means "absent". Never OR it
+  // with message text — an EACCES/EPERM/EIO diagnostic whose PATH merely
+  // contains "enoent" (e.g. /home/enoent/cache) would otherwise be read as an
+  // empty directory and silently drop the accounting (#5).
+  if (typeof e.code === "string" && e.code.length > 0) return e.code === "ENOENT";
+  // No code at all (text-only host diagnostics): accept the host's missing-path
+  // phrasings only.
+  return /\bENOENT\b|no such file or directory/i.test(String(e.message));
 }
 /** Message of a thrown value, for a stable error prefix. */
 function errText(e) {
@@ -251,7 +259,7 @@ async function readIndex(fs, indexPath) {
  * cannot return success while leaving the cache over quota (a 61st file would
  * survive the transaction).
  */
-async function evictLocked(fs, ctx, index, protect, expected, mustFinish = false) {
+async function evictLocked(fs, ctx, index, protect, expected, mustFinish = false, withdraw = []) {
   let count = index.entries.length;
   let total = index.entries.reduce((s, e) => s + (e.bytes || 0), 0);
   const protectedSet = new Set(protect);
@@ -269,6 +277,21 @@ async function evictLocked(fs, ctx, index, protect, expected, mustFinish = false
     if (j >= 0) index.entries.splice(j, 1);
     // Each save hands back the text it wrote; that becomes the next expected.
     snapshot = await ctx.save(index, snapshot);
+  }
+  // A must-finish close-out may NOT return success while over quota: if every
+  // older copy refused to unlink (a locked file on Windows, EPERM, EIO), the
+  // cache would keep a 61st file and a 61st entry. Withdraw the copies THIS
+  // transaction added and fail loudly instead (#3). The independent
+  // evictIfNeeded path never sets mustFinish, so its deadline semantics and its
+  // accounting of undeleted files are untouched.
+  if (mustFinish && (count > MAX_CACHE_FILES || total > MAX_CACHE_TOTAL_BYTES)) {
+    for (const name of withdraw) {
+      try { await fs.unlink(`${ctx.dir}/${name}`); } catch (_) { /* already gone */ }
+      const k = index.entries.findIndex((x) => x.cacheFile === name);
+      if (k >= 0) index.entries.splice(k, 1);
+      snapshot = await ctx.save(index, snapshot);
+    }
+    throw new Error("cache quota exceeded: unable to evict locked entries");
   }
   return snapshot;
 }
@@ -307,32 +330,48 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     const index = await readIndex(fs2, ctx.indexPath);
     if (ctx.spent()) throw new Error("image transfer budget exhausted");
 
-    // Bytes already validated during staging (parseImageMeta succeeded). The
-    // host `fs/promises` has no stat/rename: publish by writing bytes straight
-    // to the final name, and OVERWRITE an existing key (#5) — a corrupt prior
-    // copy that triggered a re-stage must be replaced, not thrown away.
+    // Bytes were already validated during staging (parseImageMeta succeeded).
+    // The host `fs/promises` has no stat/rename: publish by writing bytes
+    // straight to the final name. A pre-existing copy is replaced only when it
+    // is CORRUPT (a re-staged key must stay repairable); a valid one is reused.
     let published = false;
     if (staged.tmp || staged.bytes) {
-      const bytes = staged.tmp ? await fs2.readFile(staged.tmp) : staged.bytes;
-      // Re-check the budget AFTER the (potentially slow) staged read, BEFORE
-      // writing the formal copy: a deadline that expired during the read must
-      // abort with the old index and no formal copy left behind (#8).
-      if (ctx.spent()) throw new Error("image transfer budget exhausted");
-      try { await fs2.writeFile(dest, bytes); } catch (e) {
-        // A brand-new formal copy can exist as a PARTIAL write (disk full,
-        // quota, I/O error). It has no index entry and no quota record, so
-        // withdraw it before throwing. An OVERWRITE of a pre-existing copy is
-        // left alone: that copy is still the valid, versioned one (#4).
-        if (!destExisted) { try { await fs2.unlink(dest); } catch (_) { /* absent / best effort */ } }
-        throw new Error("publish write failed: " + (e && e.message ? e.message : String(e)));
+      // A pre-existing copy of this key is REUSED when it still parses as a
+      // valid image: the name is versioned, so those bytes already ARE this
+      // image, and rewriting them can only truncate a good copy on ENOSPC
+      // (a remote small file always arrives with `bytes`, so it used to be
+      // rewritten on every hit). Only a new key or a corrupt prior copy is
+      // written (#4); a reused copy is left byte-for-byte and only its index
+      // record below is refreshed.
+      let reusable = false;
+      if (destExisted) {
+        try { reusable = !!parseImageMeta(await fs2.readFile(dest)); } catch (_) { reusable = false; }
+        // Same publish-boundary rule as below: no side effect yet, so a spent
+        // budget aborts with the old index and the old copy untouched (#8).
+        if (ctx.spent()) throw new Error("image transfer budget exhausted");
       }
-      published = true;
-      // Re-check AFTER the formal copy write, BEFORE index.json: a deadline
-      // that expired here must withdraw the not-yet-accounted new copy so the
-      // old index and disk stay consistent (#8).
-      if (ctx.spent()) {
-        if (!destExisted) { try { await fs2.unlink(dest); } catch (_) { /* best effort */ } }
-        throw new Error("image transfer budget exhausted");
+      if (!reusable) {
+        const bytes = staged.tmp ? await fs2.readFile(staged.tmp) : staged.bytes;
+        // Re-check the budget AFTER the (potentially slow) staged read, BEFORE
+        // writing the formal copy: a deadline that expired during the read must
+        // abort with the old index and no formal copy left behind (#8).
+        if (ctx.spent()) throw new Error("image transfer budget exhausted");
+        try { await fs2.writeFile(dest, bytes); } catch (e) {
+          // A brand-new formal copy can exist as a PARTIAL write (disk full,
+          // quota, I/O error). It has no index entry and no quota record, so
+          // withdraw it before throwing. An OVERWRITE of a pre-existing copy is
+          // left alone: that copy is still the valid, versioned one (#4).
+          if (!destExisted) { try { await fs2.unlink(dest); } catch (_) { /* absent / best effort */ } }
+          throw new Error("publish write failed: " + (e && e.message ? e.message : String(e)));
+        }
+        published = true;
+        // Re-check AFTER the formal copy write, BEFORE index.json: a deadline
+        // that expired here must withdraw the not-yet-accounted new copy so the
+        // old index and disk stay consistent (#8).
+        if (ctx.spent()) {
+          if (!destExisted) { try { await fs2.unlink(dest); } catch (_) { /* best effort */ } }
+          throw new Error("image transfer budget exhausted");
+        }
       }
     } else if (!destExisted) {
       // Pure cache-hit path and the copy vanished before commit: let the
@@ -363,7 +402,9 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     // already published — returning success while a deadline crossed during
     // the index write blocks eviction would leave the cache over the limit
     // (61 files, a 61st index entry) (#3).
-    await evictLocked(fs2, ctx, index, [name], expected, true);
+    // Withdrawable by the close-out ONLY when this transaction created the
+    // entry: an overwritten pre-existing copy keeps its (still valid) bytes.
+    await evictLocked(fs2, ctx, index, [name], expected, true, i < 0 ? [name] : []);
     return { cacheFile: name, meta };
   }, deadlineMs);
 }
