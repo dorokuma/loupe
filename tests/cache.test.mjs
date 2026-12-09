@@ -1367,22 +1367,59 @@ test("commit: a stale save whose WINNING index holds the SAME key keeps that hos
   assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
 });
 
-test("commit: a stale save whose winning index lacks the key still withdraws the orphan (#2)", async () => {
+test("commit: a stale save whose winning index lacks the key still KEEPS the complete copy (#2)", async () => {
   const { cacheImageSource } = await loadCache();
   const { src, idxPath, dest } = await raceKey();
   const mem = memFs({ [idxPath]: JSON.stringify({ entries: [] }) });
   const { fs, store } = mem;
-  // Same rejected save, but the winning index claims a DIFFERENT file only: the
-  // copy we created is unaccounted for and must still be withdrawn so no
-  // unindexed orphan is left on disk.
+  // Same rejected save, but the winning index claims a DIFFERENT file only.
+  // Calling our copy "unclaimed" would need a SECOND index read, and that read
+  // can fail (EIO reads as an empty list) or go stale before the unlink — in
+  // which case a copy the winner has already hit and accounted for is deleted.
+  // The copy was complete and content-addressed the moment it was written, so
+  // it stays: no unlink, no second read, winning index intact.
   const foreign = JSON.stringify({ entries: [{ cacheFile: "abcdef123456-other.png", bytes: 7, lastAccessedAt: 9 }] });
+  const indexReads = [];
+  const origRead = fs.readFile;
+  fs.readFile = async (p2, enc) => { if (p2 === idxPath) indexReads.push(p2); return origRead(p2, enc); };
   fs.writeTextFile = async (p2) => { store.set(p2, foreign); throw new Error("writeTextFile stale snapshot"); };
   await assert.rejects(
     cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec: raceStageExec(mem), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
     /index commit failed/,
   );
-  assert.equal(store.has(dest), false, "the unaccounted new copy was withdrawn: no orphan left on disk");
+  assert.equal(store.has(dest), true, "the complete copy is left on disk");
+  assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are intact");
+  assert.equal(fs.unlinkCalls.includes(dest), false, "the copy was never even unlinked");
+  assert.equal(indexReads.length, 1, "index.json was read ONCE: no post-rejection re-read can race an unlink");
   assert.equal(store.get(idxPath), foreign, "the other host's index was never overwritten");
+  assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
+});
+
+test("commit: an index re-read failing with EIO after a rejected save never deletes a copy (#2)", async () => {
+  const { cacheImageSource } = await loadCache();
+  const { src, idxPath, dest } = await raceKey();
+  const mem = memFs({ [idxPath]: JSON.stringify({ entries: [] }) });
+  const { fs, store } = mem;
+  // The exact window the old withdrawal relied on: the save is rejected, then
+  // every later index read fails with EIO. readIndex turns that into an EMPTY
+  // list, i.e. "no host claims this name", which used to justify deleting a
+  // copy another host had already hit and indexed. No later read may happen.
+  let reads = 0;
+  const origRead = fs.readFile;
+  fs.readFile = async (p2, enc) => {
+    if (p2 === idxPath && reads++ > 0) throw new Error("EIO: i/o error, read " + p2);
+    return origRead(p2, enc);
+  };
+  fs.writeTextFile = async () => { throw new Error("writeTextFile stale snapshot"); };
+  await assert.rejects(
+    cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec: raceStageExec(mem), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+    /index commit failed/,
+  );
+  assert.equal(store.has(dest), true, "the complete copy survives the EIO re-read");
+  assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are intact");
+  assert.equal(fs.unlinkCalls.includes(dest), false, "no unlink was attempted on the copy");
+  assert.equal(reads, 1, "index.json was read exactly once (the initial snapshot)");
+  assert.equal(store.get(idxPath), JSON.stringify({ entries: [] }), "the old index is intact");
   assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
 });
 

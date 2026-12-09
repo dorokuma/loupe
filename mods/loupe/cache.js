@@ -374,7 +374,6 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     // The host `fs/promises` has no stat/rename: publish by writing bytes
     // straight to the final name. A pre-existing copy is replaced only when it
     // is CORRUPT (a re-staged key must stay repairable); a valid one is reused.
-    let published = false;
     if (staged.tmp || staged.bytes) {
       // A pre-existing copy of this key is REUSED only when it is provably the
       // SAME bytes we are about to publish: the name is versioned, so an equal
@@ -434,7 +433,6 @@ async function commitIndex(deps, staged, target, deadlineMs) {
           if (!destExisted) { try { await fs2.unlink(dest); } catch (_) { /* absent / best effort */ } }
           throw new Error("publish write failed: " + (e && e.message ? e.message : String(e)));
         }
-        published = true;
         // Re-check AFTER the formal copy write, BEFORE index.json: a deadline
         // that expired here must withdraw the not-yet-accounted new copy so the
         // old index and disk stay consistent (#8).
@@ -460,20 +458,22 @@ async function commitIndex(deps, staged, target, deadlineMs) {
       // the snapshot for any later save in this same queue task.
       expected = await ctx.save(index, expected);
     } catch (e) {
-      // Index save failed AFTER a NEW publish: undo our copy in-queue so no
-      // unaccounted orphan is left behind (an overwriting publish keeps the
-      // pre-existing generated copy, which is still valid and versioned).
-      // A rejected save means ANOTHER host won the snapshot race, so read the
-      // WINNING index first: when it already accounts for this same name, that
-      // copy is the winner's — in use and indexed — and deleting it would break
-      // a hit that already returned success (#2). An unreadable index yields no
-      // entries, i.e. no claim, and the orphan is still withdrawn.
-      if (published && !destExisted) {
-        const latest = await readIndex(fs2, ctx.indexPath);
-        if (!latest.entries.some((x) => x.cacheFile === name)) {
-          try { await fs2.unlink(dest); } catch (_) { /* best effort */ }
-        }
-      }
+      // Index save failed AFTER our copy landed: do NOT try to withdraw it.
+      // A rejected save means ANOTHER host won the snapshot race, and the only
+      // way to argue the copy is still unclaimed is a SECOND index read — one
+      // that can fail (EIO reads as an empty list) or go stale before the
+      // unlink. Either way this host could delete a complete copy the winner
+      // has already hit and accounted for, leaving a winning index that points
+      // at a missing file. Nothing can close that window: `QUEUES` only
+      // serializes THIS host and `fs/promises` has no cross-host lock. So the
+      // withdrawal is dropped rather than re-tried. It is safe to keep the
+      // file: the moment `fs.writeFile(dest, bytes)` returned, `dest` was a
+      // COMPLETE, immutable, content-addressed copy. The winner keeps its file;
+      // a later commit of the same key REUSES it (versioned name + byte
+      // comparison) and a stale index can adopt it; `clearAllCache` still
+      // reclaims every generated name. Only an unaccounted PARTIAL write — the
+      // case above, where no valid copy exists yet — is withdrawn. The private
+      // `.tmp-loupe-*` staged file is still cleaned by the caller's `finally`.
       throw new Error("index commit failed: " + (e && e.message ? e.message : String(e)));
     }
     // Quota close-out of THIS transaction: mustFinish, because the entry is
