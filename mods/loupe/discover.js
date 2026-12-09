@@ -291,14 +291,14 @@ export function buildFindArgs(dir, maxDepth, days, style = "gnu") {
 }
 
 /**
- * A STANDALONE `-printf` option token: delimited by start-of-line, whitespace
- * or a quote on the left and by whitespace, a quote, or punctuation on the
- * right. A path segment such as `/work/-printf-invalid` is neither (it has '/'
- * before and '-' after), so it can never be read as an option rejection (#7).
+ * A COMPLETE option-rejection phrase, not two unrelated words that merely share
+ * a line: `<rejection word> <predicate|primary|option> … -printf`, or
+ * `-printf …: <rejection word>`. A path such as `/work/invalid -printf` sits
+ * next to the word "invalid" in one diagnostic line, so requiring the phrase
+ * (and nothing between `-printf` and the colon) keeps it on the single-scan
+ * path (#7).
  */
-const PRINTF_OPTION_TOKEN = /(?:^|[\s'"`(])-printf(?:['"`])?(?=$|[\s:.,;)]|['"`])/im;
-/** Rejection wording that appears next to a rejected option in find diagnostics. */
-const PRINTF_REJECTION = /unknown|invalid|illegal|unrecognized|unexpected|bad option|not supported|unsupported|no such predicate/i;
+const PRINTF_REJECTION = /(?:unknown|invalid|illegal|unrecognized|unexpected|bad)\s+(?:predicate|primary|option)\b[^:\n]*-printf|-printf\b[^:\n']*:\s*(?:unknown|invalid|illegal|not supported|unsupported)/i;
 
 /**
  * True ONLY when the target's find explicitly rejects `-printf` (GNU-only).
@@ -314,12 +314,13 @@ function printfUnsupported(res) {
   // standalone-looking "-printf" token and a rejection word ("invalid"), so a
   // whole-stderr scan would read a plain missing directory such as
   // `find: '/work/invalid -printf': No such file or directory` as an option
-  // rejection and issue a second find. A line that reports a missing path or a
-  // permission problem is never a rejection (#7).
+  // rejection and issue a second find. A line that reports a FILE or I/O
+  // problem (missing, permission, `Input/output error`, `Not a directory`) is
+  // never an option rejection — the I/O error must not buy a second scan (#7).
   const lines = String(res.stderr || "").split(/\r?\n/);
   for (const line of lines) {
-    if (/no such file or directory|permission denied/i.test(line)) continue;
-    if (PRINTF_OPTION_TOKEN.test(line) && PRINTF_REJECTION.test(line)) return true;
+    if (/no such file or directory|permission denied|input\/output error|not a directory/i.test(line)) continue;
+    if (PRINTF_REJECTION.test(line)) return true;
   }
   return false;
 }
@@ -346,8 +347,13 @@ async function scanDirs(exec, dirs, { maxDepth, days, on = null, homeDir, appHom
   const isRemote = on != null;
   for (const rawDir of dirs) {
     if (!rawDir) continue;
-    // Windows drive paths: scan via PowerShell (never POSIX find).
+    // Windows drive paths: scan via THIS machine's PowerShell (never POSIX
+    // find) — and ONLY when the target IS this machine. A remote focus
+    // (on != null) has no local enumeration that could stand in for its drive
+    // path: running PowerShell here would report this box's files as the
+    // remote machine's, so an unsupported remote drive path is skipped (#4).
     if (/^[A-Za-z]:[\\/]/.test(rawDir)) {
+      if (isRemote) continue;
       const win = await scanDirsWindows(exec, [rawDir], { maxDepth, days, homeDir, appHomeDir });
       for (const e of win) results.push(e);
       continue;

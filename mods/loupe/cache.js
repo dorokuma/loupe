@@ -120,17 +120,36 @@ function timeoutFor(deadlineMs, capMs) {
 function budgetSpent(deadlineMs) {
   return remainingMs(deadlineMs) <= 0;
 }
-/** True only for a genuinely absent path: the ONE error that means "empty". */
-function isMissingDirError(e) {
+/**
+ * Host diagnostics that report a genuinely MISSING path, matched by FIELD
+ * position: the errno token or the phrase must OPEN the message (optionally
+ * behind `Error: `) or follow a `: ` field separator. Merely APPEARING inside a
+ * quoted path (`permission denied, scandir '/home/ENOENT/cache'`) is NOT a
+ * missing path — that shape is an EACCES whose path happens to spell ENOENT (#5).
+ */
+const MISSING_DIAGNOSTIC_RE = /^(?:Error:\s*)?(?:ENOENT\b|no such file or directory\b)|:\s*no such file or directory\b/i;
+/**
+ * True only for a genuinely absent path: the ONE error that means "empty".
+ * Guards BOTH call sites — a missing directory in `readdir` and a copy that
+ * vanished between `exists` and `readFile` — so the rule lives in one place.
+ */
+function isMissingPathError(e) {
   if (!e) return false;
   // A concrete errno is authoritative: ONLY ENOENT means "absent". Never OR it
   // with message text — an EACCES/EPERM/EIO diagnostic whose PATH merely
-  // contains "enoent" (e.g. /home/enoent/cache) would otherwise be read as an
-  // empty directory and silently drop the accounting (#5).
+  // contains "enoent" would otherwise be read as absent and silently drop the
+  // accounting (#5).
   if (typeof e.code === "string" && e.code.length > 0) return e.code === "ENOENT";
-  // No code at all (text-only host diagnostics): accept the host's missing-path
-  // phrasings only.
-  return /\bENOENT\b|no such file or directory/i.test(String(e.message));
+  // No code at all (text-only host diagnostics): judge the error FIELD only,
+  // never a substring of the quoted path.
+  return MISSING_DIAGNOSTIC_RE.test(String(e.message));
+}
+/** Byte-for-byte equality of two buffers: length first, then FNV-1a 64. */
+function sameBytes(a, b) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return false;
+  if (a.length !== b.length) return false;
+  if (a.length === 0) return true;
+  return fnv1a64Bytes(a) === fnv1a64Bytes(b);
 }
 /** Message of a thrown value, for a stable error prefix. */
 function errText(e) {
@@ -285,13 +304,25 @@ async function evictLocked(fs, ctx, index, protect, expected, mustFinish = false
   // evictIfNeeded path never sets mustFinish, so its deadline semantics and its
   // accounting of undeleted files are untouched.
   if (mustFinish && (count > MAX_CACHE_FILES || total > MAX_CACHE_TOTAL_BYTES)) {
+    const stuck = [];
     for (const name of withdraw) {
-      try { await fs.unlink(`${ctx.dir}/${name}`); } catch (_) { /* already gone */ }
+      let gone = false;
+      try { await fs.unlink(`${ctx.dir}/${name}`); gone = true; }
+      catch (_) {
+        // A failed withdrawal (locked directory, Windows sharing violation,
+        // EPERM, EIO) leaves the file ON DISK. Un-accounting it would hide a
+        // real 61st copy from every later eviction and lose the quota record,
+        // so its committed index entry stays until the copy is really gone.
+        // Only a CONFIRMED absence may be dropped (#3).
+        try { gone = !(await fs.exists(`${ctx.dir}/${name}`)); } catch (_) { gone = false; }
+      }
+      if (!gone) { stuck.push(name); continue; }
       const k = index.entries.findIndex((x) => x.cacheFile === name);
       if (k >= 0) index.entries.splice(k, 1);
       snapshot = await ctx.save(index, snapshot);
     }
-    throw new Error("cache quota exceeded: unable to evict locked entries");
+    throw new Error("cache quota exceeded: unable to evict locked entries" +
+      (stuck.length ? "; withdrawal failed for " + stuck.join(", ") : ""));
   }
   return snapshot;
 }
@@ -336,22 +367,41 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     // is CORRUPT (a re-staged key must stay repairable); a valid one is reused.
     let published = false;
     if (staged.tmp || staged.bytes) {
-      // A pre-existing copy of this key is REUSED when it still parses as a
-      // valid image: the name is versioned, so those bytes already ARE this
-      // image, and rewriting them can only truncate a good copy on ENOSPC
-      // (a remote small file always arrives with `bytes`, so it used to be
-      // rewritten on every hit). Only a new key or a corrupt prior copy is
-      // written (#4); a reused copy is left byte-for-byte and only its index
-      // record below is refreshed.
+      // A pre-existing copy of this key is REUSED only when it is provably the
+      // SAME bytes we are about to publish: the name is versioned, so an equal
+      // copy already IS this image and rewriting it can only truncate a good
+      // copy on ENOSPC. A header parse alone is NOT proof — a PNG truncated to
+      // its 24-byte signature + IHDR still parses (width and height live
+      // there), so trusting it would hand the caller a broken file while the
+      // index recorded the full size. A mismatching copy is repaired (#4).
       let reusable = false;
+      let pending = null;
       if (destExisted) {
-        try { reusable = !!parseImageMeta(await fs2.readFile(dest)); } catch (_) { reusable = false; }
+        // A READ failure is not a CONTENT failure: an EIO/EPERM while reading
+        // the existing copy must be reported as-is, never mistaken for
+        // corruption and overwritten (#4). Only a copy that vanished between
+        // `exists` and `readFile` counts as "needs writing".
+        let existing = null;
+        try { existing = await fs2.readFile(dest); }
+        catch (e) {
+          if (!isMissingPathError(e)) throw new Error("cache read failed: " + errText(e));
+        }
+        if (existing && parseImageMeta(existing)) {
+          if (staged.bytes) {
+            reusable = sameBytes(existing, staged.bytes);
+          } else if (staged.tmp) {
+            // Read the staged bytes once: they are both the comparison target
+            // and (when they differ) the repair payload below.
+            pending = await fs2.readFile(staged.tmp);
+            reusable = sameBytes(existing, pending);
+          }
+        }
         // Same publish-boundary rule as below: no side effect yet, so a spent
         // budget aborts with the old index and the old copy untouched (#8).
         if (ctx.spent()) throw new Error("image transfer budget exhausted");
       }
       if (!reusable) {
-        const bytes = staged.tmp ? await fs2.readFile(staged.tmp) : staged.bytes;
+        const bytes = pending || (staged.tmp ? await fs2.readFile(staged.tmp) : staged.bytes);
         // Re-check the budget AFTER the (potentially slow) staged read, BEFORE
         // writing the formal copy: a deadline that expired during the read must
         // abort with the old index and no formal copy left behind (#8).
@@ -926,7 +976,7 @@ export function clearAllCache(deps, deadlineMs = null) {
       // anything else keeps the current snapshot and reports the error (#5).
       try { names = await fs2.readdir(ctx.dir); }
       catch (e) {
-        if (!isMissingDirError(e)) throw new Error("cache enumeration failed: " + errText(e));
+        if (!isMissingPathError(e)) throw new Error("cache enumeration failed: " + errText(e));
         names = [];
       }
       for (const name of names) {
@@ -944,7 +994,7 @@ export function clearAllCache(deps, deadlineMs = null) {
       let after;
       try { after = new Set(await fs2.readdir(ctx.dir)); }
       catch (e) {
-        if (!isMissingDirError(e)) throw new Error("cache enumeration failed: " + errText(e));
+        if (!isMissingPathError(e)) throw new Error("cache enumeration failed: " + errText(e));
         after = new Set();
       }
       const remaining = index.entries.filter((e) => after.has(e.cacheFile));

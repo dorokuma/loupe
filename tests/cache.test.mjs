@@ -392,27 +392,36 @@ test("clearAllCache: a failed directory read never commits an empty index (#5)",
     assert.ok(idx.entries.some((e) => e.cacheFile === n1), "undeleted residue is still accounted for in the index");
   }
 
-  // Case 3: a CONCRETE errno is authoritative. An EACCES diagnostic whose
-  // path merely CONTAINS "enoent" is not a missing directory: the enumeration
-  // must fail and keep the index (it used to be read as "empty" and committed).
-  {
-    const home = "/home/enoent/cache";
+  // Case 3: a failure is a failure — neither a CONCRETE errno nor a TEXT-ONLY
+  // host diagnostic may be read as "the directory is absent". The fixture path
+  // really does contain the word ENOENT, so a whole-message scan mistakes it
+  // for the error field and commits an EMPTY index (losing every entry).
+  for (const [label, mk] of [
+    ["with code", (p2) => { const e = new Error(`EACCES: permission denied, scandir '${p2}'`); e.code = "EACCES"; return e; }],
+    ["without code", (p2) => new Error(`permission denied, scandir '${p2}'`)],
+  ]) {
+    const home = "/home/ENOENT/cache";
     const enoentIdx = `${home}/data/loupe/index.json`;
     const seeded2 = JSON.stringify({ entries: [{ cacheFile: n1, bytes: 1, lastAccessedAt: 1 }] });
     const { fs, store } = memFs({ [enoentIdx]: seeded2, [`${home}/data/loupe/${n1}`]: PNG });
-    fs.readdir = async (p2) => { const e = new Error(`EACCES: permission denied, scandir '${p2}'`); e.code = "EACCES"; throw e; };
+    fs.readdir = async (p2) => { throw mk(p2); };
     await assert.rejects(
       clearAllCache({ exec: execStub(fs), fs, appHomeDir: home, writeTextFile: fs.writeTextFile }),
       /cache enumeration failed/,
+      `EACCES (${label}) must fail the enumeration`,
     );
-    assert.equal(store.get(enoentIdx), seeded2, "index untouched — an EACCES path is not 'missing'");
-    assert.ok(store.has(`${home}/data/loupe/${n1}`), "nothing was deleted on a failed enumeration");
+    assert.equal(store.get(enoentIdx), seeded2, `index untouched (${label}) — an EACCES path is not 'missing'`);
+    assert.ok(store.has(`${home}/data/loupe/${n1}`), `nothing was deleted on a failed enumeration (${label})`);
   }
 
-  // ENOENT really is "nothing there": still a clean, empty result.
-  {
+  // ENOENT really is "nothing there": still a clean, empty result, in both the
+  // coded and the text-only host diagnostic forms.
+  for (const mk of [
+    (p2) => { const e = new Error("ENOENT " + p2); e.code = "ENOENT"; return e; },
+    (p2) => new Error(`ENOENT: no such file or directory, scandir '${p2}'`),
+  ]) {
     const { fs } = memFs();
-    fs.readdir = async (p2) => { const e = new Error("ENOENT " + p2); e.code = "ENOENT"; throw e; };
+    fs.readdir = async (p2) => { throw mk(p2); };
     assert.equal(await clearAllCache({ exec: execStub(fs), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }), 0);
   }
 });
@@ -1037,3 +1046,117 @@ test("regression: a concurrent transfer never reaps another transfer's in-flight
   assert.ok(store.has(`${APP}/data/loupe/${aRes.cacheFile}`), "A published its copy");
   assert.match(b.cacheFile, /^[0-9a-f]{12}-b\.png$/);
 });
+
+test("quota close-out whose withdrawal ALSO fails keeps the 61st index entry (#3)", async () => {
+  const { cacheImageSource, MAX_CACHE_FILES, makeCacheFileName } = await loadCache();
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const names = Array.from({ length: MAX_CACHE_FILES }, (_, i) =>
+    makeCacheFileName({ kind: "file", machine: null, pathOrUrl: `/tmp/lockall${i}.png`, mtimeSec: i, size: 1 }));
+  const entries = names.map((cacheFile, i) => ({ cacheFile, bytes: 1, lastAccessedAt: 1000 + i }));
+  const initial = { [idxPath]: JSON.stringify({ entries }) };
+  for (const n of names) initial[`${APP}/data/loupe/${n}`] = PNG;
+  initial["/tmp/61st-lockall.png"] = PNG;
+  const { fs, store } = memFs(initial);
+  const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: "/tmp/61st-lockall.png", mtimeSec: 1000, size: PNG.length });
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  // EVERY unlink fails: the 60 older copies (locked directory) AND the new 61st
+  // copy (Windows sharing violation / EPERM). The close-out cannot bring the
+  // cache under quota, so it must fail loudly — but the 61st file is STILL ON
+  // DISK, so its committed index record must stay too. Dropping it (what the
+  // withdraw loop used to do) hides a real 61st file from every later eviction.
+  fs.unlink = async (p2) => { fs.unlinkCalls.push(p2); throw new Error("EACCES " + p2); };
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  await assert.rejects(
+    cacheImageSource({ kind: "file", pathOrUrl: "/tmp/61st-lockall.png" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+    /cache quota exceeded: unable to evict locked entries; withdrawal failed for/,
+  );
+  assert.ok(store.has(dest), "the undeletable 61st copy is still on disk");
+  const idx = JSON.parse(store.get(idxPath));
+  assert.equal(idx.entries.length, MAX_CACHE_FILES + 1, "the index still accounts for every file on disk");
+  assert.ok(idx.entries.some((e) => e.cacheFile === cacheFile), "the 61st entry was NOT dropped while its file survives");
+});
+
+test("existing copy reuse: bytes must MATCH; a header-only truncated copy is repaired (#4)", async () => {
+  const { cacheImageSource, makeCacheFileName } = await loadCache();
+  const { parseImageMeta } = (await loadModule("image-meta.js", makeContext(), {})).namespace;
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const src = "/remote/reuse.png";
+  const machine = "vps/reuse";
+  const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  const b64 = Buffer.from(PNG).toString("base64");
+  const idx = JSON.stringify({ entries: [{ cacheFile, bytes: PNG.length, lastAccessedAt: 1 }] });
+  const remoteExec = (fs, store) => execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-remote") return { code: 0, stdout: `1000\t${PNG.length}\n${b64}`, stderr: "" };
+    throw new Error("unexpected exec " + cmd);
+  });
+
+  // (a) A PNG truncated to its 24-byte signature + IHDR STILL parses (width and
+  // height live there), so a header parse alone returns a broken file while the
+  // index records the full size. The full bytes are in hand: repair the copy.
+  {
+    const truncated = PNG.slice(0, 24);
+    assert.ok(parseImageMeta(truncated), "fixture: the truncated copy is header-valid (the false positive)");
+    assert.equal(parseImageMeta(truncated).width, 3, "fixture: width still parses from the header");
+    const { fs, store } = memFs({ [dest]: truncated, [idxPath]: idx });
+    const exec = remoteExec(fs, store);
+    const item = await cacheImageSource({ kind: "file", pathOrUrl: src, machine }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+    assert.equal(item.cacheFile, cacheFile, "same versioned key");
+    assert.equal(Buffer.compare(Buffer.from(store.get(dest)), Buffer.from(PNG)), 0,
+      "the truncated copy was repaired to the complete bytes instead of being returned");
+    assert.equal(item.bytes, PNG.length, "the reported size matches the repaired copy");
+  }
+
+  // (c) An identical existing copy is a true hit: reused with ZERO writes.
+  {
+    const { fs, store } = memFs({ [dest]: PNG, [idxPath]: idx });
+    const exec = remoteExec(fs, store);
+    const writes = [];
+    const origWrite = fs.writeFile;
+    fs.writeFile = async (p2, c) => { writes.push(p2); return origWrite(p2, c); };
+    const item = await cacheImageSource({ kind: "file", pathOrUrl: src, machine }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+    assert.equal(item.cacheFile, cacheFile, "the valid existing copy is what the caller gets back");
+    assert.equal(writes.length, 0, "an identical copy is reused with zero writes");
+    assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are untouched");
+  }
+});
+
+test("existing copy read error (EIO) never overwrites the valid copy (#4)", async () => {
+  const { cacheImageSource, makeCacheFileName } = await loadCache();
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const src = "/remote/reuse-io.png";
+  const machine = "vps/reuse";
+  const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  const b64 = Buffer.from(PNG).toString("base64");
+  const idx = JSON.stringify({ entries: [{ cacheFile, bytes: PNG.length, lastAccessedAt: 1 }] });
+  const { fs, store } = memFs({ [dest]: PNG, [idxPath]: idx });
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-remote") return { code: 0, stdout: `1000\t${PNG.length}\n${b64}`, stderr: "" };
+    throw new Error("unexpected exec " + cmd);
+  });
+  // Reading the existing copy fails with a real I/O error (EIO). That is a READ
+  // failure, not a content failure: it must propagate as a read error and must
+  // NEVER be mistaken for a corrupt copy and overwritten.
+  const origRead = fs.readFile;
+  let destReads = 0;
+  fs.readFile = async (p2, enc) => {
+    if (p2 === dest) { destReads++; const e = new Error(`EIO: i/o error, open '${p2}'`); e.code = "EIO"; throw e; }
+    return origRead(p2, enc);
+  };
+  const writes = [];
+  const origWrite = fs.writeFile;
+  fs.writeFile = async (p2, c) => { writes.push(p2); return origWrite(p2, c); };
+  await assert.rejects(
+    cacheImageSource({ kind: "file", pathOrUrl: src, machine }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
+    /cache read failed/,
+  );
+  assert.equal(destReads, 1, "the existing copy was read exactly once");
+  assert.equal(writes.includes(dest), false, "a read error never overwrites the existing copy");
+  assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "the existing copy is byte-for-byte intact");
+});
+

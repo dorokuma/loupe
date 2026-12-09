@@ -497,3 +497,47 @@ test("REAL find: special-char cwd itself holds new/old/excluded images; sentinel
     try { fs.unlinkSync(sentinel); } catch (_) { /* absent is expected */ }
   }
 });
+
+test("remote drive-letter cwd: never enumerated by the LOCAL PowerShell host (#4)", async () => {
+  const calls = [];
+  const items = await discoverRecentImages({
+    exec: async (cmd, args, opts) => {
+      calls.push({ cmd, args: plain(args), on: opts?.on || null });
+      if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
+      if (cmd === "powershell.exe") return { code: 0, stdout: "1700000000\t123\tC:/proj/local-only.png", stderr: "" };
+      return { code: 0, stdout: "1700000000\t123\t/home/r/pic.png", stderr: "" };
+    },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    homeDir: "/home/me", appHomeDir: "/home/me/.config/herdr-app",
+    platform: "linux",
+    focusCtx: { terminal: null, machine: "vps/a", cwd: "C:\\proj" },
+  });
+  assert.equal(calls.filter((c) => c.cmd === "powershell.exe").length, 0,
+    "a remote focus never runs the LOCAL PowerShell scanner");
+  assert.equal(items.some((x) => String(x.pathOrUrl).startsWith("C:/proj")), false,
+    "no local drive enumeration is reported as the remote machine's");
+});
+
+test("remote find: 'Input/output error' beside a -printf-looking path never retries BSD (#7)", async () => {
+  const dir = "/work/invalid -printf";
+  const calls = [];
+  await discoverRecentImages({
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
+      if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
+      calls.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
+      // One diagnostic line holds BOTH a standalone-looking "-printf" token and
+      // the word "invalid" (from the path) — but the failure is an I/O error on
+      // a file, not a rejected option, so no BSD retry may be issued.
+      if (args[0] === dir) return { code: 1, stdout: "", stderr: `find: '${dir}': Input/output error` };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    homeDir: "/nonexistent", appHomeDir: "/nonexistent-app", platform: "linux",
+    focusCtx: { terminal: null, machine: "vps/ioerr", cwd: dir },
+  });
+  const hits = calls.filter((c) => c.dir === dir);
+  assert.equal(hits.length, 1, "an I/O error is not an option rejection: exactly one find");
+  assert.ok(hits[0].gnu && !hits[0].bsd, "only the GNU -printf attempt ran");
+  assert.equal(hits[0].on, "vps/ioerr", "the single attempt stayed on the remote machine");
+});
