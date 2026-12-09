@@ -72,23 +72,26 @@ TMP_DIR=""
 # Every stage dir this script creates is recorded here so the EXIT trap can
 # reap it on ANY path: FIFO / invalid JSON / preflight failure / normal
 # rollback. IV_KEEP_STAGE=1 is the sole opt-out, for manual rollback recovery.
-STAGE_DIRS=""
+# A Bash ARRAY keeps paths with spaces / glob metacharacters intact: quote
+# every expansion below (never `for d in $STAGE_DIRS`, which would split and
+# glob and could feed a wrong path to `rm -rf`).
+STAGE_DIRS=()
 cleanup_tmp() {
-  [ -z "$TMP_DIR" ] || rm -rf "$TMP_DIR"
+  [ -z "$TMP_DIR" ] || rm -rf -- "$TMP_DIR"
   local d
-  for d in $STAGE_DIRS; do
+  for d in "${STAGE_DIRS[@]}"; do
     [ -z "$d" ] && continue
     if [ "${IV_KEEP_STAGE:-0}" = "1" ]; then
       [ -d "$d" ] && echo "install.sh: kept stage for manual recovery: $d" >&2
     else
-      rm -rf "$d"
+      rm -rf -- "$d"
     fi
   done
 }
 trap cleanup_tmp EXIT INT TERM
 # Register every stage path at creation time (call directly, no subshell).
 remember_stage() {
-  STAGE_DIRS="$STAGE_DIRS $1"
+  STAGE_DIRS+=("$1")
 }
 
 if [ -n "$SRC_DIR" ] && [ -d "$SRC_DIR/mods/$MOD_NAME" ]; then
@@ -158,6 +161,26 @@ fi
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
+# Handle a finished transaction by its exit status:
+#   0 = ok (caller continues)
+#   2 = publish failed and was rolled back cleanly -> normal cleanup, exit 1
+#   3 = ROLLBACK FAILED -> the stage holds the only backups; keep it, print the
+#       path (python already did), and preserve the outer exit code 3.
+#   *  = any other failure -> normal cleanup, exit 1
+tx_status() {
+  local rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3)
+      IV_KEEP_STAGE=1
+      echo "install.sh: transaction rollback FAILED (exit 3). Backup stage was KEPT for manual recovery." >&2
+      exit 3 ;;
+    *)
+      echo "install.sh: $* (transaction exit $rc)" >&2
+      exit 1 ;;
+  esac
+}
+
 # --------------------------------------------------------------- transaction --
 # Shared publish transaction (python3). argv: home stage. Reads stage/plan.json:
 #   {"publish":[{op,rel,...}]}. Ops: writeFile(newFile), mkdir, swapDir(newDir),
@@ -174,6 +197,7 @@ journal = os.path.join(stage, "journal.json")
 backup_root = os.path.join(stage, "backup")
 steps_done = []
 inject = os.environ.get("LOUPE_TEST_FAIL_STEP", "")
+rb_fail = os.environ.get("LOUPE_TEST_ROLLBACK_FAIL", "")
 
 def save_journal():
     with open(journal, "w", encoding="utf-8") as f:
@@ -360,6 +384,10 @@ try:
         raise RuntimeError("INJECTED failure after all publish steps")
 except BaseException as e:
     errors = []
+    if rb_fail:
+        # Test-only: force a rollback failure on the named step so the exit-3
+        # "keep the backup stage" path can be exercised deterministically.
+        errors.append(rb_fail + ": INJECTED rollback failure")
     for s in reversed(steps_done):
         try:
             rollback_step(s)
@@ -535,8 +563,8 @@ with open(os.path.join(stage, "plan.json"), "w", encoding="utf-8") as f:
     json.dump({"publish": publish}, f)
 PY
 
-  run_transaction || fail "uninstall transaction failed (rolled back or see message above)"
-  rm -rf "$stage"
+  run_transaction || tx_status "uninstall transaction failed (rolled back or see message above)"
+  rm -rf -- "$stage"
   echo "Uninstall complete."
 }
 
@@ -769,16 +797,16 @@ with open(os.path.join(stage, "missing"), "w", encoding="utf-8") as f:
     f.write("".join(m + "\n" for m in missing))
 PY
 
-  run_transaction || fail "install transaction failed (rolled back or see message above)"
+  run_transaction || tx_status "install transaction failed (rolled back or see message above)"
   if [ -s "$stage/missing" ]; then
     echo "warning: herdr-app has not written these files yet:"
     while IFS= read -r rel; do echo "  - $rel"; done < "$stage/missing"
     echo "  Start herdr-app once so it writes them, then run this installer again to"
     echo "  add the Loupe panel and shortcut. The mod files are already in place."
-    rm -rf "$stage"
+    rm -rf -- "$stage"
     echo "Mod files installed: $HERDR_HOME/mods/$MOD_NAME (panel and shortcut pending)"
   else
-    rm -rf "$stage"
+    rm -rf -- "$stage"
     echo "Install complete: $HERDR_HOME/mods/$MOD_NAME"
   fi
   echo "Run 'herdr-app check $HERDR_HOME/mods/$MOD_NAME' to verify the installed copy."

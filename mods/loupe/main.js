@@ -5,7 +5,7 @@ import { v_flex, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
 import {
   theme, settings, props, checking, run, closeOverlay, openOverlay,
   exec, hc, home, appHome, shared, setShared, notify, focused, spaces,
-  layout, window as herdrWindow,
+  layout, window as herdrWindow, writeTextFile,
 } from "herdr";
 import * as fs from "fs/promises";
 import { discoverRecentImages } from "./discover.js";
@@ -105,7 +105,7 @@ async function popWindow(item) {
     if (!full.relPath || !full.width) {
       full = await cacheImageSource(
         { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source },
-        { exec, fs, appHomeDir: appHome(), platform: localPlatform() },
+        { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
         Date.now() + PREVIEW_BUDGET_MS,
       );
       if (Date.now() >= popDeadline) return; // drop popup at/past the shared budget
@@ -312,7 +312,7 @@ class PanelMode {
       try {
         const cached = await cacheImageSource(
           { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source },
-          { exec, fs, appHomeDir: appHome(), platform: localPlatform() },
+          { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
           deadlineMs,
         );
         if (Date.now() >= deadlineMs) return; // no preview at/past the budget
@@ -333,14 +333,14 @@ class PanelMode {
   }
 
   async clearCache(cx) {
-    try { await clearAllCache({ fs, exec, appHomeDir: appHome() }); this.preview = null; this.previewFor = null; }
+    try { await clearAllCache({ fs, exec, appHomeDir: appHome(), writeTextFile }); this.preview = null; this.previewFor = null; }
     catch (e) { this.error = e && e.message ? e.message : String(e); }
     this.host.cxNotify();
   }
 
   async deleteOne(cx) {
     if (!this.preview) return;
-    try { await deleteCachedEntry(this.preview.cacheFile, { fs, exec, appHomeDir: appHome() }); }
+    try { await deleteCachedEntry(this.preview.cacheFile, { fs, exec, appHomeDir: appHome(), writeTextFile }); }
     catch (_) { /* ignore */ }
     this.preview = null; this.previewFor = null;
     this.host.cxNotify();

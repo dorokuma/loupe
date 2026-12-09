@@ -1,6 +1,6 @@
 // Terminal link handler: cache the clicked image and pop a floating window.
 // Pure QuickJS ESM: no Buffer/URL/atob/btoa/timers/node:*.
-import { exec, openOverlay, notify, setShared, appHome, home, window as herdrWindow } from "herdr";
+import { exec, openOverlay, notify, setShared, appHome, home, window as herdrWindow, writeTextFile } from "herdr";
 import * as fs from "fs/promises";
 import { parseRawLinkTarget, expandHome, resolveHomeFor, needsHomeExpansion } from "./discover.js";
 import { cacheImageSource } from "./cache.js";
@@ -58,7 +58,7 @@ export async function handleLink(click) {
 
     const item = await cacheImageSource(
       { kind, pathOrUrl, machine, label: machine ? `remote:${machine}` : "terminal" },
-      { exec, fs, appHomeDir: appHome(), platform },
+      { exec, fs, appHomeDir: appHome(), platform, writeTextFile },
       deadlineMs,
     );
 

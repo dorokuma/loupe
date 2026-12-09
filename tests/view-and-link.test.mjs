@@ -6,10 +6,26 @@ import { makeContext, loadModule } from "./harness.mjs";
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 3, 0, 0, 0, 5, 8, 2]);
 const PNG_B = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 9, 0, 0, 0, 7, 8, 2]);
 
-function herdrMock(overrides = {}) {
+function herdrMock(overrides = {}, textStore = null) {
   const calls = [];
+  // Host writeTextFile contract: replace atomically ONLY if the file still
+  // equals `expected` (null = must not exist). Strictly validate that here so
+  // a stale/incorrect snapshot fails loudly in tests. `textStore` is the SAME
+  // Map fsMock uses, so readIndex sees exactly what writeTextFile published.
+  const store = textStore || new Map();
+  const writeTextFile = async (p, text, expected) => {
+    const current = store.has(p) && typeof store.get(p) === "string" ? store.get(p) : null;
+    if (current !== expected) {
+      throw new Error(`writeTextFile stale snapshot for ${p}: expected ${JSON.stringify(expected)}, current ${JSON.stringify(current)}`);
+    }
+    store.set(p, text);
+    calls.push(["writeTextFile", p, text, expected]);
+    return null;
+  };
   const mock = {
     calls,
+    __textStore: store,
+    writeTextFile,
     exec: async (...a) => { calls.push(["exec", ...a]); return { code: 0, stdout: "", stderr: "" }; },
     hc: async (...a) => { calls.push(["hc", ...a]); return { code: 0, stdout: "", stderr: "" }; },
     openOverlay: (spec) => { calls.push(["openOverlay", spec]); return "ov1"; },
@@ -89,10 +105,10 @@ const gpui = (log) => ({
 });
 
 test("handleLink: caches, opens a keyed window with props.item, sets shared, returns handled", async () => {
-  const { store } = fsMock();
-  const herdr = herdrMock({ exec: execWithPng(store) });
+  const { store, fs } = fsMock();
+  const herdr = herdrMock({ exec: execWithPng(store) }, store);
   const ctx = makeContext();
-  const mocks = { herdr, "fs/promises": fsMock(store).fs };
+  const mocks = { herdr, "fs/promises": fs };
   const link = (await loadModule("link.js", ctx, mocks, { fresh: true })).namespace;
   const result = await link.handleLink({
     link: { kind: "file", raw: "/tmp/plot.png:12", path: "/tmp/plot.png", line: 12 },
@@ -112,10 +128,10 @@ test("handleLink: caches, opens a keyed window with props.item, sets shared, ret
 });
 
 test("handleLink: link.path===null falls back to parsing link.raw", async () => {
-  const { store } = fsMock();
-  const herdr = herdrMock({ exec: execWithPng(store) });
+  const { store, fs } = fsMock();
+  const herdr = herdrMock({ exec: execWithPng(store) }, store);
   const ctx = makeContext();
-  const link = (await loadModule("link.js", ctx, { herdr, "fs/promises": fsMock(store).fs }, { fresh: true })).namespace;
+  const link = (await loadModule("link.js", ctx, { herdr, "fs/promises": fs }, { fresh: true })).namespace;
   const result = await link.handleLink({
     link: { kind: "file", raw: "file:///tmp/fallback.png", path: null },
     source: { terminal: "t7", machine: null, cwd: "/work", pane: null, tab: null, space: null },
@@ -362,7 +378,7 @@ test("main.js: preview A→B→A — real async downloads, first A finishes LAST
       }
       throw new Error("unexpected exec " + cmd);
     },
-  });
+  }, store);
   const ctx = makeContext();
   const mocks = { herdr, "fs/promises": fsMem, ...gpui([]) };
   const main = (await loadModule("main.js", ctx, mocks, { fresh: true })).namespace;
@@ -400,6 +416,18 @@ test("main.js: preview A→B→A — real async downloads, first A finishes LAST
   assert.ok(winner && winner.width === 4, "current A3 preview landed (4x8)");
   assert.equal(pm.previewFor, keyA, "previewFor remains the last selection");
   assert.equal(pm.previewPending, false, "pending cleared by the current request");
+  // #4: the production path MUST publish index.json through the host's
+  // optimistic writeTextFile (same-dir atomic replace), and each save's
+  // expected must match the prior write's text exactly (null only for the
+  // first create). Consecutive commits therefore all succeed.
+  const wts = herdr.calls.filter(([c]) => c === "writeTextFile");
+  assert.ok(wts.length >= 2, "index published via host writeTextFile for each commit");
+  let last = null;
+  for (const [, p, text, expected] of wts) {
+    assert.equal(p, "/root/.config/herdr-app/data/loupe/index.json");
+    assert.equal(expected, last, "expected snapshot chains from the previous write");
+    last = text;
+  }
 });
 
 test("main.js: PanelMode refresh() actually routes remote scans to the focused machine", async () => {
@@ -432,7 +460,7 @@ test("main.js: PanelMode refresh() actually routes remote scans to the focused m
 });
 
 test("handleLink: remote ABSOLUTE path never probes $HOME (works even when HOME probe fails)", async () => {
-  const { store } = fsMock();
+  const { store, fs } = fsMock();
   const execs = [];
   const herdr = herdrMock({
     exec: async (cmd, args, opts) => {
@@ -448,9 +476,9 @@ test("handleLink: remote ABSOLUTE path never probes $HOME (works even when HOME 
       if (cmd === "rm") { store.delete(args[args.length - 1]); return { code: 0 }; }
       throw new Error("unexpected " + cmd);
     },
-  });
+  }, store);
   const ctx = makeContext();
-  const link = (await loadModule("link.js", ctx, { herdr, "fs/promises": fsMock(store).fs }, { fresh: true })).namespace;
+  const link = (await loadModule("link.js", ctx, { herdr, "fs/promises": fs }, { fresh: true })).namespace;
   const result = await link.handleLink({
     link: { kind: "file", raw: "/data/absolute.png", path: null },
     source: { terminal: "t9", machine: "vps/t7", cwd: "/data", pane: null, tab: null, space: "s1" },
@@ -479,10 +507,10 @@ test("handleLink: remote ~/ with HOME resolution failure notifies warning, no ov
 });
 
 test("handleLink: local raw ~/ path expands via local home() (regression)", async () => {
-  const { store } = fsMock();
-  const herdr = herdrMock({ exec: execWithPng(store), home: () => "/home/local-user" });
+  const { store, fs } = fsMock();
+  const herdr = herdrMock({ exec: execWithPng(store), home: () => "/home/local-user" }, store);
   const ctx = makeContext();
-  const link = (await loadModule("link.js", ctx, { herdr, "fs/promises": fsMock(store).fs }, { fresh: true })).namespace;
+  const link = (await loadModule("link.js", ctx, { herdr, "fs/promises": fs }, { fresh: true })).namespace;
   const result = await link.handleLink({
     link: { kind: "file", raw: "~/pics/x.png", path: null },
     source: { terminal: "t7", machine: null, cwd: "/work", pane: null, tab: null, space: null },
@@ -493,7 +521,7 @@ test("handleLink: local raw ~/ path expands via local home() (regression)", asyn
 });
 
 test("handleLink: budget spent at the boundary → no overlay, no shared write, warning", async () => {
-  const { store } = fsMock();
+  const { store, fs } = fsMock();
   const idxPath = "/root/.config/herdr-app/data/loupe/index.json";
   store.set(idxPath, JSON.stringify({ entries: [] }));
   let now = Date.now();
@@ -512,9 +540,9 @@ test("handleLink: budget spent at the boundary → no overlay, no shared write, 
       if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); now = deadline + 1; return { code: 0, stdout: `${PNG.length}\n` } }
       throw new Error("unexpected " + cmd);
     },
-  });
+  }, store);
   const ctx = makeContext({ Date: fakeDate });
-  const link = (await loadModule("link.js", ctx, { herdr, "fs/promises": fsMock(store).fs }, { fresh: true })).namespace;
+  const link = (await loadModule("link.js", ctx, { herdr, "fs/promises": fs }, { fresh: true })).namespace;
   const result = await link.handleLink({
     link: { kind: "file", raw: "/tmp/slow.png", path: "/tmp/slow.png" },
     source: { terminal: "t7", machine: null, cwd: "/work" },

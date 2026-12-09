@@ -102,44 +102,57 @@ jobs:
           node --test --test-reporter=spec @files
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Exercise install.ps1 in an isolated sandbox
-        shell: pwsh
+      - name: Exercise install.ps1 in an isolated sandbox (Windows PowerShell 5.1)
+        # `shell: powershell` is the real Windows PowerShell 5.1 engine.
+        # `pwsh` is PowerShell 7 and would NOT prove the 5.1 File.Replace /
+        # StrictMode fixes the reviewer flagged.
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $sb = Join-Path $env:TEMP 'loupe-ci-sb'
-          $home = Join-Path $sb 'home'
+          $sandboxHome = Join-Path $sb 'home'
           if (Test-Path -LiteralPath $sb) { Remove-Item -LiteralPath $sb -Recurse -Force }
-          New-Item -ItemType Directory -Force -Path $home | Out-Null
-          $env:HERDR_APP_HOME = $home
+          New-Item -ItemType Directory -Force -Path $sandboxHome | Out-Null
+          $env:HERDR_APP_HOME = $sandboxHome
           $script = (Resolve-Path 'install.ps1').Path
-          $root = (Get-Location).Path
 
-          # First install: no manifest, no layout/keys, existing layout+keys.
-          $layoutDir = Join-Path $home 'layouts'
+          # First install: '{}' layout (empty property set) + empty global keys.
+          $layoutDir = Join-Path $sandboxHome 'layouts'
           New-Item -ItemType Directory -Force -Path $layoutDir | Out-Null
-          '{}' | Set-Content -LiteralPath (Join-Path $layoutDir 'Magpie.json') -Encoding utf8
-          '{"global":{}}' | Set-Content -LiteralPath (Join-Path $home 'keys.json') -Encoding utf8
+          [IO.File]::WriteAllText((Join-Path $layoutDir 'Magpie.json'), '{}')
+          [IO.File]::WriteAllText((Join-Path $sandboxHome 'keys.json'), '{"global":{}}')
           & $script
           if ($LASTEXITCODE -ne 0) { throw "first install failed: $LASTEXITCODE" }
-          if (-not (Test-Path -LiteralPath (Join-Path $home 'mods\loupe\mod.json'))) { throw 'first install did not publish the mod' }
+          if (-not (Test-Path -LiteralPath (Join-Path $sandboxHome 'mods\loupe\mod.json'))) { throw 'first install did not publish the mod' }
+          $lf = [IO.File]::ReadAllText((Join-Path $layoutDir 'Magpie.json')) | ConvertFrom-Json
+          if (@($lf.link_handlers) -notcontains 'loupe') { throw 'first install did not add loupe to layout link_handlers' }
+          $kf = [IO.File]::ReadAllText((Join-Path $sandboxHome 'keys.json')) | ConvertFrom-Json
+          if ($kf.global.'ctrl-shift-i' -ne 'layout.toggle:loupe') { throw 'first install did not write the managed key' }
+          $mf = [IO.File]::ReadAllText((Join-Path $sandboxHome 'data\loupe\install-manifest.json')) | ConvertFrom-Json
+          if ([int]$mf.version -ne 3 -or $mf.mod -ne 'loupe') { throw 'first install wrote a bad manifest' }
 
-          # Reinstall: manifest now exists (StrictMode optional-property paths).
+          # Reinstall over existing config/keys: the 5.1 File.Replace $null bug
+          # used to throw here; raw-byte snapshots must restore faithfully.
           & $script
           if ($LASTEXITCODE -ne 0) { throw "reinstall failed: $LASTEXITCODE" }
+          $mf2 = [IO.File]::ReadAllText((Join-Path $sandboxHome 'data\loupe\install-manifest.json')) | ConvertFrom-Json
+          if ([int]$mf2.version -ne 3 -or $mf2.mod -ne 'loupe') { throw 'reinstall wrote a bad manifest' }
 
-          # Uninstall after the user deleted the managed shortcut.
-          $keysPath = Join-Path $home 'keys.json'
+          # Uninstall after the user deleted the managed shortcut (last key).
+          $keysPath = Join-Path $sandboxHome 'keys.json'
           $kb = [IO.File]::ReadAllText($keysPath) | ConvertFrom-Json
-          if ($kb.global.PSObject.Properties.Name -contains 'ctrl-shift-i') {
+          if ($null -ne $kb.global.PSObject.Properties['ctrl-shift-i']) {
             $kb.global.PSObject.Properties.Remove('ctrl-shift-i')
           }
           [IO.File]::WriteAllText($keysPath, ($kb | ConvertTo-Json -Depth 40))
           & $script -Uninstall
           if ($LASTEXITCODE -ne 0) { throw "uninstall failed: $LASTEXITCODE" }
-          if (Test-Path -LiteralPath (Join-Path $home 'mods\loupe')) { throw 'uninstall left the mod directory behind' }
+          if (Test-Path -LiteralPath (Join-Path $sandboxHome 'mods\loupe')) { throw 'uninstall left the mod directory behind' }
+          $kAfter = [IO.File]::ReadAllText($keysPath) | ConvertFrom-Json
+          if ($null -ne $kAfter.global.PSObject.Properties['ctrl-shift-i']) { throw 'uninstall left the managed key behind' }
 
           # No .loupe-stage-* / old-dir residue anywhere under the sandbox.
-          $residue = Get-ChildItem -LiteralPath (Join-Path $home 'mods') -Force -ErrorAction SilentlyContinue |
+          $residue = Get-ChildItem -LiteralPath (Join-Path $sandboxHome 'mods') -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -like '.loupe-*' }
           if ($residue) { throw "leftover staging dirs: $($residue.Name -join ', ')" }
-          Write-Output 'install.ps1 first/reinstall/uninstall sandbox checks passed'
+          Write-Output 'install.ps1 first/reinstall/uninstall sandbox checks passed (Windows PowerShell 5.1)'

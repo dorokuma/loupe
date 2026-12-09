@@ -51,16 +51,28 @@
 
   # A helper to write UTF-8 without a BOM (PowerShell 5.1's Set-Content -Encoding
   # UTF8 writes a BOM that breaks herdr-app's JSON parse).
-  function Write-Utf8NoBom($Path, $Text) {
-    # Same-directory temp + replace: a crash can never leave a truncated config.
-    $enc = New-Object System.Text.UTF8Encoding($false)
+  # Atomic raw-byte write: same-directory temp + Replace, so a crash can never
+  # leave a truncated config. PowerShell 5.1 binds a BARE `$null` argument to
+  # the EMPTY STRING (not a null pointer) and File.Replace then throws
+  # ArgumentException for that invalid backup path. Pass a real, valid temp
+  # backup path instead and delete it right after the swap — this works on both
+  # Windows PowerShell 5.1 and PowerShell 7 (never a naked $null).
+  function Write-BytesAtomic($Path, [byte[]]$Bytes) {
     $tmp = "$Path.tmp-$([Guid]::NewGuid().ToString('N'))"
+    $bak = "$Path.bak-$([Guid]::NewGuid().ToString('N'))"
     try {
-      [IO.File]::WriteAllText($tmp, $Text, $enc)
-      if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp, $Path, $null) } else { [IO.File]::Move($tmp, $Path) }
+      [IO.File]::WriteAllBytes($tmp, $Bytes)
+      if ([IO.File]::Exists($Path)) { [IO.File]::Replace($tmp, $Path, $bak) }
+      else { [IO.File]::Move($tmp, $Path) }
     } finally {
+      if ([IO.File]::Exists($bak)) { Remove-Item -LiteralPath $bak -Force -ErrorAction SilentlyContinue }
       if ([IO.File]::Exists($tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
+  }
+
+  function Write-Utf8NoBom($Path, $Text) {
+    $enc = New-Object System.Text.UTF8Encoding($false)
+    Write-BytesAtomic $Path $enc.GetBytes($Text)
   }
 
   # A complete, well-formed default manifest. Under Set-StrictMode Latest,
@@ -75,17 +87,18 @@
   # StrictMode-safe property access: returns $default when $obj is null, not a
   # PSCustomObject, or lacks the named property. All optional-manifest/JSON
   # reads go through these so first-install / uninstall never throws.
+  # Index the property COLLECTION directly. Under StrictMode Latest, reading
+  # `.Name` off an empty property collection throws — a `{}` layout, an empty
+  # `global` object or a user who deleted the last key all reach this path.
   function Get-Prop($Obj, $Name, $Default) {
     if ($null -eq $Obj) { return $Default }
-    if ($Obj -is [PSCustomObject] -and $Obj.PSObject.Properties.Name -contains $Name) { return $Obj.$Name }
+    if ($null -ne $Obj.PSObject.Properties[$Name]) { return $Obj.$Name }
     if (($Obj -is [System.Collections.IDictionary]) -and $Obj.Contains($Name)) { return $Obj[$Name] }
     return $Default
   }
   function Test-HasProp($Obj, $Name) {
     if ($null -eq $Obj) { return $false }
-    if ($Obj -is [PSCustomObject]) { return ($Obj.PSObject.Properties.Name -contains $Name) }
-    if ($Obj -is [System.Collections.IDictionary]) { return $Obj.Contains($Name) }
-    return $false
+    return ($null -ne $Obj.PSObject.Properties[$Name]) -or (($Obj -is [System.Collections.IDictionary]) -and $Obj.Contains($Name))
   }
 
   # Deep structural equality, key-order independent, so an unchanged file is
@@ -102,13 +115,17 @@
       return $true
     }
     # ConvertFrom-Json yields PSCustomObject: compare its own properties only.
+    # Enumerate the property collection element-by-element (never `.Name` on an
+    # empty collection, which throws under StrictMode Latest).
     if ($a -is [PSCustomObject] -or $b -is [PSCustomObject]) {
-      $ka = @($a.PSObject.Properties.Name)
-      $kb = @($b.PSObject.Properties.Name)
-      if ($ka.Count -ne $kb.Count) { return $false }
-      foreach ($k in $ka) {
-        if (-not ($kb -contains $k)) { return $false }
-        if (-not (Test-DeepEqual $a.$k $b.$k)) { return $false }
+      if (-not ($a -is [PSCustomObject]) -or -not ($b -is [PSCustomObject])) { return $false }
+      $pa = @($a.PSObject.Properties)
+      $pb = @($b.PSObject.Properties)
+      if ($pa.Count -ne $pb.Count) { return $false }
+      foreach ($prop in $pa) {
+        $other = $b.PSObject.Properties[$prop.Name]
+        if ($null -eq $other) { return $false }
+        if (-not (Test-DeepEqual $prop.Value $other.Value)) { return $false }
       }
       return $true
     }
@@ -140,7 +157,7 @@
         continue
       }
       if ($n -is [PSCustomObject]) {
-        if (($n.PSObject.Properties.Name -contains 'id') -and $n.id -eq $Id -and ($n.PSObject.Properties.Name -contains 'children')) {
+        if ((Test-HasProp $n 'id') -and $n.id -eq $Id -and (Test-HasProp $n 'children')) {
           $found = $n
         }
         foreach ($p in $n.PSObject.Properties) {
@@ -158,7 +175,7 @@
       if ($null -eq $c -or $null -eq $c.children) { continue }
       for ($i = 0; $i -lt @($c.children).Count; $i++) {
         $n = $c.children[$i]
-        if ($null -ne $n -and ($n.PSObject.Properties.Name -contains 'id') -and $n.id -eq $ModName) {
+        if ($null -ne $n -and (Test-HasProp $n 'id') -and $n.id -eq $ModName) {
           $out += [PSCustomObject]@{ containerId = $cid; index = $i; node = $n }
         }
       }
@@ -200,44 +217,67 @@
   $Tmp = $null
   $Stage = $null
   $OldModBackup = $null
-  $FileBackups = @{}   # rel -> raw text or $null (file absent)
+  # rel -> { Existed=[bool], Bytes=[byte[]|null] }. Snapshot the ORIGINAL BYTES
+  # (not text): BOM, encoding and newline style are preserved byte-for-byte on
+  # restore. $DoneSteps is the publish journal, appended as each mutation
+  # COMMITS, and undone in strict reverse order.
+  $FileBackups = @{}
+  $DoneSteps = @()
 
-  # Snapshot a live config file's raw bytes ONCE, before any live write. Restore
-  # uses the captured snapshot so a failed transaction never loses user config.
   function Backup-Config($Rel) {
     if ($FileBackups.ContainsKey($Rel)) { return }
     $p = Join-Path $HerdrHome $Rel
     if (Test-Path -LiteralPath $p) {
-      $FileBackups[$Rel] = [IO.File]::ReadAllText($p)
+      # ReadAllBytes keeps BOM / original encoding / newline bytes intact.
+      $FileBackups[$Rel] = [PSCustomObject]@{ Existed = $true; Bytes = [IO.File]::ReadAllBytes($p) }
     } else {
-      $FileBackups[$Rel] = $null
+      $FileBackups[$Rel] = [PSCustomObject]@{ Existed = $false; Bytes = $null }
     }
   }
-  # Reverse-order restore: configs first (manifest/keys/layout), then the old
-  # mod directory. Called from catch so any failed publish step is undone.
+
+  # Undo exactly what this transaction actually did, in reverse order. A step
+  # is recorded only AFTER it succeeds, so a pre-snapshot failure or a failed
+  # first `Move-Item` never reaches a restore that could delete the old mod
+  # still sitting at the destination.
   function Restore-Transaction {
-    foreach ($rel in @($ManifestRel, $KeysRel, $LayoutRel)) {
-      if (-not $FileBackups.ContainsKey($rel)) { continue }
-      $snap = $FileBackups[$rel]
-      $p = Join-Path $HerdrHome $rel
+    for ($i = $DoneSteps.Count - 1; $i -ge 0; $i--) {
+      $step = $DoneSteps[$i]
       try {
-        if ($null -eq $snap) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
-        else {
-          $dir = Split-Path -Parent $p
-          if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
-          Write-Utf8NoBom $p $snap
+        switch ($step) {
+          'published-new-mod' {
+            # Only a mod WE published may be deleted. It lives at $dest now.
+            $dest = Join-Path $HerdrHome "mods\$ModName"
+            if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+          }
+          'moved-old-mod' {
+            # Move the backed-up old mod back; never delete anything in place.
+            if ($null -ne $OldModBackup -and (Test-Path -LiteralPath $OldModBackup)) {
+              $dest = Join-Path $HerdrHome "mods\$ModName"
+              if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
+              Move-Item -LiteralPath $OldModBackup -Destination $dest -Force
+            }
+          }
+          'wrote-layout'  { Restore-ConfigBytes 'layouts\Magpie.json' }
+          'wrote-keys'    { Restore-ConfigBytes 'keys.json' }
+          'wrote-manifest'{ Restore-ConfigBytes $ManifestRel }
         }
-      } catch { Write-Output "warning: could not restore $rel during rollback: $($_.Exception.Message)" }
+      } catch { Write-Output "warning: could not undo '$step' during rollback: $($_.Exception.Message)" }
     }
-    $dest = Join-Path $HerdrHome "mods\$ModName"
-    # Remove whatever publish left at the destination (the new mod on a failed
-    # first install, or a half-swapped copy), then restore the old mod if any.
-    if (Test-Path -LiteralPath $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
-    if ($null -ne $OldModBackup -and (Test-Path -LiteralPath $OldModBackup)) {
-      try {
-        Move-Item -LiteralPath $OldModBackup -Destination $dest -Force
-      } catch { Write-Output "warning: could not restore old mod directory during rollback: $($_.Exception.Message)" }
+  }
+
+  # Restore one config from its captured byte snapshot. Only called for files
+  # this transaction actually wrote; an untouched file is never rewritten.
+  function Restore-ConfigBytes($Rel) {
+    if (-not $FileBackups.ContainsKey($Rel)) { return }
+    $snap = $FileBackups[$Rel]
+    $p = Join-Path $HerdrHome $Rel
+    if (-not $snap.Existed) {
+      if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+      return
     }
+    $dir = Split-Path -Parent $p
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    Write-BytesAtomic $p $snap.Bytes
   }
 
   try {
@@ -327,7 +367,7 @@
       }
 
       $keys = Read-JsonConfig $KeysRel $null
-      if ($null -ne $keys -and ($keys.PSObject.Properties.Name -contains 'global') -and $null -ne $keys.global) {
+      if ($null -ne $keys -and (Test-HasProp $keys 'global') -and $null -ne $keys.global) {
         $before = $keys | ConvertTo-Json -Depth 40
         $glob = Get-Prop $keys 'global' $null
         foreach ($k in @(Get-Prop $manifest 'keys' @())) {
@@ -388,7 +428,7 @@
 
     if ($null -ne $layout) {
       $before = $layout | ConvertTo-Json -Depth 40
-      if (-not ($layout.PSObject.Properties.Name -contains 'link_handlers') -or $null -eq $layout.link_handlers) {
+      if (-not (Test-HasProp $layout 'link_handlers') -or $null -eq $layout.link_handlers) {
         $layout | Add-Member -NotePropertyName link_handlers -NotePropertyValue @() -Force
       }
       if (-not (@($layout.link_handlers) -contains $ModName)) {
@@ -414,7 +454,7 @@
         $block = New-Block ($containerId -eq 'sheet')
         $kids = @($container.children)
         $panelIdx = -1
-        for ($i = 0; $i -lt $kids.Count; $i++) { if ($null -ne $kids[$i] -and ($kids[$i].PSObject.Properties.Name -contains 'id') -and $kids[$i].id -eq 'panel') { $panelIdx = $i } }
+        for ($i = 0; $i -lt $kids.Count; $i++) { if ($null -ne $kids[$i] -and (Test-HasProp $kids[$i] 'id') -and $kids[$i].id -eq 'panel') { $panelIdx = $i } }
         $index = if ($panelIdx -ge 0) { $panelIdx + 1 } else { $kids.Count }
         $newKids = @()
         for ($i = 0; $i -lt $kids.Count; $i++) {
@@ -432,7 +472,7 @@
 
     if ($null -ne $keys) {
       $before = $keys | ConvertTo-Json -Depth 40
-      if (-not ($keys.PSObject.Properties.Name -contains 'global') -or $null -eq $keys.global) {
+      if (-not (Test-HasProp $keys 'global') -or $null -eq $keys.global) {
         $keys | Add-Member -NotePropertyName global -NotePropertyValue ([PSCustomObject]@{}) -Force
       }
       $WANT = 'ctrl-shift-i'; $VALUE = "layout.toggle:$ModName"
@@ -465,22 +505,34 @@
     $newManifestText = $manifest | ConvertTo-Json -Depth 40
     $destMod = Join-Path $HerdrHome "mods\$ModName"
     try {
-      # Backup every file we are about to write.
+      # Snapshot the ORIGINAL BYTES of every config we are about to write.
+      # A failure here happens BEFORE any live mutation: DoneSteps is still
+      # empty, so Restore-Transaction cannot touch the old mod.
       Backup-Config $LayoutRel
       Backup-Config $KeysRel
       Backup-Config $ManifestRel
-      # Move the old mod aside to a temp name in the same parent (atomic on NTFS).
+      # Move the old mod aside to a temp name in the same parent (atomic on
+      # NTFS). Record the step ONLY after the move actually succeeded.
       if (Test-Path -LiteralPath $destMod) {
         $OldModBackup = Join-Path $HerdrHome "mods\.$ModName-old-$([Guid]::NewGuid().ToString('N'))"
         Move-Item -LiteralPath $destMod -Destination $OldModBackup -Force
+        $DoneSteps += 'moved-old-mod'
       }
       # Publish new Mod, then configs (manifest LAST, matching install.sh).
       New-Item -ItemType Directory -Force -Path (Join-Path $HerdrHome 'mods') | Out-Null
       Move-Item -LiteralPath (Join-Path $Stage 'mod') -Destination $destMod -Force
-      if ($null -ne $newLayoutText) { Write-Utf8NoBom (Join-Path $HerdrHome $LayoutRel) $newLayoutText }
-      if ($null -ne $newKeysText) { Write-Utf8NoBom (Join-Path $HerdrHome $KeysRel) $newKeysText }
+      $DoneSteps += 'published-new-mod'
+      if ($null -ne $newLayoutText) {
+        Write-Utf8NoBom (Join-Path $HerdrHome $LayoutRel) $newLayoutText
+        $DoneSteps += 'wrote-layout'
+      }
+      if ($null -ne $newKeysText) {
+        Write-Utf8NoBom (Join-Path $HerdrHome $KeysRel) $newKeysText
+        $DoneSteps += 'wrote-keys'
+      }
       New-Item -ItemType Directory -Force -Path (Join-Path $HerdrHome 'data\loupe') | Out-Null
       Write-Utf8NoBom (Join-Path $HerdrHome $ManifestRel) $newManifestText
+      $DoneSteps += 'wrote-manifest'
       # Old dir survived every publish step: retire its backup.
       if ($null -ne $OldModBackup -and (Test-Path -LiteralPath $OldModBackup)) {
         Remove-Item -LiteralPath $OldModBackup -Recurse -Force -ErrorAction SilentlyContinue

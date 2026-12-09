@@ -46,6 +46,18 @@ function memFs(initial = {}) {
       .filter((k) => k.startsWith(p + "/") && k.slice(p.length + 1).indexOf("/") < 0)
       .map((k) => k.slice(p.length + 1)),
   };
+  // Host writeTextFile contract: atomically replace ONLY if the file still
+  // equals `expected` (null = must not exist). Validate strictly so a stale or
+  // mis-chained snapshot fails loudly; consecutive saves in one transaction
+  // must hand the previous write's text back as the next `expected`.
+  fs.writeTextFile = async (p, text, expected) => {
+    const current = store.has(p) && typeof store.get(p) === "string" ? store.get(p) : null;
+    if (current !== expected) {
+      throw new Error(`writeTextFile stale snapshot for ${p}: expected ${JSON.stringify(expected)}, current ${JSON.stringify(current)}`);
+    }
+    store.set(p, text);
+    return null;
+  };
   fs.store = store;
   fs.unlinkCalls = unlinkCalls;
   fs.setFailUnlink = (p) => { failUnlinkFor = p; };
@@ -88,7 +100,7 @@ test("cache.js needs NO node runtime: no 'node' exec ever issued (pure QuickJS i
     throw new Error("unexpected exec " + cmd);
   });
   store.set("/tmp/plot.png", PNG);
-  await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/plot.png", machine: null }, { exec, fs, appHomeDir: APP });
+  await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/plot.png", machine: null }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   assert.ok(exec.calls.length > 0, "transfer execs issued");
   assert.ok(!exec.calls.some((c) => c.cmd === "node"), "no `node -e` / `node` subprocess — the client has no Node.js");
   assert.ok(!exec.calls.some((c) => c.cmd === "flock"), "no flock (QuickJS serial queue instead)");
@@ -104,16 +116,16 @@ test("local cache: bounded sh copy, header validation, index update and delete o
     if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
     throw new Error("unexpected exec " + cmd);
   });
-  const item = await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/plot.png", machine: null }, { exec, fs, appHomeDir: APP });
+  const item = await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/plot.png", machine: null }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   assert.equal(item.format, "png");
   assert.equal(item.width, 3);
   assert.equal(item.relPath, `data/loupe/${item.cacheFile}`);
   assert.ok(exec.calls.some((c) => c.cmd === "sh" && c.args[2] === "loupe-copy"), "bounded head -c copy used");
   assert.ok(store.has(`${APP}/data/loupe/${item.cacheFile}`));
-  assert.equal(await deleteCachedEntry("../../escape.png", { exec, fs, appHomeDir: APP }), false);
-  assert.equal(await deleteCachedEntry(item.cacheFile, { exec, fs, appHomeDir: APP }), true);
+  assert.equal(await deleteCachedEntry("../../escape.png", { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }), false);
+  assert.equal(await deleteCachedEntry(item.cacheFile, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }), true);
   assert.ok(store.has("/tmp/plot.png"), "original untouched");
-  assert.equal(await clearAllCache({ exec, fs, appHomeDir: APP }), 0);
+  assert.equal(await clearAllCache({ exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }), 0);
 });
 
 test("remote cache: <=4MiB one-shot base64; >4MiB 4MiB dd chunks reassembled (exact length)", async () => {
@@ -125,7 +137,7 @@ test("remote cache: <=4MiB one-shot base64; >4MiB 4MiB dd chunks reassembled (ex
     if (cmd === "sh" && args[2] === "loupe-remote") return { code: 0, stdout: `1000\t${PNG.length}\n${b64}`, stderr: "" };
     throw new Error("unexpected " + cmd);
   });
-  const small = await cacheImageSource({ kind: "file", pathOrUrl: "/remote/a.png", machine: "vps/t7" }, { exec: smallExec, fs, appHomeDir: APP });
+  const small = await cacheImageSource({ kind: "file", pathOrUrl: "/remote/a.png", machine: "vps/t7" }, { exec: smallExec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   assert.equal(small.width, 3);
   assert.equal(small.bytes, PNG.length);
 
@@ -143,7 +155,7 @@ test("remote cache: <=4MiB one-shot base64; >4MiB 4MiB dd chunks reassembled (ex
     }
     throw new Error("unexpected " + args[2]);
   });
-  const large = await cacheImageSource({ kind: "file", pathOrUrl: "/remote/big.png", machine: "vps/t7" }, { exec: bigExec, fs: fs2, appHomeDir: APP });
+  const large = await cacheImageSource({ kind: "file", pathOrUrl: "/remote/big.png", machine: "vps/t7" }, { exec: bigExec, fs: fs2, appHomeDir: APP, writeTextFile: fs2.writeTextFile });
   assert.equal(large.bytes, big.length);
   assert.equal(calls.filter((x) => x === "loupe-dd").length, 2);
   assert.equal(store2.get(`${APP}/data/loupe/${large.cacheFile}`).length, big.length);
@@ -161,7 +173,7 @@ test("URL cache: curl args restrict protocols/size; HTML 404 rejected", async ()
     }
     throw new Error("unexpected " + cmd);
   });
-  const item = await cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/c.png?sig=1" }, { exec, fs, appHomeDir: APP });
+  const item = await cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/c.png?sig=1" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   assert.equal(item.format, "png");
   assert.deepEqual(Array.from(curlArgs).slice(0, 6), ["-fsSL","--globoff","--proto","=http,https","--proto-redir","=http,https"]);
   assert.equal(curlArgs[6], "--max-time");
@@ -175,7 +187,7 @@ test("URL cache: curl args restrict protocols/size; HTML 404 rejected", async ()
     throw new Error("unexpected " + cmd);
   });
   await assert.rejects(
-    cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/missing.png" }, { exec: htmlExec, fs: fs2, appHomeDir: APP }),
+    cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/missing.png" }, { exec: htmlExec, fs: fs2, appHomeDir: APP, writeTextFile: fs2.writeTextFile }),
     /invalid header/,
   );
 });
@@ -208,23 +220,76 @@ test("Windows platform: local copy and curl both go through powershell.exe/Syste
     }
     throw new Error("unexpected " + cmd);
   });
-  const local = await cacheImageSource({ kind: "file", pathOrUrl: "C:/pics/plot.png", machine: null }, { exec, fs, appHomeDir: APP, platform: "windows" });
+  const local = await cacheImageSource({ kind: "file", pathOrUrl: "C:/pics/plot.png", machine: null }, { exec, fs, appHomeDir: APP, platform: "windows", writeTextFile: fs.writeTextFile });
   assert.equal(local.width, 3);
   assert.equal(local.mtimeSec, 1000, "cache key uses SOURCE mtime, not Date.now() (#3)");
   assert.ok(stageDest && stageDest.startsWith(`${APP}/data/loupe/`), "Windows copy targeted the absolute cache path (not a bare basename)");
   assert.ok(exec.calls.filter((c) => c.cmd === "powershell.exe").length >= 2, "both alloc and stage used PowerShell with the absolute path");
   assert.ok(exec.calls.some((c) => c.cmd === "powershell.exe" && c.args[1] === "-NonInteractive"), "PowerShell used for local Windows copy");
   assert.ok(!exec.calls.some((c) => c.cmd === "sh"), "POSIX sh never used on the Windows client");
+  // URL download on Windows: curl.exe is RESOLVED from $env:SystemRoot (#9),
+  // not hardcoded to C:\Windows (the system drive can differ).
   const { fs: fs2, store: store2 } = memFs();
+  let resolveCalls = 0;
+  let curlArgs = null;
   const exec2 = execStub(fs2, async (cmd, args) => {
-    if (cmd === "powershell.exe") return { code: 0, stdout: "OK" };
-    if (cmd === "C:\\Windows\\System32\\curl.exe") { store2.set(args[args.indexOf("-o") + 1], PNG); return { code: 0 }; }
+    if (cmd === "powershell.exe") {
+      const text = String(args[3]);
+      if (text.includes("[IO.Path]::Combine") && text.includes("SystemRoot")) {
+        resolveCalls++;
+        return { code: 0, stdout: "D:\\Windows\\System32\\curl.exe\n" };
+      }
+      // tmp allocation for the Windows URL download.
+      return { code: 0, stdout: "OK" };
+    }
+    if (cmd === "D:\\Windows\\System32\\curl.exe") { curlArgs = args; store2.set(args[args.indexOf("-o") + 1], PNG); return { code: 0 }; }
     throw new Error("unexpected " + cmd);
   });
-  const url = await cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/w.png" }, { exec: exec2, fs: fs2, appHomeDir: APP, platform: "windows" });
+  const url = await cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/w.png" }, { exec: exec2, fs: fs2, appHomeDir: APP, platform: "windows", writeTextFile: fs2.writeTextFile });
   assert.equal(url.width, 3);
-  assert.ok(exec2.calls.some((c) => c.cmd === "C:\\Windows\\System32\\curl.exe"), "controlled absolute System32 curl.exe used (not bare PATH curl) (#6)");
+  assert.equal(resolveCalls, 1, "system curl.exe resolved once via PowerShell (not hardcoded)");
+  assert.ok(exec2.calls.some((c) => c.cmd === "D:\\Windows\\System32\\curl.exe"), "resolved System32 curl.exe used (not bare PATH curl)");
   assert.ok(!exec2.calls.some((c) => c.cmd === "curl.exe" || c.cmd === "curl"), "no bare/PATH curl ever invoked on Windows");
+  assert.ok(Array.from(curlArgs).includes("--globoff") && Array.from(curlArgs).includes("--proto") && Array.from(curlArgs).includes("--max-filesize"), "protocol/size restrictions preserved");
+  // A caller-injected systemCurl bypasses resolution entirely.
+  const { fs: fs3, store: store3 } = memFs();
+  const exec3 = execStub(fs3, async (cmd, args) => {
+    if (cmd === "powershell.exe") return { code: 0, stdout: "OK" };
+    if (cmd === "E:\\tools\\curl.exe") { store3.set(args[args.indexOf("-o") + 1], PNG); return { code: 0 }; }
+    throw new Error("unexpected " + cmd);
+  });
+  await cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/w2.png" }, { exec: exec3, fs: fs3, appHomeDir: APP, platform: "windows", systemCurl: "E:\\tools\\curl.exe", writeTextFile: fs3.writeTextFile });
+  assert.ok(exec3.calls.some((c) => c.cmd === "E:\\tools\\curl.exe"), "injected systemCurl is honored");
+  assert.ok(!exec3.calls.some((c) => c.cmd === "powershell.exe" && String(c.args[3]).includes("SystemRoot")), "no resolution when systemCurl is injected");
+});
+
+test("Windows staging failure (over limit) unlinks the allocated temp before throwing (#5)", async () => {
+  const { cacheImageSource } = await loadCache();
+  const { fs, store } = memFs();
+  let allocatedTmp = null;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "powershell.exe") {
+      const text = String(args[3]);
+      // Stage command reports over-limit without writing the copy.
+      if (text.includes("[IO.FileInfo]") && text.includes("ERR:")) return { code: 0, stdout: "ERR:4" };
+      // Alloc command: `$t='<tmp>'; ... CreateNew`.
+      if (text.includes("CreateNew")) {
+        const m = text.match(/\$t='([^']+)'/);
+        allocatedTmp = `${APP}/data/loupe/${m[1]}`;
+        store.set(allocatedTmp, new Uint8Array(0));
+        return { code: 0, stdout: "OK" };
+      }
+      return { code: 0, stdout: "OK" };
+    }
+    throw new Error("unexpected " + cmd);
+  });
+  await assert.rejects(
+    cacheImageSource({ kind: "file", pathOrUrl: "C:/pics/big.png", machine: null }, { exec, fs, appHomeDir: APP, platform: "windows", writeTextFile: fs.writeTextFile }),
+    /exceeds 25 MiB/,
+  );
+  assert.ok(allocatedTmp, "a private Windows temp was allocated");
+  assert.equal(store.has(allocatedTmp), false, "the Windows temp was unlinked before the throw");
+  assert.equal([...store.keys()].some((k) => k.includes(".tmp-loupe-")), false, "no temp residue after a failed Windows stage");
 });
 
 test("generated-name whitelist accepts _/-/CJK stems; blocks traversal, hidden, uppercase, wrong ext", async () => {
@@ -251,7 +316,7 @@ test("generated-name whitelist accepts _/-/CJK stems; blocks traversal, hidden, 
     "/tmp/outside.png": PNG,
   });
   const exec = execStub(fs);
-  const removed = await clearAllCache({ exec, fs, appHomeDir: APP });
+  const removed = await clearAllCache({ exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   assert.equal(removed, 1, "only the generated file is cleared");
   assert.ok(store.has("/tmp/outside.png"), "outside file survives hostile index");
   assert.ok(store.has(`${APP}/data/loupe/notes.txt`), "user file survives");
@@ -270,7 +335,7 @@ test("clearAllCache: failed unlink keeps that entry in index (no residue escape)
   });
   fs.setFailUnlink(`${APP}/data/loupe/${n1}`);
   const exec = execStub(fs);
-  const removed = await clearAllCache({ exec, fs, appHomeDir: APP });
+  const removed = await clearAllCache({ exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   assert.equal(removed, 1, "only the deletable file counted");
   assert.ok(store.has(`${APP}/data/loupe/${n1}`), "failed-unlink file retained");
   const idx = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
@@ -288,7 +353,7 @@ test("malicious index via evictIfNeeded: traversal entry is never deleted", asyn
   for (const n of names) initial[`${APP}/data/loupe/${n}`] = PNG;
   initial["/tmp/outside.png"] = PNG;
   const { fs, store } = memFs(initial);
-  await evictIfNeeded({ exec: execStub(fs), fs, appHomeDir: APP }, []);
+  await evictIfNeeded({ exec: execStub(fs), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }, []);
   assert.ok(store.has("/tmp/outside.png"), "traversal target outside cache NOT deleted");
   const cacheDir = `${APP}/data/loupe`;
   for (const p of fs.unlinkCalls) {
@@ -299,6 +364,44 @@ test("malicious index via evictIfNeeded: traversal entry is never deleted", asyn
   assert.ok(!idx.entries.some((e) => e.cacheFile === "../../outside.png"), "hostile entry filtered from index");
 });
 
+test("host writeTextFile: consecutive commits + multi-save eviction chain expected, no rawText leak (#4)", async () => {
+  const { cacheImageSource, MAX_CACHE_FILES, makeCacheFileName } = await loadCache();
+  // Seed the index at capacity so each new commit triggers a real eviction
+  // save INSIDE the same serial transaction (multi-save), then a second
+  // commit is a CONSECUTIVE commit on the updated index.
+  const names = Array.from({ length: MAX_CACHE_FILES }, (_, i) =>
+    makeCacheFileName({ kind: "file", machine: null, pathOrUrl: `/tmp/seed${i}.png`, mtimeSec: i, size: 1 }));
+  const entries = names.map((cacheFile, i) => ({ cacheFile, bytes: 1, lastAccessedAt: 1000 + i }));
+  const initial = { [`${APP}/data/loupe/index.json`]: JSON.stringify({ entries }) };
+  for (const n of names) initial[`${APP}/data/loupe/${n}`] = PNG;
+  initial["/tmp/n1.png"] = PNG;
+  initial["/tmp/n2.png"] = PNG;
+  const { fs, store } = memFs(initial);
+  const writes = [];
+  const realWrite = fs.writeTextFile;
+  fs.writeTextFile = async (p, text, expected) => { writes.push({ p, text, expected }); return realWrite(p, text, expected); };
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+  await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/n1.png" }, deps);
+  await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/n2.png" }, deps);
+  assert.ok(writes.length >= 3, "multiple saves occurred (commit + eviction + next commit)");
+  // The first save's expected is the SEEDED index text; each later save's
+  // expected must equal the immediately preceding write's text.
+  let prev = initial[`${APP}/data/loupe/index.json`];
+  for (const w of writes) {
+    assert.equal(w.p, `${APP}/data/loupe/index.json`);
+    assert.equal(w.expected, prev, "expected chains from the previous write in order");
+    prev = w.text;
+  }
+  const idx = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
+  assert.equal(Object.prototype.hasOwnProperty.call(idx, "rawText"), false, "rawText never leaks into index.json");
+  assert.ok(idx.entries.length <= MAX_CACHE_FILES, "eviction kept the cache at capacity");
+});
+
 test("eviction removes OLDEST lastAccessedAt first and only decrements on successful unlink", async () => {
   const { evictIfNeeded, MAX_CACHE_FILES, makeCacheFileName } = await loadCache();
   const names = Array.from({ length: MAX_CACHE_FILES + 2 }, (_, i) =>
@@ -307,7 +410,7 @@ test("eviction removes OLDEST lastAccessedAt first and only decrements on succes
   const initial = { [`${APP}/data/loupe/index.json`]: JSON.stringify({ entries }) };
   for (const n of names) initial[`${APP}/data/loupe/${n}`] = PNG;
   const { fs, store } = memFs(initial);
-  await evictIfNeeded({ exec: execStub(fs), fs, appHomeDir: APP }, []);
+  await evictIfNeeded({ exec: execStub(fs), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }, []);
   const idx = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
   assert.equal(idx.entries.length, MAX_CACHE_FILES);
   const survivorNames = new Set(idx.entries.map((e) => e.cacheFile));
@@ -325,7 +428,7 @@ test("LRU: failed unlink keeps entry in index (residue still counts against quot
   for (const n of names) initial[`${APP}/data/loupe/${n}`] = PNG;
   const { fs, store } = memFs(initial);
   fs.setFailUnlink(`${APP}/data/loupe/${names[0]}`);
-  await evictIfNeeded({ exec: execStub(fs), fs, appHomeDir: APP }, []);
+  await evictIfNeeded({ exec: execStub(fs), fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }, []);
   const idx = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
   assert.ok(store.has(`${APP}/data/loupe/${names[0]}`), "failed-unlink file still on disk");
   assert.ok(idx.entries.some((e) => e.cacheFile === names[0]), "failed-unlink entry REMAINS in index (counts against quota)");
@@ -338,44 +441,81 @@ test("shared deadline aborts before pulling any transfer (<=0 boundary)", async 
   let calls = 0;
   const exec = execStub(fs, async () => { calls++; return { code: 0, stdout: "" }; });
   await assert.rejects(
-    cacheImageSource({ kind: "file", pathOrUrl: "/tmp/deadline.png", machine: null }, { exec, fs, appHomeDir: APP }, Date.now() - 1),
+    cacheImageSource({ kind: "file", pathOrUrl: "/tmp/deadline.png", machine: null }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }, Date.now() - 1),
     /budget exhausted/,
   );
   assert.equal(calls, 0, "no exec issued once budget spent");
 });
 
-test("budget crosses deadline while reading index: no publish, old index intact, no tmp residue (#8)", async () => {
+test("budget crosses deadline while reading index: real staged temp cleaned, no new copy, old index intact (#8)", async () => {
   const { cacheImageSource, makeCacheFileName } = await loadCache();
   const src = "/tmp/budget.png";
-  const oldName = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length });
+  // A DIFFERENT entry already lives in the index; its file is untouched.
+  const otherName = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: "/tmp/other.png", mtimeSec: 1, size: 1 });
   const idxPath = `${APP}/data/loupe/index.json`;
-  const oldIndex = JSON.stringify({ entries: [{ cacheFile: oldName, bytes: PNG.length, lastAccessedAt: 1 }] });
+  const oldIndex = JSON.stringify({ entries: [{ cacheFile: otherName, bytes: 1, lastAccessedAt: 1 }] });
   const { fs, store } = memFs({
     [src]: PNG,
     [idxPath]: oldIndex,
-    [`${APP}/data/loupe/${oldName}`]: PNG,
+    [`${APP}/data/loupe/${otherName}`]: PNG,
   });
   const deadline = Date.now() + 1000;
+  let stagedTmp = null;
   const exec = execStub(fs, async (cmd, args) => {
     if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
-    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
+    if (cmd === "sh" && args[2] === "loupe-copy") { stagedTmp = args[4]; store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
     throw new Error("unexpected exec " + cmd);
   });
   const origRead = fs.readFile;
   let crossed = false;
   fs.readFile = async (p, enc) => {
-    // Expire the budget exactly when commitIndex reads index.json.
-    if (p === idxPath && !crossed) { crossed = true; /* advance past deadline */ while (Date.now() < deadline) {} }
+    // Expire the budget exactly when commitIndex reads index.json (AFTER a
+    // real staged temp exists and was read).
+    if (p === idxPath && !crossed) { crossed = true; while (Date.now() < deadline) {} }
     return origRead(p, enc);
   };
   await assert.rejects(
-    cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP }, deadline),
+    cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }, deadline),
     /budget exhausted/,
   );
   assert.equal(crossed, true, "the clock crossed the deadline at the publish boundary");
-  assert.equal(store.get(idxPath), oldIndex, "old index.json untouched — no new entry published");
+  assert.ok(stagedTmp && store.has(stagedTmp) === false, "a REAL staged temp was created and then cleaned up");
   const leftovers = [...store.keys()].filter((k) => k.startsWith(`${APP}/data/loupe/.tmp-loupe-`));
-  assert.equal(leftovers.length, 0, "staged temp cleaned up even though the queue aborted");
+  assert.equal(leftovers.length, 0, "zero tmp residue after the abort");
+  assert.equal(store.get(idxPath), oldIndex, "old index.json untouched — no new entry published");
+  const dest = `${APP}/data/loupe/${makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length })}`;
+  assert.equal(store.has(dest), false, "no new formal copy was published");
+});
+
+test("budget expires AFTER the formal copy write: new copy withdrawn, old index intact (#8)", async () => {
+  const { makeCacheFileName } = await loadCache();
+  const src = "/tmp/budget2.png";
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const oldIndex = JSON.stringify({ entries: [] });
+  const { fs, store } = memFs({ [src]: PNG, [idxPath]: oldIndex });
+  let now = Date.now();
+  const deadline = now + 1000;
+  const dest = `${APP}/data/loupe/${makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: 1000, size: PNG.length })}`;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  const origWrite = fs.writeFile;
+  fs.writeFile = async (p, c) => {
+    const r = await origWrite(p, c);
+    // Expire the budget exactly AFTER the formal copy lands on disk.
+    if (p === dest) now = deadline + 1;
+    return r;
+  };
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mod = (await loadModule("cache.js", ctx, {})).namespace;
+  await assert.rejects(
+    mod.cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }, deadline),
+    /budget exhausted/,
+  );
+  assert.equal(store.has(dest), false, "the not-yet-accounted new copy was withdrawn");
+  assert.equal(store.get(idxPath), oldIndex, "old index.json left intact");
 });
 
 test("late SOF JPEG (>32 KiB EXIF) caches successfully through the production entry", async () => {
@@ -387,7 +527,7 @@ test("late SOF JPEG (>32 KiB EXIF) caches successfully through the production en
     throw new Error("unexpected exec " + cmd);
   });
   store.set("/tmp/camera.jpg", JPEG_SOF_LATE);
-  const item = await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/camera.jpg", machine: null }, { exec, fs, appHomeDir: APP });
+  const item = await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/camera.jpg", machine: null }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   assert.equal(item.format, "jpeg");
   assert.equal(item.width, 600);
   assert.equal(item.height, 600);
@@ -421,7 +561,7 @@ test("validateImage: cache hit whose file disappeared re-stages once (retries bu
     if (p === dest && !evacuated) { evacuated = true; store.delete(dest); }
     return v;
   };
-  const item = await cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP });
+  const item = await cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   assert.equal(item.cacheFile, cacheFile, "re-staged copy committed under the same key");
   assert.ok(store.has(dest), "formal copy exists after re-stage");
   const idx = JSON.parse(store.get(idxPath));
@@ -445,7 +585,7 @@ test("production validation: cache hit with a CORRUPT cached file is re-staged, 
     if (cmd === "sh" && args[2] === "loupe-copy") { copies++; store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
     throw new Error("unexpected exec " + cmd);
   });
-  const item = await cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP });
+  const item = await cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   assert.equal(item.format, "png");
   assert.ok(copies >= 1, "invalid cached hit triggered a real re-stage instead of returning garbage");
   // #5: the formal copy at the returned path must now hold VALID bytes, not
@@ -464,7 +604,7 @@ test("remote small-file length mismatch is rejected (declared size vs decoded by
     throw new Error("unexpected " + cmd);
   });
   await assert.rejects(
-    cacheImageSource({ kind: "file", pathOrUrl: "/remote/mismatch.png", machine: "vps/t7" }, { exec, fs, appHomeDir: APP }),
+    cacheImageSource({ kind: "file", pathOrUrl: "/remote/mismatch.png", machine: "vps/t7" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
     /length mismatch/,
   );
 });
@@ -485,7 +625,7 @@ test("remote chunk length mismatch (short chunk) is rejected per segment", async
     throw new Error("unexpected " + args[2]);
   });
   await assert.rejects(
-    cacheImageSource({ kind: "file", pathOrUrl: "/remote/short.png", machine: "vps/t7" }, { exec, fs, appHomeDir: APP }),
+    cacheImageSource({ kind: "file", pathOrUrl: "/remote/short.png", machine: "vps/t7" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }),
     /chunk length mismatch/,
   );
 });
@@ -510,7 +650,7 @@ test("chunked deadline aborts EXACTLY between chunks: first fits, second never i
   });
   await assert.rejects(
     cacheImageSource({ kind: "file", pathOrUrl: "/remote/big2.png", machine: "vps/t7" },
-      { exec, fs, appHomeDir: APP }, deadline),
+      { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }, deadline),
     /budget exhausted/,
   );
   assert.equal(chunkCalls, 1, "exactly one chunk read before budget exhausted; zero-chunk not allowed");
@@ -527,19 +667,23 @@ test("URL cache versions by actual downloaded content (equal-length replacement 
     if (cmd === "curl") { store.set(args[args.indexOf("-o") + 1], payload); return { code: 0 }; }
     throw new Error("unexpected " + cmd);
   });
-  const a = await cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/same.png" }, { exec, fs, appHomeDir: APP });
+  const a = await cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/same.png" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   payload = second;
-  const b = await cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/same.png" }, { exec, fs, appHomeDir: APP });
+  const b = await cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/same.png" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   assert.notEqual(a.cacheFile, b.cacheFile, "same URL with different content yields a fresh cache key");
   assert.match(a.cacheFile, /^[0-9a-f]{12}-same\.png$/, "clean single extension");
 });
 
-test("reapStaleTmp: exact generated names by embedded timestamp; prefix-sharing user file kept (#7)", async () => {
-  const { reapStaleTmp } = await loadCache();
-  const old = `.tmp-loupe-${Date.now() - 10 * 60 * 1000}-a1b2c3d4`;
-  const fresh = `.tmp-loupe-${Date.now()}-f1e2d3c4`;
+test("reapStaleTmp: exact 12-hex generated names by embedded timestamp; near-miss kept (#6)", async () => {
+  const { reapStaleTmp, makeTmpName } = await loadCache();
+  // A REAL generated name: 13+-digit ms + exactly 12 lowercase hex.
+  const old = `.tmp-loupe-${Date.now() - 10 * 60 * 1000}-a1b2c3d4e5f6`;
+  const fresh = `.tmp-loupe-${Date.now()}-f1e2d3c4b5a6`;
+  assert.match(makeTmpName(), /^\.tmp-loupe-\d{13,}-[0-9a-f]{12}$/, "generator emits exactly 12 lowercase hex");
   const userFile = `.tmp-loupe-my-note.txt`; // shares prefix but not the generated shape
-  const keep = ["abcdef123456-real.png", "index.json", "notes.txt", "plot.png.bak", fresh, userFile];
+  // 8-hex suffix (an OLD generator shape) must NEVER be reaped.
+  const nearMiss8 = `.tmp-loupe-${Date.now() - 10 * 60 * 1000}-a1b2c3d4`;
+  const keep = ["abcdef123456-real.png", "index.json", "notes.txt", "plot.png.bak", fresh, userFile, nearMiss8];
   const drop = [old];
   const initial = {};
   for (const n of [...keep, ...drop]) initial[`${APP}/data/loupe/${n}`] = "x";
@@ -578,6 +722,18 @@ test("REAL fs/promises: 8 concurrent writers on one mod instance — 8/8 entries
     if (cmd === "rm") { try { fs.unlinkSync(args[args.length - 1]); } catch (_) {} return { code: 0 }; }
     throw new Error("unexpected real exec " + cmd);
   };
+  // Real optimistic atomic write: read current text, reject if it no longer
+  // equals `expected`, then same-dir temp + rename so 8 overlapping writers
+  // never lose an update and never publish a stale snapshot.
+  const writeTextFile = async (p, text, expected) => {
+    let current = null;
+    try { current = await fs.promises.readFile(p, "utf8"); } catch (_) { current = null; }
+    if (current !== expected) throw new Error(`stale snapshot for ${p}`);
+    const tmp = `${p}.wtf-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    await fs.promises.writeFile(tmp, text);
+    await fs.promises.rename(tmp, p);
+    return null;
+  };
   const realFs = {
     mkdir: (p, o) => fs.promises.mkdir(p, o),
     exists: async (p) => { try { await fs.promises.access(p); return true; } catch (_) { return false; } },
@@ -585,6 +741,7 @@ test("REAL fs/promises: 8 concurrent writers on one mod instance — 8/8 entries
     writeFile: (p, c) => fs.promises.writeFile(p, c),
     unlink: (p) => fs.promises.unlink(p),
     readdir: (p) => fs.promises.readdir(p),
+    writeTextFile,
   };
   const sources = [];
   for (let i = 0; i < 8; i++) {
@@ -597,7 +754,7 @@ test("REAL fs/promises: 8 concurrent writers on one mod instance — 8/8 entries
   const pending = Promise.all(Array.from({ length: 8 }, (_, i) =>
     mod.cacheImageSource(
       { kind: "file", pathOrUrl: sources[i], machine: null },
-      { exec: realExec, fs: realFs, appHomeDir: appHome },
+      { exec: realExec, fs: realFs, appHomeDir: appHome, writeTextFile: realFs.writeTextFile },
     )));
   await pending;
   const idx = JSON.parse(fs.readFileSync(path.join(cacheDir, "index.json"), "utf8"));
@@ -625,10 +782,10 @@ test("regression: a concurrent transfer never reaps another transfer's in-flight
     }
     throw new Error("unexpected " + cmd);
   });
-  const a = cacheImageSource({ kind: "file", pathOrUrl: "/work/a.png" }, { exec, fs, appHomeDir: APP });
+  const a = cacheImageSource({ kind: "file", pathOrUrl: "/work/a.png" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   for (let i = 0; i < 500 && !aTmp; i++) await new Promise((r) => setImmediate(r));
   assert.ok(aTmp && store.has(aTmp), "A allocated a private tmp and is mid-flight");
-  const b = await cacheImageSource({ kind: "file", pathOrUrl: "/work/b.png" }, { exec, fs, appHomeDir: APP });
+  const b = await cacheImageSource({ kind: "file", pathOrUrl: "/work/b.png" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
   assert.ok(store.has(aTmp), "the concurrent call must not reap A's live tmp");
   releaseA();
   const aRes = await a;

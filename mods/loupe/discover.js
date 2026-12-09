@@ -290,12 +290,20 @@ export function buildFindArgs(dir, maxDepth, days, style = "gnu") {
   return [...head, "-printf", "%T@\\t%s\\t%p\\n"];
 }
 
-/** True when a failed find run means the target's find lacks GNU -printf. */
+/**
+ * True ONLY when the target's find explicitly rejects `-printf` (GNU-only).
+ * A plain `No such file or directory`, permission error, or any unrelated
+ * failure must NOT trigger a BSD retry: that would run `find` twice and could
+ * double-report or mask the real error. Match the option name in the same
+ * diagnostic as the rejection wording (#8).
+ */
 function printfUnsupported(res) {
   if (!res || res.code === 0) return false;
   const err = String(res.stderr || "");
-  return /unknown predicate|illegal option|invalid option|unrecognized|no such|missing argument|unknown option/i.test(err)
-    || /-printf/.test(err);
+  return /unknown predicate[^\n]*-printf/i.test(err)
+    || /illegal option[^\n]*printf/i.test(err)
+    || /invalid predicate[^\n]*-printf/i.test(err)
+    || /-printf[^\n]*(?:not supported|unsupported|unknown|invalid|illegal)/i.test(err);
 }
 
 /**

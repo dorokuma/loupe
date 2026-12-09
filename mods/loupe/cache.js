@@ -20,8 +20,13 @@ export const MAX_CACHE_FILES = 60;
 export const MAX_CACHE_TOTAL_BYTES = 100 * 1024 * 1024;
 /** A temp younger than this may belong to a live transfer, so it is never reaped. */
 export const TMP_GRACE_MS = 5 * 60 * 1000;
-/** Exact generated temp name; the timestamp lets the reaper work without stat. */
-const TMP_NAME_RE = /^\.tmp-loupe-(\d{13,})-[a-z0-9]{6,12}$/;
+/**
+ * Exact generated temp name; the timestamp lets the reaper work without stat.
+ * The suffix is EXACTLY 12 lowercase hex (8 random + 4 sequential), matching
+ * makeTmpName(). A looser 6..12 alphanumeric pattern would reap user files
+ * whose suffix merely looks like a temp (#6).
+ */
+const GENERATED_TMP_RE = /^\.tmp-loupe-(\d{13,})-[0-9a-f]{12}$/;
 export const ALLOWED_EXT = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg"]);
 
 export function cacheDirOf(appHomeDir) {
@@ -183,15 +188,24 @@ function serialTx(deps, tx, deadlineMs) {
       indexPath,
       deadlineMs,
       spent: () => remainingMs(deadlineMs) <= 0,
-      save: async (index) => {
-        // Host-native atomic write (writeTextFile is same-dir temp+replace in
-        // the shell; a plain writeFile fallback covers lightweight mocks).
-        // No `fs.rename`: the host declares no such method.
+      save: async (index, expectedRawText) => {
+        // Host-native optimistic atomic write: writeTextFile(path, text,
+        // expected) replaces atomically ONLY if the file still equals the
+        // snapshot we last read/wrote. Passing a stale `expected` is rejected
+        // by the host, so a concurrent external edit can never be clobbered.
+        // Return the exact text we wrote so the next save in the SAME
+        // transaction uses it as its expected snapshot (null would reject the
+        // second write: the file now exists).
+        // Serialize ONLY the entries: readIndex attaches `rawText` to its
+        // result, and that must never leak into index.json.
+        const nextText = JSON.stringify({ entries: index.entries });
         if (typeof deps.writeTextFile === "function") {
-          await deps.writeTextFile(indexPath, JSON.stringify(index), null);
+          await deps.writeTextFile(indexPath, nextText, expectedRawText);
         } else {
-          await fs.writeFile(indexPath, JSON.stringify(index));
+          // Lightweight mocks without the host API: plain same-dir write.
+          await fs.writeFile(indexPath, nextText);
         }
+        return nextText;
       },
     };
     return await tx(fs, ctx);
@@ -207,25 +221,30 @@ function serialTx(deps, tx, deadlineMs) {
 /** Read index.json from disk, tolerating absent/corrupt files. */
 async function readIndex(fs, indexPath) {
   let raw;
-  try { raw = await fs.readFile(indexPath, "utf8"); } catch (_) { return { entries: [] }; }
+  try { raw = await fs.readFile(indexPath, "utf8"); }
+  catch (_) { return { entries: [], rawText: null }; }
+  // Keep the EXACT raw text so writeTextFile's `expected` matches byte-for-byte
+  // (a JSON.parse/stringify round-trip would change whitespace/key order).
   try {
     const o = JSON.parse(raw);
     if (o && typeof o === "object" && Array.isArray(o.entries)) {
       o.entries = o.entries.filter((e) => e && isGeneratedCacheName(e.cacheFile));
+      o.rawText = raw;
       return o;
     }
   } catch (_) { /* corrupt: start empty */ }
-  return { entries: [] };
+  return { entries: [], rawText: raw };
 }
 
 /** LRU eviction, deadline-aware. Only successful unlinks decrement the quota. */
-async function evictLocked(fs, ctx, index, protect) {
+async function evictLocked(fs, ctx, index, protect, expected) {
   let count = index.entries.length;
   let total = index.entries.reduce((s, e) => s + (e.bytes || 0), 0);
   const protectedSet = new Set(protect);
   const cands = index.entries
     .filter((e) => !protectedSet.has(e.cacheFile))
     .sort((a, b) => (a.lastAccessedAt || 0) - (b.lastAccessedAt || 0));
+  let snapshot = expected;
   for (const e of cands) {
     if (count <= MAX_CACHE_FILES && total <= MAX_CACHE_TOTAL_BYTES) break;
     if (ctx.spent()) break;
@@ -234,8 +253,10 @@ async function evictLocked(fs, ctx, index, protect) {
     count--;
     const j = index.entries.findIndex((x) => x.cacheFile === e.cacheFile);
     if (j >= 0) index.entries.splice(j, 1);
-    await ctx.save(index);
+    // Each save hands back the text it wrote; that becomes the next expected.
+    snapshot = await ctx.save(index, snapshot);
   }
+  return snapshot;
 }
 
 /**
@@ -279,10 +300,21 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     let published = false;
     if (staged.tmp || staged.bytes) {
       const bytes = staged.tmp ? await fs2.readFile(staged.tmp) : staged.bytes;
+      // Re-check the budget AFTER the (potentially slow) staged read, BEFORE
+      // writing the formal copy: a deadline that expired during the read must
+      // abort with the old index and no formal copy left behind (#8).
+      if (ctx.spent()) throw new Error("image transfer budget exhausted");
       try { await fs2.writeFile(dest, bytes); } catch (e) {
         throw new Error("publish write failed: " + (e && e.message ? e.message : String(e)));
       }
       published = true;
+      // Re-check AFTER the formal copy write, BEFORE index.json: a deadline
+      // that expired here must withdraw the not-yet-accounted new copy so the
+      // old index and disk stay consistent (#8).
+      if (ctx.spent()) {
+        if (!destExisted) { try { await fs2.unlink(dest); } catch (_) { /* best effort */ } }
+        throw new Error("image transfer budget exhausted");
+      }
     } else if (!destExisted) {
       // Pure cache-hit path and the copy vanished before commit: let the
       // production caller re-stage exactly once.
@@ -294,8 +326,11 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     const i = index.entries.findIndex((e2) => e2.cacheFile === name);
     if (i >= 0) Object.assign(index.entries[i], rec);
     else index.entries.push(rec);
+    let expected = index.rawText;
     try {
-      await ctx.save(index);
+      // The first save's expected is the exact bytes we read; its return is
+      // the snapshot for any later save in this same queue task.
+      expected = await ctx.save(index, expected);
     } catch (e) {
       // Index save failed AFTER a NEW publish: undo our copy in-queue so no
       // unaccounted orphan is left behind (an overwriting publish keeps the
@@ -305,7 +340,7 @@ async function commitIndex(deps, staged, target, deadlineMs) {
       }
       throw new Error("index commit failed: " + (e && e.message ? e.message : String(e)));
     }
-    await evictLocked(fs2, ctx, index, [name]);
+    await evictLocked(fs2, ctx, index, [name], expected);
     return { cacheFile: name, meta };
   }, deadlineMs);
 }
@@ -408,7 +443,7 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
 }
 
 function isTmpName(name) {
-  return TMP_NAME_RE.test(name);
+  return GENERATED_TMP_RE.test(name);
 }
 
 /**
@@ -473,32 +508,31 @@ async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
   // so limit errors stay distinguishable (ERR:2..ERR:5) from a success.
   const tmpName = windowsTmpName();
   const tmpPath = `${cacheDir}/${tmpName}`;
+  // Whitelist guard BEFORE allocation: never create an unsafe path.
+  if (!isTmpName(tmpName)) throw new Error("unsafe temp path");
   // Exclusive private temp creation (CreateNew throws when it already exists).
   const created = await exec("powershell.exe",
     ["-NoProfile", "-NonInteractive", "-Command", buildWindowsAllocTmpCommand(tmpName, cacheDir)],
     { timeout: timeoutFor(deadlineMs, 5000) });
   if (!created || created.code !== 0) throw new Error("could not allocate a private image temp file");
-  const res = await exec("powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-Command", buildWindowsStageCommand(utf8ToBase64(src), utf8ToBase64(tmpPath), MAX_LOCAL_BYTES)],
-    { timeout: timeoutFor(deadlineMs, 20000) });
-  if (!res || res.code !== 0) throw new Error("local copy failed");
-  const out = String(res.stdout || "").trim();
-  if (out === "ERR:2") throw new Error("local image not found or unreadable");
-  if (out === "ERR:3") throw new Error("local image not found or unreadable");
-  if (out === "ERR:4") throw new Error("local image exceeds 25 MiB limit");
-  if (out.startsWith("ERR:")) throw new Error("local copy failed");
-  const parts = out.split(/\r?\n/)[0].split("\t");
-  const mtimeSec = Math.floor(Number(parts[0]));
-  const stagedSize = Number(parts[1]);
-  if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > MAX_LOCAL_BYTES) {
-    throw new Error("local image exceeds 25 MiB limit");
-  }
-  // Whitelist guard: the temp path must be a direct child of cacheDir.
-  if (!isTmpName(tmpName)) {
-    try { await fs.unlink(tmpPath); } catch (_) { /* best effort */ }
-    throw new Error("unsafe temp path");
-  }
+  // From here the private temp EXISTS. Every failure exit (copy error, over
+  // limit, bad length, validation, timeout) must unlink it before rethrowing:
+  // the outer caller's `finally` never sees this tmp on a stage() throw (#5).
   try {
+    const res = await exec("powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", buildWindowsStageCommand(utf8ToBase64(src), utf8ToBase64(tmpPath), MAX_LOCAL_BYTES)],
+      { timeout: timeoutFor(deadlineMs, 20000) });
+    if (!res || res.code !== 0) throw new Error("local copy failed");
+    const out = String(res.stdout || "").trim();
+    if (out === "ERR:2" || out === "ERR:3") throw new Error("local image not found or unreadable");
+    if (out === "ERR:4") throw new Error("local image exceeds 25 MiB limit");
+    if (out.startsWith("ERR:")) throw new Error("local copy failed");
+    const parts = out.split(/\r?\n/)[0].split("\t");
+    const mtimeSec = Math.floor(Number(parts[0]));
+    const stagedSize = Number(parts[1]);
+    if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > MAX_LOCAL_BYTES) {
+      throw new Error("local image exceeds 25 MiB limit");
+    }
     const meta = await validateImage(fs, tmpPath);
     if (meta.bytes !== stagedSize) throw new Error("local copy length mismatch");
     // Cache key uses the SOURCE version (mtime:size), so an unchanged local
@@ -593,9 +627,32 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
   return { cacheFile, info, meta: { ...meta, bytes: bytes.length }, bytes };
 }
 
+// Cached absolute path to the Windows system curl.exe (resolved once per realm).
+let WINDOWS_CURL = null;
+
+/**
+ * Resolve the REAL Windows system curl.exe path. `$env:SystemRoot` may not be
+ * C:\Windows, so never hardcode it. An injected `deps.systemCurl` wins; else
+ * ask the host's PowerShell once and cache the result for this QuickJS realm.
+ */
+async function resolveWindowsCurl(exec, deps, deadlineMs) {
+  if (deps.systemCurl) return String(deps.systemCurl);
+  if (WINDOWS_CURL) return WINDOWS_CURL;
+  const r = await exec("powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command",
+      "[IO.Path]::Combine($env:SystemRoot,'System32','curl.exe')"],
+    { timeout: timeoutFor(deadlineMs, 5000) });
+  const p = String((r && r.stdout) || "").trim().split(/\r?\n/)[0];
+  if (!r || r.code !== 0 || !p || !/curl\.exe$/i.test(p)) {
+    throw new Error("could not resolve the Windows system curl.exe");
+  }
+  WINDOWS_CURL = p;
+  return p;
+}
+
 /**
  * Download an HTTP(S) URL with curl, restricted protocols and file size.
- * Unix uses `curl`; Windows uses the built-in `$env:SystemRoot\System32\curl.exe`.
+ * Unix uses `curl`; Windows uses the resolved `$env:SystemRoot\System32\curl.exe`.
  */
 async function stageUrl(target, deps, cacheDir, deadlineMs, platform) {
   const { exec, fs } = deps;
@@ -604,8 +661,10 @@ async function stageUrl(target, deps, cacheDir, deadlineMs, platform) {
   if (!/^https?:\/\/[^\s]+$/i.test(url) || /[\x00-\x1f]/.test(url)) throw new Error("invalid http(s) URL");
   // Windows: use a CONTROLLED absolute System32 curl.exe so a rogue
   // `curl.exe` earlier on PATH (e.g. Git for Windows) can never be picked up.
+  // Never hardcode C:\Windows: the system drive/System32 differs on some
+  // hosts. Ask the host's own PowerShell for the real path once (#9).
   const curl = platform === "windows"
-    ? String(deps.systemCurl || "C:\\Windows\\System32\\curl.exe")
+    ? await resolveWindowsCurl(exec, deps, deadlineMs)
     : "curl";
   let tmp;
   if (platform === "windows") {
@@ -672,7 +731,7 @@ export async function reapStaleTmp(deps, deadlineMs = null) {
   let n = 0;
   for (const name of names) {
     if (typeof name !== "string") continue;
-    const m = TMP_NAME_RE.exec(name);
+    const m = GENERATED_TMP_RE.exec(name);
     if (!m) continue; // not an exactly-generated temp: preserve user files
     if (deadlineMs != null && remainingMs(deadlineMs) <= 0) break;
     const ts = Number(m[1]);
@@ -752,8 +811,10 @@ export function evictIfNeeded(deps, protect = [], deadlineMs = null) {
     await ensureCacheDir(deps.fs, deps.appHomeDir);
     return await serialTx(deps, async (fs2, ctx) => {
       const index = await readIndex(fs2, ctx.indexPath);
-      await evictLocked(fs2, ctx, index, protect);
-      await ctx.save(index);
+      // evictLocked chains the expected snapshot across its saves and returns
+      // the last text written; use it for the final unconditional save.
+      const expected = await evictLocked(fs2, ctx, index, protect, index.rawText);
+      await ctx.save(index, expected);
       return true;
     }, deadline);
   })();
@@ -773,7 +834,7 @@ export function deleteCachedEntry(cacheFile, deps, deadlineMs = null) {
       if (deleted) {
         const index = await readIndex(fs2, ctx.indexPath);
         index.entries = index.entries.filter((e) => e.cacheFile !== cacheFile);
-        await ctx.save(index);
+        await ctx.save(index, index.rawText);
       }
       return deleted;
     }, deadline);
@@ -793,6 +854,7 @@ export function clearAllCache(deps, deadlineMs = null) {
     let removed = 0;
     await serialTx(deps, async (fs2, ctx) => {
       const index = await readIndex(fs2, ctx.indexPath);
+      let expected = index.rawText;
       let names;
       try { names = await fs2.readdir(ctx.dir); } catch (_) { names = []; }
       for (const name of names) {
@@ -800,7 +862,7 @@ export function clearAllCache(deps, deadlineMs = null) {
         if (ctx.spent()) break;
         try { await fs2.unlink(`${ctx.dir}/${name}`); removed++; } catch (_) { continue; }
         index.entries = index.entries.filter((e) => e.cacheFile !== name);
-        await ctx.save(index);
+        expected = await ctx.save(index, expected);
       }
       // After clearing, drop index entries whose file is gone (covers residue
       // that survived a failed unlink earlier and entries never re-checked).
@@ -808,7 +870,7 @@ export function clearAllCache(deps, deadlineMs = null) {
       try { after = new Set(await fs2.readdir(ctx.dir)); } catch (_) { after = new Set(); }
       const remaining = index.entries.filter((e) => after.has(e.cacheFile));
       const out = { entries: remaining };
-      await ctx.save(out);
+      await ctx.save(out, expected);
       return removed;
     }, deadline);
     return removed;
