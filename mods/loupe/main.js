@@ -340,46 +340,74 @@ class WindowMode {
    */
   topBar(t) {
     const canPage = this.gallery.length > 1;
-    // Narrow-window guard: a 420px-wide window must never push the × out, but
-    // no FUNCTION is ever removed - narrow only folds secondary INFORMATION
-    // (size readout, zoom % readout). Every control (×, Refresh, -, +, Fit,
-    // 1:1, copy, paging) stays reachable at any width; the title shrinks first
-    // so the fixed buttons always fit. The measured width (winWidth) is used
-    // once reported; otherwise assume the worst case (overlay opens >= 420px).
+    // Narrow-window guard: a 420px-wide overlay at 125% app zoom is only 336
+    // logical px, and one row of 6 text keys + 3 icon keys + paging + gaps
+    // cannot fit that - the trailing × would be pushed out of the visible
+    // area. Narrow therefore SPLITS the bar into two rows (never removes a
+    // control): row 1 keeps identity/navigation/close, row 2 is the compact
+    // zoom/copy row; each row is far under 300 px, so every button - the ×
+    // included - stays reachable. Wide bars keep the original single row.
+    // The measured width (winWidth) is used once reported; otherwise assume
+    // the worst case (overlay opens >= 420px, which at 125% is already narrow).
     const narrow = (this.winWidth > 0 ? this.winWidth / zoom() : 420) < 520;
-    const bar = h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
+    const title = div().flex_1().min_w(0).overflow_hidden().text_size(13).font_semibold()
+      .text_color(t.foreground).truncate()
+      .child(this.item ? baseName(this.item.displayPath || this.item.pathOrUrl) : "Loupe");
+    if (!narrow) {
+      const bar = h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
+        .border_b(1).border_color(t.border)
+        .child(svg(ICON("loupe")).size(15).text_color(t.accent))
+        // The title shrinks and never grows past its share; in a narrow bar it
+        // can collapse to zero width so the fixed controls always fit.
+        .child(title);
+      if (this.item) {
+        bar.child(div().text_size(11).text_color(t.dim).flex_none()
+          .child(this.loading ? "Loading..." : `${this.item.width || "?"}x${this.item.height || "?"}`));
+      }
+      if (canPage) {
+        bar.child(barButton(t, "lp-prev", "\u2190", () => this.page(-1)))
+          .child(div().id("lp-page-index").text_size(11).text_color(t.dim).flex_none()
+            .child(`${this.index < 0 ? "-" : this.index + 1}/${this.gallery.length}`))
+          .child(barButton(t, "lp-next", "\u2192", () => this.page(1)));
+      }
+      bar.child(iconButton("lp-refresh", "refresh", "", (cx) => this.refresh(cx), t));
+      if (this.item) {
+        bar.child(barButton(t, "lp-minus", "-", () => this.zoomBy(1 / 1.25)))
+          .child(barButton(t, "lp-fit", "Fit", () => this.setFit()))
+          .child(barButton(t, "lp-one", "1:1", () => this.setOneToOne()))
+          .child(barButton(t, "lp-plus", "+", () => this.zoomBy(1.25)))
+          .child(div().w(1).h(16).bg(t.border).flex_none())
+          .child(iconButton("lp-copy", "copy", "", () => this.copyPath(), t));
+        bar.child(div().text_size(11).text_color(t.dim).w(44).flex_none()
+          .child(this.mode === "fit" ? "Fit" : `${Math.round(this.scale * 100)}%`));
+      }
+      bar.child(iconButton("lp-close", "close", "", () => this.close(), t));
+      return bar;
+    }
+    // Row 1: icon + title (flex-truncated) + paging (when a gallery exists) +
+    // Refresh + ×. The two metadata readouts fold away here.
+    const row1 = h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
       .border_b(1).border_color(t.border)
       .child(svg(ICON("loupe")).size(15).text_color(t.accent))
-      // The title shrinks and never grows past its share; in a narrow bar it
-      // can collapse to zero width so the fixed controls always fit.
-      .child(div().flex_1().min_w(0).overflow_hidden().text_size(13).font_semibold()
-        .text_color(t.foreground).truncate()
-        .child(this.item ? baseName(this.item.displayPath || this.item.pathOrUrl) : "Loupe"));
-    if (this.item && !narrow) {
-      bar.child(div().text_size(11).text_color(t.dim).flex_none()
-        .child(this.loading ? "Loading..." : `${this.item.width || "?"}x${this.item.height || "?"}`));
-    }
+      .child(title);
     if (canPage) {
-      bar.child(barButton(t, "lp-prev", "\u2190", () => this.page(-1)))
+      row1.child(barButton(t, "lp-prev", "\u2190", () => this.page(-1)))
         .child(div().id("lp-page-index").text_size(11).text_color(t.dim).flex_none()
           .child(`${this.index < 0 ? "-" : this.index + 1}/${this.gallery.length}`))
         .child(barButton(t, "lp-next", "\u2192", () => this.page(1)));
     }
-    bar.child(iconButton("lp-refresh", "refresh", "", (cx) => this.refresh(cx), t));
-    if (this.item) {
-      bar.child(barButton(t, "lp-minus", "-", () => this.zoomBy(1 / 1.25)))
-        .child(barButton(t, "lp-fit", "Fit", () => this.setFit()))
-        .child(barButton(t, "lp-one", "1:1", () => this.setOneToOne()))
-        .child(barButton(t, "lp-plus", "+", () => this.zoomBy(1.25)))
-        .child(div().w(1).h(16).bg(t.border).flex_none())
-        .child(iconButton("lp-copy", "copy", "", () => this.copyPath(), t));
-      if (!narrow) {
-        bar.child(div().text_size(11).text_color(t.dim).w(44).flex_none()
-          .child(this.mode === "fit" ? "Fit" : `${Math.round(this.scale * 100)}%`));
-      }
-    }
-    bar.child(iconButton("lp-close", "close", "", () => this.close(), t));
-    return bar;
+    row1.child(iconButton("lp-refresh", "refresh", "", (cx) => this.refresh(cx), t))
+      .child(iconButton("lp-close", "close", "", () => this.close(), t));
+    // Row 2: the compact action row -, +, Fit, 1:1 and copy path.
+    const row2 = h_flex().flex_none().h(36).px(12).gap(8).items_center()
+      .border_b(1).border_color(t.border)
+      .child(barButton(t, "lp-minus", "-", () => this.zoomBy(1 / 1.25)))
+      .child(barButton(t, "lp-plus", "+", () => this.zoomBy(1.25)))
+      .child(barButton(t, "lp-fit", "Fit", () => this.setFit()))
+      .child(barButton(t, "lp-one", "1:1", () => this.setOneToOne()))
+      .child(div().w(1).h(16).bg(t.border).flex_none())
+      .child(iconButton("lp-copy", "copy", "", () => this.copyPath(), t));
+    return v_flex().flex_none().child(row1).child(row2);
   }
 
   /** Empty state: says what it is doing and offers a real scan, not a toast. */

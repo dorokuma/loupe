@@ -231,7 +231,15 @@ tx_status() {
 #   removeDir. Backups live under stage/backup; a journal records the exact
 #   phase each step reached so rollback reverses only what actually changed.
 run_transaction() {
-  python3 - "$HERDR_HOME" "$stage" <<'PY'
+  # Capture the transaction exit code EXPLICITLY: callers use
+  # `run_transaction || tx_status $?`, and inside a function on the left of
+  # `||` Bash disables `set -e`. Without this capture the journal check below
+  # would become the function's last statement and return 0 for ANY outcome,
+  # silently reporting success for a transaction that failed (1), failed to
+  # roll back (3) or crashed - deleting the only backups and switching the
+  # layout anyway.
+  local py_rc=0
+  python3 - "$HERDR_HOME" "$stage" <<'PY' || py_rc=$?
 import json, os, shutil, stat, sys
 
 home, stage = sys.argv[1], sys.argv[2]
@@ -455,7 +463,16 @@ except Exception as e:
     sys.exit(1)
 print("transaction complete: %d step(s)" % len(plan["publish"]))
 PY
-  # The transaction records WHICH config files it actually published. The
+  # A FAILED transaction (py_rc != 0) is authoritative on its own: never read
+  # the journal and never swallow the code. tx_status maps the code (1 = clean
+  # rollback, 3 = rollback failed with backups kept, anything else = unconfirmed
+  # state); the stage-keep contract depends on this return being exact.
+  if [ "$py_rc" -ne 0 ]; then
+    CONFIG_WRITTEN=0
+    return "$py_rc"
+  fi
+  # Publish CONFIRMED (py_rc == 0): the journal now decides WHICH config files
+  # actually changed. The
   # planner only stages a file it rewrote, but a byte-identical live config is
   # skipped at publish time (no journal step), so the staged file alone is NOT
   # proof the config changed - two concurrent installs with the same plan would
@@ -471,6 +488,7 @@ sys.exit(0 if any(s.get("rel") in ("layouts/Magpie.json", "keys.json")
 JEND
     then CONFIG_WRITTEN=1; fi
   fi
+  return 0
 }
 
 # --------------------------------------------------------------- uninstall --

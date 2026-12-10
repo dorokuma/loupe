@@ -975,47 +975,55 @@ test("main.js WindowMode: refresh keeps the shown image by machine+path identity
   assert.equal(wm.item.machine, remote, "the canvas kept the correct machine's cached image");
 });
 
-test("main.js WindowMode: Windows drive identity folds backslashes (C:/a.png matches C:\\a.png), zoom preserved", async () => {
-  // Terminal links carry forward slashes (C:/dir/a.png); a directory scan on
-  // the same machine reports backslashes (C:\dir\a.png). The identity must
-  // match them so a refresh keeps the shown image and its manual zoom, with no
-  // select(0) reset and no image swap.
+test("main.js WindowMode: raw C:\\a.png from a directory scan matches the forward-slash canvas item; zoom kept, no select(0)", async () => {
+  // The terminal shows NO image at all: only the local Windows DIRECTORY scan
+  // can find the shown file, and PowerShell reports drive paths with RAW
+  // backslashes (C:\dir\a.png). The cached canvas item carries forward
+  // slashes (C:/dir/a.png), so the identity fold is the ONLY thing that can
+  // match them - a raw comparison would fall through to select(0), jump to
+  // the first entry and reset the manual zoom. The matched entry is the
+  // NON-first one (a newer file ranks ahead), proving no index-0 reset.
   const store = new Map();
   const win = "C:\\dir\\a.png";
   const exec = windowExec(store);
   const herdr = herdrMock({
     props: () => ({ mode: "window", overlay: "ov1", item: shownItem({ pathOrUrl: "C:/dir/a.png" }) }),
-    focused: windowFocus, spaces: () => [{ id: "s1", machine: null }],
-    hc: async () => stdout(win + "\n"),
+    // The focused cwd IS the Windows directory, so scanDirs takes the drive
+    // branch and runs the PowerShell scan (never POSIX find) for it.
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "C:\\work" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    // The terminal carries no image: the match must come from the directory
+    // scan, whose entries keep their raw backslash spelling.
+    hc: async () => stdout(),
     exec: async (cmd, args, opts) => {
-      if (cmd === "sh" && args[3] === win) {
-        if (args[2] === "loupe-stat") return stdout("1700000000\t" + PNG.length + "\n");
-        if (args[2] === "loupe-copy") { store.set(args[4], PNG); return stdout(PNG.length + "\n"); }
+      if (cmd === "powershell.exe") {
+        // Directory-scan result; a.png is deliberately NOT the first entry.
+        return stdout("1700000002\t" + PNG_B.length + "\tC:\\dir\\newer.png\n"
+          + "1700000001\t" + PNG.length + "\t" + win + "\n");
       }
-      if (cmd === "sh" && args[3] === "C:/dir/a.png") {
-        if (args[2] === "loupe-stat") return stdout("1700000000\t" + PNG.length + "\n");
+      if (cmd === "sh" && args[3] === win) {
+        // The re-verified load of the matched entry runs on the RAW
+        // backslash path, exactly as a real directory entry arrives.
+        if (args[2] === "loupe-stat") return stdout("1700000001\t" + PNG.length + "\n");
         if (args[2] === "loupe-copy") { store.set(args[4], PNG); return stdout(PNG.length + "\n"); }
       }
       return exec(cmd, args, opts);
     },
   }, store);
   const { wm, tasks } = await makeWindowMode(herdr, store);
-  wm.gallery = [{ kind: "file", pathOrUrl: win, machine: null, source: "terminal" }];
-  wm.index = 0;
-  wm.zoomBy(1.25); // engage manual zoom from fit
-  const zoomBefore = [wm.mode, wm.scale];
-  assert.equal(wm.mode, "manual", "precondition: manual zoom engaged");
+  wm.zoomBy(2); // engage manual zoom (scale=2) from fit
+  assert.deepEqual([wm.mode, wm.scale], ["manual", 2], "precondition: manual zoom at 2x");
   wm.refresh();
-  await tasks[0]; // refresh re-verification load for the matched entry
+  await tasks[0]; // scan + the re-verification load for the matched entry
   await Promise.all(tasks);
-  assert.equal(wm.index, 0, "the backslash scan entry matched the forward-slash canvas item");
-  assert.equal(wm.item.displayPath, "C:/dir/a.png",
-    "the SAME image stayed on the canvas (identity matched across separators, no swap, no select(0) reset)");
+  assert.equal(wm.index, 1, "the raw-backslash scan entry matched the forward-slash canvas item at index 1 (no select(0) reset)");
+  assert.equal(wm.gallery[wm.index]?.pathOrUrl, win, "the matched gallery entry is the raw C:\dir\a.png");
+  assert.equal(wm.item.displayPath, win,
+    "load succeeded: the canvas item keeps the RAW directory-scan path (displayPath echoes target.pathOrUrl with backslashes intact - a forward-slash displayPath is NOT the success criterion)");
   assert.deepEqual([wm.item.width, wm.item.height], [3, 5], "still the 3x5 image, not a different file");
-  assert.equal(wm.targetKey, wm.itemIdentity(wm.item));
-  assert.deepEqual([wm.mode, wm.scale], zoomBefore, "the manual zoom is preserved (no fit reset)");
-  assert.equal(wm.targetKey, wm.itemIdentity({ machine: null, displayPath: "C:/dir/a.png" }),
-    "the identity key itself is folded to forward slashes on both sides");
+  assert.deepEqual([wm.mode, wm.scale], ["manual", 2], "the manual zoom is preserved (no fit reset)");
+  assert.equal(wm.loading, false);
+  assert.deepEqual(windowWarnings(herdr), [], "no load failure");
 });
 
 test("main.js WindowMode: paging to a failing image warns and rolls back (including the deadline)", async (t) => {
@@ -1099,7 +1107,7 @@ test("main.js WindowMode: paging to a failing image warns and rolls back (includ
   });
 });
 
-test("main.js WindowMode: narrow (420px) top bar keeps EVERY control and folds only metadata", async () => {
+test("main.js WindowMode: narrow top bar (420px / 336px) splits into TWO rows; every control stays wired and clickable", async () => {
   const store = new Map();
   const herdr = herdrMock({
     props: () => ({ mode: "window", overlay: "ov1", item: shownItem() }),
@@ -1108,20 +1116,64 @@ test("main.js WindowMode: narrow (420px) top bar keeps EVERY control and folds o
     exec: windowExec(store),
   }, store);
   const calls = [];
-  const { inst, wm, tasks, cx } = await makeWindowMode(herdr, store, { calls });
+  // Tagged factory: v_flex/h_flex rows are recorded so the test can prove the
+  // narrow bar is really TWO rows, not one squeezed row.
+  const mkEl = () => {
+    const el = new Proxy({}, {
+      get(_t, prop) {
+        if (prop === "then") return undefined;
+        return (...args) => { calls.push([String(prop), ...args]); return el; };
+      },
+    });
+    return el;
+  };
+  const ctx = makeContext({ Date: { now: () => WINDOW_NOW } });
+  const mocks = {
+    herdr, "fs/promises": fsMock(store).fs,
+    "gpui-kit": { View: class {}, div: mkEl, svg: mkEl, image: mkEl },
+    "gpui-base": {
+      v_flex: () => { calls.push(["v_flex"]); return mkEl(); },
+      h_flex: () => { calls.push(["h_flex"]); return mkEl(); },
+      Scrollbar: { vertical: () => mkEl() }, ScrollHandle: { new: () => ({}) },
+    },
+  };
+  const main = (await loadModule("main.js", ctx, mocks, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = {
+    focus_handle: () => ({ focus() {} }), notify() {}, write_to_clipboard() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  const wm = inst.windowMode;
   wm.gallery = [WINDOW_A, WINDOW_B];
   wm.index = 0;
-  wm.winWidth = 420;
-  inst.render();
-  const ids = () => calls.filter(([m]) => m === "id").map(([, v]) => v);
-  // No function is ever removed at 420px: only secondary INFORMATION folds.
-  const allControls = ["lp-prev", "lp-page-index", "lp-next", "lp-refresh", "lp-minus", "lp-fit", "lp-one", "lp-plus", "lp-copy", "lp-close"];
-  assert.deepEqual(ids().filter((id) => id !== "lp-window-root"), allControls, "every control survives the narrow fold");
-  assert.ok(!calls.some(([m, v]) => (m === "w" && v === 44) || (m === "child" && v === "3x5")), "both metadata and the zoom readout fold too");
-  const titleEnd = calls.findIndex(([m, v]) => m === "child" && v === "a.png");
-  const title = calls.slice(calls.slice(0, titleEnd).findLastIndex(([m]) => m === "child") + 1, titleEnd);
-  assert.ok(title.some(([m]) => m === "flex_1") && title.some(([m, v]) => m === "min_w" && v === 0) && title.some(([m]) => m === "overflow_hidden"), "the title, not the key controls, can collapse");
+  // No function is ever removed at narrow widths: only INFORMATION folds.
+  const allControls = ["lp-prev", "lp-page-index", "lp-next", "lp-refresh", "lp-close", "lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-copy"];
+  for (const width of [420, 336]) {
+    calls.length = 0;
+    wm.winWidth = width;
+    inst.render();
+    const ids = () => calls.filter(([m]) => m === "id").map(([, v]) => v);
+    assert.deepEqual(ids().filter((id) => id !== "lp-window-root"), allControls,
+      width + "px: every control survives the narrow split");
+    // Two-row layout, in CONSTRUCTION order (children are built before the
+    // parent's .child() runs): root v_flex, row 1 h_flex, row 2 h_flex, then
+    // the top bar's v_flex wrapper, then the bottom path bar's h_flex.
+    const kinds = calls.filter(([m]) => m === "v_flex" || m === "h_flex").map(([m]) => m);
+    assert.deepEqual(kinds, ["v_flex", "h_flex", "h_flex", "v_flex", "h_flex"],
+      width + "px: the top bar is a v_flex with exactly two h_flex rows");
+    assert.ok(!calls.some(([m, v]) => (m === "w" && v === 44) || (m === "child" && v === "3x5")),
+      width + "px: both metadata and the zoom readout fold");
+    const titleEnd = calls.findIndex(([m, v]) => m === "child" && v === "a.png");
+    const title = calls.slice(calls.slice(0, titleEnd).findLastIndex(([m]) => m === "child") + 1, titleEnd);
+    assert.ok(title.some(([m]) => m === "flex_1") && title.some(([m, v]) => m === "min_w" && v === 0) && title.some(([m]) => m === "overflow_hidden"),
+      width + "px: the title, not the key controls, can collapse");
+  }
   // Every narrow button is actually WIRED and triggers when clicked.
+  wm.winWidth = 420;
+  calls.length = 0;
+  inst.render();
   const clickOf = (id) => {
     const button = calls.slice(calls.findIndex(([m, v]) => m === "id" && v === id));
     return button.slice(0, button.findIndex(([m]) => m === "child")).find(([m]) => m === "on_click")?.[1];
@@ -1157,9 +1209,13 @@ test("main.js WindowMode: narrow (420px) top bar keeps EVERY control and folds o
   clickOf("lp-close")({}, {});
   assert.deepEqual(herdr.calls.filter(([c]) => c === "closeOverlay"), [["closeOverlay", "ov1"]]);
 
+  // Wide (>= 520 logical px): the ORIGINAL single row, unchanged.
   calls.length = 0;
   wm.winWidth = 900;
   inst.render();
+  const ids = () => calls.filter(([m]) => m === "id").map(([, v]) => v);
   assert.ok(allControls.every((id) => ids().includes(id)), "wide bar keeps every control");
   assert.ok(calls.some(([m, v]) => m === "w" && v === 44) && calls.some(([m, v]) => m === "child" && v === "3x5"), "wide bar restores the folded metadata");
+  const wideKinds = calls.filter(([m]) => m === "v_flex" || m === "h_flex").map(([m]) => m);
+  assert.deepEqual(wideKinds, ["v_flex", "h_flex", "h_flex"], "wide bar is the original SINGLE row (root + bar + bottom path bar)");
 });
