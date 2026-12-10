@@ -15,6 +15,7 @@ import { computeFitBox } from "./image-meta.js";
 const ICON = (name) => `mods/loupe/icons/${name}.svg`;
 const PANEL_REFRESH_MS = 5000;
 const PREVIEW_BUDGET_MS = 25000;
+const PREVIEW_STAGE_H = 180;
 
 /**
  * focused() has no `machine` field. Resolve the real machine through the
@@ -910,28 +911,30 @@ class PanelMode {
       const pv = this.preview;
       // Measured via .on_size_change on the stable preview container (logical
       // px); divide by zoom to get image-space width. Never hardcode 320.
-      const availW = Math.max(40, this.panelWidth / zoom() - 28);
+      // Keep the preview stage height fixed (PREVIEW_STAGE_H) across images,
+      // loading, and error states so clicking rows never jumps the list below.
+      const availW = Math.max(40, this.panelWidth / zoom() - 32);
       const { drawW, drawH } = computeFitBox({
         width: pv?.width || item.width || 800,
         height: pv?.height || item.height || 600,
-        availW, availH: 240, mode: "fit", maxUpscale: 2,
+        availW, availH: PREVIEW_STAGE_H - 12, mode: "fit", maxUpscale: 2,
       });
       const card = v_flex().id("loupe-preview").flex_none().px(10).py(8).gap(6).border_b(1).border_color(t.border)
         .on_size_change((size, cx2) => {
           const w = Number(size?.width) || 0;
           if (w > 0 && Math.abs(w - this.panelWidth) > 0.5) { this.panelWidth = w; cx2?.notify?.(); }
         });
+      const stage = div().id("loupe-preview-stage").h(PREVIEW_STAGE_H).flex_none()
+        .flex().items_center().justify_center().bg(t.raised).rounded(8);
       if (pv && pv.relPath) {
-        card.child(div().h(drawH).flex().items_center().justify_center().bg(t.raised).rounded(8)
-          .child(image(pv.relPath).w(drawW).h(drawH).flex_none()));
+        stage.child(image(pv.relPath).w(drawW).h(drawH).flex_none());
       } else if (this.previewPending) {
-        card.child(div().h(90).flex().items_center().justify_center().bg(t.raised).rounded(8)
-          .child(div().text_size(11).text_color(t.dim).child("Loading preview…")));
+        stage.child(div().text_size(11).text_color(t.dim).child("Loading preview…"));
       } else {
         const msg = this.previewError ? `Preview unavailable: ${this.previewError}` : "Preview unavailable";
-        card.child(div().h(90).px(10).flex().items_center().justify_center().bg(t.raised).rounded(8)
-          .child(div().text_size(11).text_color(t.muted).truncate().child(msg)));
+        stage.px(10).child(div().text_size(11).text_color(t.muted).truncate().child(msg));
       }
+      card.child(stage);
       card.child(h_flex().gap(6).items_center()
         .child(div().text_size(10).font_semibold().text_color(this.badgeColor(item.source, t))
           .child(this.badgeText(item.source)))

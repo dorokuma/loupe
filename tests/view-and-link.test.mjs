@@ -1837,6 +1837,8 @@ test("main.js PanelMode: failed preview shows error message instead of infinite 
   inst.render();
   assert.ok(!calls.some(([m, v]) => m === "child" && v === "Loading preview…"), "failed preview never stays stuck on Loading preview…");
   assert.ok(calls.some(([m, v]) => m === "child" && typeof v === "string" && v.startsWith("Preview unavailable")), "renders Preview unavailable status");
+  const stageIdx = calls.findIndex(([m, v]) => m === "id" && v === "loupe-preview-stage");
+  assert.ok(stageIdx >= 0 && calls.slice(stageIdx, stageIdx + 5).some(([m, v]) => m === "h" && v === 180), "preview stage keeps fixed 180px height");
   // Second refresh prepends new.png at index 0; selection must follow b.png to index 2.
   inst.panelMode.refresh(cx);
   while (tasks.length) await tasks.shift();
