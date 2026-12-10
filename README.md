@@ -3,7 +3,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
   <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
-  <img src="assets/hero-light.svg" width="100%" alt="Loupe — a native optical lightbox for agent-generated images in Herdr" />
+  <img src="assets/hero-light.svg" width="100%" alt="Loupe: native image preview window and recent-output gallery for Herdr" />
 </picture>
 
 <picture>
@@ -14,44 +14,42 @@
 
 # Loupe
 
-**A native optical lightbox for agent-generated images in [Herdr](https://herdr.dev).**
+**Native image preview window and recent-output gallery mod for [Herdr](https://herdr.dev).**
 
 [![Latest Release](https://img.shields.io/github/v/release/dorokuma/loupe?style=flat-square&labelColor=18181b&color=e8a94c)](https://github.com/dorokuma/loupe/releases)
 [![Herdr Mod](https://img.shields.io/badge/herdr-mod-5e95d7?style=flat-square&labelColor=18181b)](https://herdr.dev)
 [![GPUI Native](https://img.shields.io/badge/GPUI-native-d4b06a?style=flat-square&labelColor=18181b)](https://gpui-kit.com)
 [![License: MIT](https://img.shields.io/badge/license-MIT-a1a1aa?style=flat-square&labelColor=18181b)](LICENSE)
 
-[Install](#install) · [Highlights](#highlights) · [How it works](#how-it-works) · [Details](#details)
+[Install](#install) · [Highlights](#highlights) · [How It Works](#how-it-works) · [Architecture & Reference](#architecture--reference)
 
 English · [简体中文](README.zh-CN.md)
 
 </div>
 
----
-
 <div align="center">
-  <img src="assets/preview.png" width="100%" alt="Loupe preview: a floating lightbox over a herdr-app terminal, with the Recent gallery drawer on the right" />
+  <img src="assets/preview.png" width="100%" alt="Loupe preview: floating image viewer over a herdr-app terminal with the Recent gallery panel on the right" />
 </div>
 
 ## Install
 
-Click any image path your agent prints, or open the **Loupe · Recent** panel — no configuration, no Node.js, no `node_modules`.
+Click any image path printed in a terminal, or open the **Loupe · Recent** side panel (`Ctrl+Shift+I` when unbound). Loupe requires zero manual configuration, zero Node.js runtime on the desktop client, and zero `node_modules`.
 
-**macOS / Linux** — paste into a terminal:
+**macOS / Linux** (run in a terminal):
 
 ```bash
 curl -fsSL https://dorokuma.github.io/loupe | bash
 ```
 
-**Windows** — paste into PowerShell (native Windows PowerShell, not WSL):
+**Windows** (run in native Windows PowerShell, not WSL):
 
 ```powershell
 irm https://dorokuma.github.io/loupe.ps1 | iex
 ```
 
-The installer resolves Herdr's config directory the way `herdr-app` itself does: `$HERDR_APP_HOME` when set, else `$XDG_CONFIG_HOME/herdr-app`, else `~/.config/herdr-app` on macOS/Linux or `%USERPROFILE%\.config\herdr-app` on Windows. It verifies the release `sha256`, patches `Magpie.json` and `keys.json` in place (preserving your edits and file permissions), and records what it added so it can be removed cleanly.
+The installer resolves Herdr's configuration directory using the same precedence as `herdr-app`: `$HERDR_APP_HOME` when set, then `$XDG_CONFIG_HOME/herdr-app`, falling back to `~/.config/herdr-app` on macOS/Linux or `%USERPROFILE%\.config\herdr-app` on Windows. It verifies the release archive `sha256` digest, patches `Magpie.json` and `keys.json` transactionally in place (preserving existing edits, file permissions, and BOM-free UTF-8 encoding on Windows), and records an install manifest for clean removal.
 
-To remove it again:
+To uninstall Loupe and restore your layout and keybindings:
 
 ```bash
 # macOS / Linux
@@ -67,10 +65,10 @@ $env:LOUPE_UNINSTALL=1; irm https://dorokuma.github.io/loupe.ps1 | iex
 
 | | |
 | --- | --- |
-| **Click-to-open lightbox**<br>Any `file://`, `https://` or bare image path in a terminal opens in a draggable floating window — fit, 1:1, zoom, copy path, `Esc` to close. | **Recent gallery drawer**<br>A side panel scans the focused terminal, agent brain dirs, the working directory and the temp dir, then shows a live preview with `TERM` / `AGY` / `TMP` source badges. |
-| **Three-platform kernel**<br>Local Linux/macOS use POSIX `find` (macOS keeps BSD `stat -f`, never GNU `-printf`); the Windows client uses `powershell.exe`; every remote machine is reached through `herdr-core`. | **Zero-dependency & safe**<br>Pure QuickJS ESM with no Node.js runtime; a single whitelist guards every cached filename, originals are never touched, and downloads are protocol- and size-limited. |
+| **Click-to-Open Floating Viewer**<br>Clicking any `file://`, `http(s)://`, Markdown image, or bare image path in a terminal opens a draggable floating GPUI window with Fit, `1:1`, zoom, path copy, and `Esc` to close. | **Recent Output Gallery**<br>A side drawer scans the focused terminal, agent `brain` directories, the active working directory, and the system temp directory, displaying live previews tagged with `TERM`, `AGY`, and `TMP` source badges. |
+| **Cross-Platform Scanning & Remote Forwarding**<br>Local Linux uses GNU `find -printf`, macOS uses POSIX `find` with BSD `stat -f`, Windows runs `powershell.exe` with Base64-encoded commands, and remote machines execute over `herdr-core` via `exec(..., { on: machine })`. | **Pure QuickJS & Isolated Cache**<br>Runs as pure QuickJS ESM without Node.js. Every cached filename is checked against a strict allowlist, source images remain untouched, and HTTP(S) downloads enforce protocol, timeout, and file-size caps. |
 
-## How it works
+## How It Works
 
 ```mermaid
 flowchart LR
@@ -81,81 +79,92 @@ flowchart LR
     C -->|"exec(..., { on: machine })"| R["Remote Linux / macOS"]
     C -->|"powershell.exe"| W["Windows client"]
     C --> H[("appHome/data/loupe")]
-    H --> V["GPUI lightbox"]
+    H --> V["GPUI viewer"]
 ```
 
-- **`discover.js`** finds recent images from the focused terminal and the usual agent output dirs, per platform.
-- **`cache.js`** copies each image into `data/loupe/` under a hashed name, validates the real image header, and keeps a bounded LRU index — without ever calling `node`.
-- **`link.js`** intercepts a clicked image link, caches it, and opens the lightbox; **`main.js`** renders the window and the panel.
+- **`discover.js`** scans recent image outputs from the focused terminal and standard agent directories using platform-native commands.
+- **`cache.js`** copies each image into `data/loupe/` under a content-hashed filename, validates magic bytes and image headers, and maintains a bounded LRU index in pure QuickJS without invoking `node`.
+- **`link.js`** intercepts terminal image link clicks, stages the file in the cache, and opens the floating viewer; **`main.js`** renders both the floating window and the **Loupe · Recent** side panel.
 
-## Details
+## Architecture & Reference
 
 <details>
-<summary><b>Supported formats &amp; where images come from</b></summary>
+<summary><b>Supported Formats &amp; Discovery Sources</b></summary>
 
-Loupe understands `png`, `jpg`/`jpeg`, `webp`, `gif` and `svg`. A click target may be a `file://` URI, an `http(s)` URL, a quoted path, a Markdown image, or a bare path — POSIX (`/…`, `~/…`) or Windows (`C:\…`, `file:///C:/…`).
+Supported image formats are `png`, `jpg` / `jpeg`, `webp`, `gif`, and `svg`. Terminal click targets accept `file://` URIs, `http://` and `https://` URLs, quoted paths, Markdown image syntax, and bare paths in either POSIX (`/path/to/img.png`, `~/img.png`) or Windows (`C:\path\img.png`, `file:///C:/path/img.png`) notation.
 
-The **Recent** panel scans:
+The **Recent** panel aggregates images from three local or remote sources:
 
-- the focused terminal's last 150 lines (via `hc read`), newest first;
-- the `pig` / `agy` brain directories, e.g. `~/.gemini/antigravity-cli/brain`, `~/.agy-pro-home/…/brain`, `~/.agy-pro-jp-home/…/brain`;
-- the terminal's working directory and the system temp dir.
+- **Focused terminal output**: The last 150 lines read via `hc read`, ordered newest first (`TERM`).
+- **Agent workspace directories**: `pig` and `agy` `brain` folders such as `~/.gemini/antigravity-cli/brain`, `~/.agy-pro-home/.../brain`, and `~/.agy-pro-jp-home/.../brain` (`AGY`).
+- **Working and temporary directories**: The focused terminal's current working directory and the system temporary directory (`TMP`).
 
-Agent-internal directories (`.system_generated`, `.user_uploaded`, `node_modules`, `.git`, …) and Loupe's own cache are excluded. Results are capped at 40 and sorted by mtime.
+Internal or noisy directories (`.system_generated`, `.user_uploaded`, `node_modules`, `.git`, and Loupe's own cache directory) are excluded automatically. Discovery results are sorted by modification time (`mtime`) and capped at 40 entries.
 
 </details>
 
 <details>
-<summary><b>Three-platform architecture</b></summary>
+<summary><b>Cross-Platform Execution &amp; Remote Forwarding</b></summary>
 
-The **local client** is split on `herdrWindow()?.platform`:
+Local client discovery dispatches on `herdrWindow()?.platform`:
 
-- **Linux** — `find` with GNU `-printf`.
-- **macOS** — `find` with a BSD `-exec stat -f` emitter (GNU `-printf` is never passed), and `/tmp` is scanned together with `/private/tmp`.
-- **Windows** — `powershell.exe -NoProfile -NonInteractive -Command` with a Base64 payload (no quoting games, UTF-8 safe), scanning the brain dirs, the working directory and `$env:TEMP`, excluding `.system_generated`, `.user_uploaded`, `node_modules`, `.git`, etc.
+- **Linux**: Runs `find` with GNU `-printf`.
+- **macOS**: Runs POSIX `find` with BSD `-exec stat -f` (never passing GNU `-printf`) and scans both `/tmp` and `/private/tmp`.
+- **Windows**: Runs `powershell.exe -NoProfile -NonInteractive -Command` with a UTF-8 Base64-encoded command payload to avoid shell escaping hazards across paths containing spaces or Unicode characters, scanning agent `brain` directories, the active working directory, and `$env:TEMP`.
 
-A **remote machine** is always reached with `exec(..., { on: machine })` and a POSIX-compatible `find` that falls back from GNU `-printf` to BSD `stat -f`. Paths are passed as real `argv` (never through `sh -c`), so a directory named `$(…)` is inert.
-
-</details>
-
-<details>
-<summary><b>Cache &amp; safety</b></summary>
-
-Everything lands in `${appHome()}/data/loupe/`. `cache.js` never calls `node`: `index.json` reads/writes, LRU eviction, single delete and clear all run as pure QuickJS through a per-`appHome` in-memory serial queue that publishes `index.json` via a same-dir temp file plus an atomic replace, with `finally` cleanup. A single whitelist (`<hex12>-<stem>.<ext>`) guards deletion, eviction and clearing — traversal, hidden files, `index.json` and user files are never candidates, and a file is dropped from the index only after its `unlink` succeeds.
-
-Remote pulls use one-shot base64 for ≤ 4 MiB and bounded 4 MiB `dd` chunks for 4–20 MiB. Local copies use a kernel-exclusive `mktemp` on POSIX and a PowerShell `CreateNew` on Windows, always size-limited. URL downloads use `curl --globoff --proto =http,https --proto-redir =http,https --max-time 20 --max-filesize 20971520`. Every transfer shares one wall-clock budget (`remainingMs ≤ 0`), so a slow network can never pop a window or write an index past the deadline.
+Remote hosts are queried exclusively through `exec(..., { on: machine })` using a POSIX `find` probe that falls back automatically from GNU `-printf` to BSD `stat -f`. Search roots are passed as discrete `argv` array elements without `sh -c` shell evaluation, preventing directory names such as `$(...)` from triggering command injection.
 
 </details>
 
 <details>
-<summary><b>Local development &amp; release</b></summary>
+<summary><b>Cache Isolation, Transfer Limits &amp; Windows UTF-8 Config</b></summary>
+
+Cached files reside exclusively under `${appHome()}/data/loupe/`. `cache.js` never spawns `node`: `index.json` reads and writes, LRU eviction, single-item deletion, and full cache clearing execute in pure QuickJS behind a per-`appHome` in-memory serial queue. Index updates write to a same-directory temporary file and commit via atomic rename with `finally` cleanup.
+
+Every file removal (single delete, LRU eviction, or clear) validates the target basename against a strict `<hex12>-<stem>.<ext>` allowlist. Path traversal segments, dotfiles, `index.json`, and user-owned files outside the pattern are rejected, and an entry is removed from `index.json` only after its `unlink` call succeeds.
+
+Transfers enforce bounded resource and timeout controls:
+
+- **Remote pulls**: Files up to 4 MiB transfer in a single Base64 pass; files from 4 to 20 MiB stream in bounded 4 MiB `dd` chunks.
+- **Local copies**: Use exclusive `mktemp` creation on POSIX and PowerShell `CreateNew` on Windows with strict byte caps.
+- **HTTP(S) downloads**: Invoke `curl --globoff --proto =http,https --proto-redir =http,https --max-time 20 --max-filesize 20971520`.
+- **Unified timeout deadline**: Every multi-step fetch tracks a single end-to-end deadline (`remainingMs <= 0`), ensuring slow networks cannot open delayed windows or write stale index entries after timeout.
+
+On Windows, `install.ps1` writes `Magpie.json`, `keys.json`, and `install-manifest.json` as BOM-free UTF-8. If you ever edit Herdr JSON configuration files manually from Windows PowerShell 5.1, use `[IO.File]::WriteAllText($path, $json, (New-Object Text.UTF8Encoding $false))` rather than `Set-Content -Encoding UTF8` so no UTF-8 BOM is introduced.
+
+</details>
+
+<details>
+<summary><b>Project Layout, Testing &amp; Release Packaging</b></summary>
 
 ```text
 loupe/
 ├── mods/loupe/
-│   ├── main.js          # panel + floating window views
-│   ├── discover.js      # cross-platform recent-image discovery
-│   ├── cache.js         # zero-Node cache: index, LRU, remote/local/URL pulls
-│   ├── link.js          # terminal link handler
-│   ├── image-meta.js    # header parsing, geometry, FNV-1a
+│   ├── main.js          # Side panel and floating preview window views
+│   ├── discover.js      # Cross-platform recent-image discovery
+│   ├── cache.js         # Zero-Node QuickJS cache: index, LRU, remote/local/URL pulls
+│   ├── link.js          # Terminal image link click handler
+│   ├── image-meta.js    # Magic-byte header validation, dimensions, and FNV-1a hashing
 │   ├── mod.json         # Herdr mod manifest
-│   ├── VERSION          # shipped mod version
-│   └── icons/           # six monochrome SVG icons
-├── tests/               # node --test tests/*.test.mjs
+│   ├── VERSION          # Shipped mod version metadata
+│   └── icons/           # Six monochrome SVG UI icons
+├── tests/               # Offline verification suite (node --test tests/*.test.mjs)
 ├── scripts/release-check.sh
-├── install.sh           # Linux & macOS installer
-├── install.ps1          # Windows installer
-└── assets/              # logo, hero and preview art
+├── install.sh           # Transaction-safe installer & uninstaller (Linux & macOS)
+├── install.ps1          # Transaction-safe installer & uninstaller (Windows PowerShell)
+└── assets/              # Dark/light hero art, logos, and preview screenshot
 ```
+
+Clone the repository and run the full verification suite or local installer:
 
 ```bash
 git clone https://github.com/dorokuma/loupe.git
 cd loupe
-make check                 # tests + release gate + herdr-app check
-./install.sh               # or: bash scripts/release-check.sh --out dist
+make check                 # Runs unit tests, release-check --ci, and herdr-app check
+./install.sh               # Install locally on Linux/macOS (or .\install.ps1 on Windows)
 ```
 
-`make check` runs the test suite (`node --test tests/*.test.mjs`), `scripts/release-check.sh --ci` (syntax, JSON, QuickJS purity, dual `VERSION`, no pinned README version) and `herdr-app check mods/loupe`. `scripts/release-check.sh --out DIR` additionally packs the four release assets: `loupe-X.Y.Z.tar.gz`, its `.sha256`, `install.sh` and `install.ps1`.
+`make check` executes `node --test tests/*.test.mjs`, `scripts/release-check.sh --ci` (JS syntax, JSON validity, QuickJS runtime purity, dual `VERSION` parity, and unpinned README version checks), and `herdr-app check mods/loupe`. Running `bash scripts/release-check.sh --out dist` additionally packages the four release assets (`loupe-X.Y.Z.tar.gz`, its `.sha256` checksum, `install.sh`, and `install.ps1`).
 
 </details>
 
