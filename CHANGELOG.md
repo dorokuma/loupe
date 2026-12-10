@@ -6,6 +6,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-10
+
+### Changed
+
+- **Strictly equidistant 43px trigger slot (`mods/loupe/main.js`, `install.sh`, `install.ps1`)**: matched the sidebar footer trigger button to the native `sheet-settings` geometry (`26x26`, `rounded(7)`, `15px` gallery icon) inside a `43px` slot (`1px` divider + `8px` gap + `26px` button + `8px` right margin). Together with `sidebar-footer`'s `px(8)`, the gear->divider, divider->Loupe and Loupe->right-border spacings are now strictly equal (`8px` by button box / `13.5px` by icon edge). Reinstalling over a `78px`, `34px`, or `58px` owned trigger updates its width to `43px` in place without touching other fields or user-owned controls.
+- **README polish (`README.md`, `README.zh-CN.md`)**: refined both English and Simplified Chinese READMEs for clarity and accurate description of the icon-only footer trigger.
+
 ## [0.1.5] - 2026-12-10
 
 ### Changed
