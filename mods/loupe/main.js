@@ -13,6 +13,23 @@ import { cacheImageSource, deleteCachedEntry, clearAllCache } from "./cache.js";
 import { computeFitBox } from "./image-meta.js";
 
 const ICON = (name) => `mods/loupe/icons/${name}.svg`;
+
+function isDarkTheme(t) {
+  const hex = String(t?.background || "").trim();
+  const m = hex.match(/^#([0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i);
+  if (m) {
+    const h = m[1].length === 3 ? m[1].replace(/(.)/g, "$1$1") : m[1].slice(0, 6);
+    const r = parseInt(h.slice(0, 2), 16);
+    const g = parseInt(h.slice(2, 4), 16);
+    const b = parseInt(h.slice(4, 6), 16);
+    return (0.299 * r + 0.587 * g + 0.114 * b) < 128;
+  }
+  try { return settings?.()?.appearance === "dark"; } catch (_) { return true; }
+}
+
+function loupeLogo(t, size) {
+  return image(ICON(isDarkTheme(t) ? "logo-dark" : "logo-light")).w(size).h(size).flex_none();
+}
 const PANEL_REFRESH_MS = 5000;
 const PREVIEW_BUDGET_MS = 25000;
 const PREVIEW_STAGE_H = 180;
@@ -526,7 +543,7 @@ class WindowMode {
     if (!narrow) {
       const bar = h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
         .border_b(1).border_color(t.border)
-        .child(svg(ICON("loupe")).size(15).text_color(t.accent))
+        .child(loupeLogo(t, 16))
         // The title shrinks and never grows past its share; in a narrow bar it
         // can collapse to zero width so the fixed controls always fit.
         .child(title);
@@ -558,7 +575,7 @@ class WindowMode {
     // Refresh + ×. The two metadata readouts fold away here.
     const row1 = h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
       .border_b(1).border_color(t.border)
-      .child(svg(ICON("loupe")).size(15).text_color(t.accent))
+      .child(loupeLogo(t, 16))
       .child(title);
     if (canPage) {
       row1.child(barButton(t, "lp-prev", "\u2190", () => this.page(-1)))
@@ -587,7 +604,7 @@ class WindowMode {
     const busy = this.loading || this.scanning;
     const text = busy ? "Loading..." : (this.error || "No recent image to show");
     return v_flex().flex_1().min_h(0).items_center().justify_center().gap(12)
-      .child(svg(ICON("loupe")).size(36).text_color(t.muted))
+      .child(loupeLogo(t, 36))
       .child(div().text_size(13).text_color(busy ? t.muted : (this.error ? t.accent : t.muted)).child(text))
       .child(div().id("lp-empty-refresh").px(14).py(7).rounded(7).bg(t.raised).text_color(t.foreground)
         .cursor_pointer().on_click((_e, cx) => { this.refresh(cx); }).child("Refresh"));
@@ -892,7 +909,7 @@ class PanelMode {
 
     // Header
     body.child(h_flex().flex_none().h(40).px(10).gap(6).items_center().border_b(1).border_color(t.border)
-      .child(svg(ICON("loupe")).size(15).text_color(t.accent))
+      .child(loupeLogo(t, 16))
       .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Loupe · Recent"))
       .child(div().text_size(11).text_color(t.dim).child(`(${this.items.length})`))
       .child(div().flex_1())

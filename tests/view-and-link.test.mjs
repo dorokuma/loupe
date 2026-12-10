@@ -1846,3 +1846,31 @@ test("main.js PanelMode: failed preview shows error message instead of infinite 
   while (tasks.length) await tasks.shift();
   assert.equal(inst.panelMode.items[inst.panelMode.selected]?.pathOrUrl, "/proj/b.png", "selection follows item identity across refresh");
 });
+
+test("main.js PanelMode: header renders the optical logo and switches logo-dark / logo-light by theme luminance", async () => {
+  let bg = "#11151e";
+  const herdr = herdrMock({
+    theme: () => ({ background: bg, raised: "#222", hover: "#333", border: "#444", foreground: "#eee", muted: "#999", dim: "#777", accent: "#e8a94c" }),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+  });
+  const imageSrcs = [];
+  const makeNode = () => makeEl([]);
+  const ctx = makeContext();
+  const main = (await loadModule("main.js", ctx, {
+    herdr, "fs/promises": fsMock().fs,
+    "gpui-kit": {
+      View: class {}, div: makeNode, svg: makeNode,
+      image: (src) => { imageSrcs.push(src); return makeNode(); },
+    },
+    "gpui-base": { v_flex: makeNode, h_flex: makeNode, Scrollbar: { vertical: makeNode }, ScrollHandle: { new: () => ({}) } },
+  }, { fresh: true })).namespace;
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn() {}, write_to_clipboard() {} };
+  const inst = new main.default();
+  inst.init({}, cx);
+  inst.render();
+  assert.ok(imageSrcs.includes("mods/loupe/icons/logo-dark.svg"), "dark theme selects logo-dark.svg");
+  imageSrcs.length = 0;
+  bg = "#fbfcfd";
+  inst.render();
+  assert.ok(imageSrcs.includes("mods/loupe/icons/logo-light.svg"), "light theme selects logo-light.svg");
+});
