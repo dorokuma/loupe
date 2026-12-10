@@ -1723,11 +1723,21 @@ test("main.js: props.mode==='trigger' renders the pure-icon 58px gallery trigger
   ] };
   const herdr = herdrMock({ props: () => ({ mode: "trigger" }), layout: () => root });
   const calls = [];
+  const nodeCalls = new WeakMap();
+  const makeNode = () => {
+    const ownCalls = [];
+    const node = makeEl({ push(call) { calls.push(call); ownCalls.push(call); } });
+    nodeCalls.set(node, ownCalls);
+    return node;
+  };
+  const childrenOf = (node) => nodeCalls.get(node)
+    .filter(([m]) => m === "child").map(([, child]) => child);
+  const idOf = (node) => nodeCalls.get(node)?.find(([m]) => m === "id")?.[1];
   const ctx = makeContext();
   const main = (await loadModule("main.js", ctx, {
     herdr, "fs/promises": fsMock().fs,
-    "gpui-kit": { View: class {}, div: () => makeEl(calls), svg: (src) => { calls.push(["svg", src]); return makeEl(calls); }, image: () => makeEl(calls) },
-    "gpui-base": { v_flex: () => makeEl(calls), h_flex: () => makeEl(calls), Scrollbar: { vertical: () => makeEl(calls) }, ScrollHandle: { new: () => ({}) } },
+    "gpui-kit": { View: class {}, div: makeNode, svg: (src) => { calls.push(["svg", src]); return makeNode(); }, image: makeNode },
+    "gpui-base": { v_flex: makeNode, h_flex: makeNode, Scrollbar: { vertical: makeNode }, ScrollHandle: { new: () => ({}) } },
   }, { fresh: true })).namespace;
   let focusGrabs = 0;
   const cx = {
@@ -1740,23 +1750,31 @@ test("main.js: props.mode==='trigger' renders the pure-icon 58px gallery trigger
   assert.equal(inst.windowMode, null);
   assert.equal(inst.panelMode, null);
   const renderButton = () => {
-    const start = calls.length;
-    inst.render();
-    const drawCalls = calls.slice(start);
-    const i = drawCalls.findIndex(([m, v]) => m === "id" && v === "lp-trigger");
-    assert.ok(i >= 0, "the button is rendered in this layout state");
-    return drawCalls.slice(i);
+    const footer = inst.render();
+    assert.equal(idOf(footer), "lp-trigger-root", "the footer wrapper is drawn");
+    const [divider, center] = childrenOf(footer);
+    const dividerCalls = nodeCalls.get(divider);
+    assert.ok(
+      dividerCalls?.some(([m, v]) => m === "w" && v === 1)
+      && dividerCalls.some(([m, v]) => m === "h" && v === 14)
+      && dividerCalls.some(([m, v]) => m === "bg" && v === "#555"),
+      "the vertical divider beside the gear button is the first footer child",
+    );
+    const centerCalls = nodeCalls.get(center);
+    assert.ok(centerCalls, "the right-hand container is the second footer child");
+    for (const method of ["flex_1", "h_full", "items_center", "justify_center"]) {
+      assert.ok(centerCalls.some(([m]) => m === method), `the right-hand container itself calls ${method}`);
+    }
+    const button = childrenOf(center).find((child) => idOf(child) === "lp-trigger");
+    assert.ok(button, "lp-trigger is a direct child of the right-hand container");
+    return nodeCalls.get(button);
   };
   const styles = (button) => button.filter(([m]) => m === "text_color" || m === "bg");
   const shown = renderButton();
-  const ids = calls.filter(([m]) => m === "id").map(([, v]) => v);
-  assert.ok(ids.includes("lp-trigger-root") && ids.includes("lp-trigger"), "the footer wrapper and the trigger button are drawn");
   assert.ok(!calls.some(([m, v]) => m === "child" && v === "Loupe"), "the button is a pure icon: no Loupe text");
   assert.ok(calls.some(([m, v]) => m === "svg" && v === "mods/loupe/icons/gallery.svg"), "the gallery.svg frame icon is rendered");
   assert.ok(calls.some(([m, v]) => m === "border_t" && v === 1) && calls.some(([m, v]) => m === "border_color" && v === "#555"), "a continuous 1px top divider closes the footer seam");
-  assert.ok(calls.some(([m, v]) => m === "w" && v === 1) && calls.some(([m, v]) => m === "h" && v === 14) && calls.some(([m, v]) => m === "bg" && v === "#555"), "the vertical divider is drawn beside the gear button");
   assert.ok(!calls.some(([m]) => m === "px"), "no side padding: the divider hugs the left edge of the slot");
-  assert.ok(calls.some(([m]) => m === "flex_1") && calls.some(([m]) => m === "justify_center"), "the icon is centered in the flex-1 area right of the divider");
   assert.ok(calls.some(([m, v]) => m === "w" && v === 24) && calls.some(([m, v]) => m === "h" && v === 24), "the button is a 24px icon inside its 58px slot");
   assert.deepEqual(styles(shown), [["text_color", "#888"], ["bg", "#444"], ["text_color", "#eee"]],
     "a visible gallery activates the trigger with hover and foreground colors");
