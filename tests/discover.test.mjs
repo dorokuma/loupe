@@ -607,3 +607,24 @@ test("discoverRecentImages: includes HIST from data/loupe/index.json, dedupes wi
   assert.equal(byPath.get("local|/proj/cwd.png")?.relPath, "data/loupe/bbbbbbbbbbbb-cwd.png");
   assert.equal(byPath.get("local|/tmp/explicit_term.png")?.mtimeSec, 1700000100, "TERM reuses stable first-seen timestamp");
 });
+
+test("discoverRecentImages: TERM drops non-existent ghost file paths while keeping real files and URLs", async () => {
+  const hc = async () => ({
+    code: 0,
+    stdout: "ghost /tmp/does-not-exist.png\nreal /tmp/real-shot.png\nweb https://example.com/live.png\n",
+    stderr: "",
+  });
+  const fsStub = {
+    async exists(p) { return p === "/tmp/real-shot.png"; },
+    async readFile() { throw new Error("ENOENT"); },
+  };
+  const exec = async () => ({ code: 0, stdout: "", stderr: "" });
+  const items = await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: "/root/.config/herdr-app",
+    focusCtx: { terminal: "t1", machine: null, cwd: "/proj" },
+  });
+  const paths = items.map((x) => x.pathOrUrl);
+  assert.ok(!paths.includes("/tmp/does-not-exist.png"), "ghost path from terminal prose is filtered out");
+  assert.ok(paths.includes("/tmp/real-shot.png"), "existing terminal file path is kept");
+  assert.ok(paths.includes("https://example.com/live.png"), "terminal image URL is kept");
+});

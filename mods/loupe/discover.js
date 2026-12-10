@@ -552,8 +552,33 @@ export async function discoverRecentImages({
         const refs = extractTerminalImageRefs(res.stdout, {
           cwd: focusCtx.cwd, homeDir: refsHome ?? "", appHomeDir,
         });
+        // Filter out ghost file paths mentioned in prose/logs/code that do not
+        // actually exist on disk (URLs pass straight through).
+        let existingSet = null;
+        const fileRefs = refs.filter((r) => r && r.kind !== "url" && r.pathOrUrl);
+        if (fileRefs.length > 0) {
+          if (machine == null && fs && typeof fs.exists === "function") {
+            existingSet = new Set();
+            await Promise.all(fileRefs.map(async (r) => {
+              try { if (await fs.exists(r.pathOrUrl)) existingSet.add(r.pathOrUrl); }
+              catch (_) { /* treat unreadable as absent */ }
+            }));
+          } else if (machine != null && typeof exec === "function") {
+            try {
+              const checkRes = await exec(
+                "sh",
+                ["-c", 'for p in "$@"; do [ -f "$p" ] && [ -s "$p" ] && printf "%s\n" "$p"; done', "loupe-exists", ...fileRefs.map((r) => r.pathOrUrl)],
+                { on: machine, timeout: 5000 },
+              );
+              if (checkRes && checkRes.code === 0) {
+                existingSet = new Set(String(checkRes.stdout || "").split(/\r?\n/).filter(Boolean));
+              }
+            } catch (_) { /* probe failed: skip filtering rather than dropping valid remote refs */ }
+          }
+        }
         const nowSec = Math.floor(Date.now() / 1000);
         for (const ref of refs) {
+          if (ref.kind !== "url" && existingSet && !existingSet.has(ref.pathOrUrl)) continue;
           const k = dedupeKey(machine, ref.pathOrUrl);
           let ts = nowSec;
           if (termFirstSeen && typeof termFirstSeen.get === "function") {
