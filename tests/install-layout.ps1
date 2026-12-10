@@ -212,6 +212,7 @@ try {
         if ((Get-PropPath $rk[0] 'size' 'weight') -ne 1) { throw ('{0}/install: wrapped footer must flex to weight 1' -f $case.name) }
         if ((Get-PropSafe $rk[1] 'id') -ne 'loupe-trigger') { throw ('{0}/install: second child is not loupe-trigger' -f $case.name) }
         if ((Get-PropPath $rk[1] 'content' 'mod') -ne 'loupe') { throw ('{0}/install: trigger mod wrong' -f $case.name) }
+        if ((Get-PropPath $rk[1] 'size' 'px') -ne 34) { throw ('{0}/install: trigger width is not 34px' -f $case.name) }
         if (-not (Test-Path -LiteralPath $manifestPath)) { throw ('{0}/install: manifest missing' -f $case.name) }
         $mf = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
         $fo = Get-PropSafe $mf 'footer'
@@ -245,6 +246,42 @@ try {
         if ($footers.Count -ne 1) { throw ('{0}/uninstall: sidebar-footer not restored, saw {1}' -f $case.name, $footers.Count) }
         if ((Get-PropPath $footers[0] 'size' 'px') -ne 32) { throw ('{0}/uninstall: restored footer lost its original size' -f $case.name) }
       }
+    }
+  }
+  # Drive the reinstall path directly with an owned legacy row and manifest.
+  $testHome = Join-Path $root 'home-trigger-upgrade'
+  $tmp = Join-Path $testHome 'tmp'
+  $layouts = Join-Path $testHome 'layouts'
+  $data = Join-Path $testHome 'data\loupe'
+  New-Item -ItemType Directory -Force -Path $tmp, $layouts, $data | Out-Null
+  $env:HERDR_APP_HOME = $testHome
+  $env:TEMP = $tmp
+  $env:TMP = $tmp
+  $layoutPath = Join-Path $layouts 'Magpie.json'
+  $manifestPath = Join-Path $data 'install-manifest.json'
+  [IO.File]::WriteAllText((Join-Path $testHome 'keys.json'), '{"global":{"ctrl-shift-i":"layout.toggle:loupe"}}')
+  $legacyLayout = @'
+{"link_handlers":["loupe"],"root":{"id":"custom","type":"container","children":[
+  {"id":"loupe-footer-row","type":"row","size":{"px":32},"children":[
+    {"id":"sidebar-footer","type":"block","size":{"weight":1},"content":{"mod":"statusbar"}},
+    {"id":"loupe-trigger","type":"block","size":{"px":78},"hidden":true,"content":{"mod":"__OWNER__","props":{"mode":"trigger"}}}
+  ]}
+]}}
+'@
+  foreach ($owner in @('loupe', 'Loupe')) {
+    $inputLayout = $legacyLayout.Replace('__OWNER__', $owner)
+    [IO.File]::WriteAllText($manifestPath, '{"version":3,"mod":"loupe","footer":{"rowId":"loupe-footer-row","triggerId":"loupe-trigger","wrappedId":"sidebar-footer","origSize":{"px":32}}}')
+    [IO.File]::WriteAllText($layoutPath, $inputLayout)
+    & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Installer
+    if ($LASTEXITCODE -ne 0) { throw ('trigger reinstall ({0}): install.ps1 exited {1}' -f $owner, $LASTEXITCODE) }
+    $layout = [IO.File]::ReadAllText($layoutPath) | ConvertFrom-Json
+    $trigger = $layout.root.children[0].children[1]
+    $expected = ($inputLayout | ConvertFrom-Json).root.children[0].children[1]
+    if ($owner -ceq 'loupe') { $expected.size.px = 34 }
+    $actualJson = $trigger | ConvertTo-Json -Depth 10 -Compress
+    $expectedJson = $expected | ConvertTo-Json -Depth 10 -Compress
+    if ($actualJson -cne $expectedJson) {
+      throw ('trigger reinstall ({0}): expected {1}, got {2}' -f $owner, $expectedJson, $actualJson)
     }
   }
   Write-Output ('install-layout fixture passed on ' + $engine)

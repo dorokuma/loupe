@@ -371,8 +371,9 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     const installed6 = JSON.parse(readFileSync(join(layouts6, "Magpie.json"), "utf8"));
     const row6 = installed6.root.children.find((c) => c.id === "loupe-footer-row");
     assert.deepEqual(row6.children[1].size, { px: 34 }, "a fresh install already writes the 34px spec");
-    // Simulate the old release's state: the owned trigger still carries 78px.
+    // Simulate the old release's trigger with a user customization.
     row6.children[1].size = { px: 78 };
+    row6.children[1].hidden = true;
     writeFileSync(join(layouts6, "Magpie.json"), JSON.stringify(installed6, null, 2) + "\n");
     writeFileSync(log6, "");
     run("bash", [rootPath("../install.sh")], env6, "upgrade reinstall");
@@ -381,11 +382,13 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     assert.deepEqual(rowUp.children.map((c) => c.id), ["sidebar-footer", "loupe-trigger"],
       "the owned row keeps exactly its two children");
     assert.deepEqual(rowUp.children[1].size, { px: 34 }, "the legacy 78px trigger is updated in place to 34px");
+    assert.equal(rowUp.children[1].hidden, true, "the 78px migration preserves the user's hidden setting");
     assert.deepEqual(rowUp.children[0].size, { weight: 1 }, "the wrapped footer keeps flexing");
     assert.equal(readFileSync(log6, "utf8"), "status\nlayout.switch {\"name\":\"Magpie\"}\n",
       "the in-place spec update counts as a config change and reloads the layout");
 
-    // A same-id trigger owned by ANOTHER mod is never replaced.
+    // 9) A same-id foreign trigger (even differing only in case) or a custom
+    //    width is left untouched.
     const home7 = mkHome("home-foreign-trigger");
     const layouts7 = join(home7, "layouts");
     writeFileSync(join(layouts7, "Magpie.json"), baselineText);
@@ -395,15 +398,15 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     run("bash", [rootPath("../install.sh")], env7, "foreign install (first)");
     const installed7 = JSON.parse(readFileSync(join(layouts7, "Magpie.json"), "utf8"));
     const row7 = installed7.root.children.find((c) => c.id === "loupe-footer-row");
-    row7.children[1].content = { mod: "othermod", props: { mode: "trigger" } };
-    row7.children[1].size = { px: 78 };
-    const foreignNode = JSON.parse(JSON.stringify(row7.children[1]));
-    writeFileSync(join(layouts7, "Magpie.json"), JSON.stringify(installed7, null, 2) + "\n");
-    run("bash", [rootPath("../install.sh")], env7, "foreign reinstall");
-    const afterForeign = JSON.parse(readFileSync(join(layouts7, "Magpie.json"), "utf8"));
-    const rowForeign = afterForeign.root.children.find((c) => c.id === "loupe-footer-row");
-    assert.deepEqual(rowForeign.children[1], foreignNode,
-      "a same-id node owned by another mod is left byte-identical");
+    for (const [mod, px] of [["othermod", 78], ["Loupe", 78], ["loupe", 52]]) {
+      row7.children[1].content.mod = mod;
+      row7.children[1].size = { px };
+      const before = JSON.stringify(installed7, null, 2) + "\n";
+      const layoutPath = join(layouts7, "Magpie.json");
+      writeFileSync(layoutPath, before);
+      run("bash", [rootPath("../install.sh")], env7, `${mod}/${px}px reinstall`);
+      assert.equal(readFileSync(layoutPath, "utf8"), before, `${mod}/${px}px trigger must be left byte-identical`);
+    }
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }

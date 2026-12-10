@@ -993,10 +993,8 @@ if layout:
     # and both shapes must match (footer = block, row = row with children). The
     # manifest records STRUCTURED ownership (rowId/triggerId/wrappedId/
     # origSize): an idempotent reinstall only re-adds a MISSING trigger or
-    # refreshes an OUTDATED own trigger IN PLACE (e.g. the 78px v0.1.2/v0.1.3
-    # block becomes the current 34px spec) and never rewrites the row's other
-    # children, so user edits to the footer or same-row controls survive every
-    # reinstall.
+    # narrows a legacy 78px own trigger to 34px IN PLACE without rewriting
+    # its other fields or the row's other children.
     footer_ref = find_child_by_id(layout, FOOTER_ID)
     row_ref = find_child_by_id(layout, ROW_ID)
     layout_root = get_layout_root(layout)
@@ -1017,13 +1015,10 @@ if layout:
             if idx is None:
                 kids.append(make_trigger_block())
             else:
-                # Upgrade path: a trigger written by an older release keeps its
-                # id but may carry an outdated spec; replace OUR OWN node in
-                # place with the current one. A same-id node that is NOT ours
-                # (foreign content.mod) is never touched.
                 k = kids[idx]
-                if isinstance(k.get("content"), dict) and k["content"].get("mod") == ID:
-                    kids[idx] = make_trigger_block()
+                if (isinstance(k.get("content"), dict) and k["content"].get("mod") == ID
+                        and deep_equal(k.get("size"), {"px": 78})):
+                    k["size"]["px"] = 34
             if not owned:
                 # Legacy migration: record the proven old ownership as the
                 # structured record. The saved node supplies the true pre-wrap

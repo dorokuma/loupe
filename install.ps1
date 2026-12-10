@@ -744,10 +744,8 @@
       # and both shapes must match (footer = block, row = row with children). The
       # manifest records STRUCTURED ownership (rowId/triggerId/wrappedId/
       # origSize): an idempotent reinstall only re-adds a MISSING trigger or
-      # refreshes an OUTDATED own trigger IN PLACE (e.g. the 78px v0.1.2/v0.1.3
-      # block becomes the current 34px spec) and never rewrites the row's other
-      # children, so user edits to the footer or same-row controls survive every
-      # reinstall.
+      # narrows a legacy 78px own trigger to 34px IN PLACE without rewriting
+      # its other fields or the row's other children.
       $footerRef = Find-ChildNodeInLayout $layout 'sidebar-footer'
       $rowRef = Find-ChildNodeInLayout $layout 'loupe-footer-row'
       $layoutRoot = Get-LayoutRoot $layout
@@ -765,19 +763,27 @@
         if ($owned -or ($null -ne $legacyNode)) {
           $row = $rowRef.Node
           $kids = @($row.children)
-          $hasTrigger = $false
           $triggerIdx = -1
-          for ($i = 0; $i -lt $kids.Count; $i++) { if ($null -ne $kids[$i] -and $kids[$i] -is [PSCustomObject] -and (Test-HasProp $kids[$i] 'id') -and $kids[$i].id -eq 'loupe-trigger') { $hasTrigger = $true; $triggerIdx = $i; break } }
-          if (-not $hasTrigger) { $row.children = @($kids + (New-TriggerBlockNode)) }
+          for ($i = 0; $i -lt $kids.Count; $i++) {
+            $kid = $kids[$i]
+            if ($kid -is [PSCustomObject] -and (Test-HasProp $kid 'id') -and
+                ($kid.id -is [string]) -and [string]::Equals($kid.id, 'loupe-trigger', [StringComparison]::Ordinal)) {
+              $triggerIdx = $i
+              break
+            }
+          }
+          if ($triggerIdx -lt 0) { $row.children = @($kids + (New-TriggerBlockNode)) }
           else {
-            # Upgrade path: a trigger written by an older release keeps its id
-            # but may carry an outdated spec; replace OUR OWN node in place with
-            # the current one. A same-id node that is NOT ours (foreign mod) is
-            # never touched.
             $kt = $kids[$triggerIdx]
-            if ((Test-HasProp $kt 'content') -and ($null -ne $kt.content) -and ($kt.content -is [PSCustomObject]) -and (Test-HasProp $kt.content 'mod') -and $kt.content.mod -eq $ModName) {
-              $kids[$triggerIdx] = New-TriggerBlockNode
-              $row.children = $kids
+            if ((Test-HasProp $kt 'content') -and ($kt.content -is [PSCustomObject]) -and (Test-HasProp $kt.content 'mod') -and
+                (Test-HasProp $kt 'size') -and ($kt.size -is [PSCustomObject])) {
+              $m = $kt.content.mod
+              $sizeProps = @($kt.size.PSObject.Properties)
+              if (($m -is [string]) -and [string]::Equals($m, 'loupe', [StringComparison]::Ordinal) -and
+                  $sizeProps.Count -eq 1 -and [string]::Equals($sizeProps[0].Name, 'px', [StringComparison]::Ordinal)) {
+                $px = $sizeProps[0].Value
+                if (($px -is [int] -or $px -is [long]) -and $px -eq 78) { $kt.size.px = 34 }
+              }
             }
           }
           if (-not $owned) {

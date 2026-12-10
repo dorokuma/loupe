@@ -93,7 +93,11 @@ function makeEl(log) {
   const el = new Proxy({}, {
     get(_t, prop) {
       if (prop === "then") return undefined;
-      return (...args) => { log.push([String(prop), ...args]); return el; };
+      return (...args) => {
+        log.push([String(prop), ...args]);
+        if (prop === "when" && args[0]) args[1](el);
+        return el;
+      };
     },
   });
   return el;
@@ -1710,7 +1714,14 @@ test("main.js WindowMode: leaving the canvas mid-drag ends the drag (no stale-an
 });
 
 test("main.js: props.mode==='trigger' renders the pure-icon 34px gallery trigger and toggles the layout with no scans", async () => {
-  const herdr = herdrMock({ checking: () => false, props: () => ({ mode: "trigger" }) });
+  const panel = { id: "loupe", type: "block", content: { mod: "loupe" } };
+  const root = { id: "sheet", type: "container", children: [
+    { id: "loupe-footer-row", type: "row", children: [
+      { id: "loupe-trigger", type: "block", content: { mod: "loupe", props: { mode: "trigger" } } },
+    ] },
+    panel,
+  ] };
+  const herdr = herdrMock({ props: () => ({ mode: "trigger" }), layout: () => root });
   const calls = [];
   const ctx = makeContext();
   const main = (await loadModule("main.js", ctx, {
@@ -1728,7 +1739,16 @@ test("main.js: props.mode==='trigger' renders the pure-icon 34px gallery trigger
   inst.init({}, cx);
   assert.equal(inst.windowMode, null);
   assert.equal(inst.panelMode, null);
-  assert.doesNotThrow(() => inst.render());
+  const renderButton = () => {
+    const start = calls.length;
+    inst.render();
+    const drawCalls = calls.slice(start);
+    const i = drawCalls.findIndex(([m, v]) => m === "id" && v === "lp-trigger");
+    assert.ok(i >= 0, "the button is rendered in this layout state");
+    return drawCalls.slice(i);
+  };
+  const styles = (button) => button.filter(([m]) => m === "text_color" || m === "bg");
+  const shown = renderButton();
   const ids = calls.filter(([m]) => m === "id").map(([, v]) => v);
   assert.ok(ids.includes("lp-trigger-root") && ids.includes("lp-trigger"), "the footer wrapper and the trigger button are drawn");
   assert.ok(!calls.some(([m, v]) => m === "child" && v === "Loupe"), "the button is a pure icon: no Loupe text");
@@ -1736,10 +1756,14 @@ test("main.js: props.mode==='trigger' renders the pure-icon 34px gallery trigger
   assert.ok(calls.some(([m, v]) => m === "border_t" && v === 1) && calls.some(([m, v]) => m === "border_color" && v === "#555"), "a continuous 1px top divider closes the footer seam");
   assert.ok(calls.some(([m, v]) => m === "w" && v === 1) && calls.some(([m, v]) => m === "h" && v === 14) && calls.some(([m, v]) => m === "bg" && v === "#555"), "the vertical divider is drawn beside the gear button");
   assert.ok(calls.some(([m, v]) => m === "w" && v === 24) && calls.some(([m, v]) => m === "h" && v === 24), "the button is a 24px icon inside its 34px slot");
-  assert.ok(calls.some(([m, v]) => m === "text_color" && v === "#888"), "the idle state uses the soft neutral grey, not the accent");
-  assert.ok(calls.some(([m, v]) => m === "tooltip" && v === "Loupe (Ctrl+Shift+I)"), "the tooltip names the shortcut");
-  const i = calls.findIndex(([m, v]) => m === "id" && v === "lp-trigger");
-  const click = calls.slice(i).find(([m]) => m === "on_click")[1];
+  assert.deepEqual(styles(shown), [["text_color", "#888"], ["bg", "#444"], ["text_color", "#eee"]],
+    "a visible gallery activates the trigger with hover and foreground colors");
+  panel.hidden = true;
+  assert.deepEqual(styles(renderButton()), [["text_color", "#888"]], "a hidden gallery leaves the trigger dim");
+  root.children.pop();
+  assert.deepEqual(styles(renderButton()), [["text_color", "#888"]], "without a gallery the trigger stays dim");
+  assert.ok(shown.some(([m, v]) => m === "tooltip" && v === "Loupe (Ctrl+Shift+I)"), "the tooltip names the shortcut");
+  const click = shown.find(([m]) => m === "on_click")?.[1];
   assert.equal(typeof click, "function", "the trigger button is wired");
   herdr.calls.length = 0;
   click({}, { stop_propagation() {} });
