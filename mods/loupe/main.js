@@ -343,10 +343,9 @@ class WindowMode {
     // Narrow-window guard: a 420px-wide overlay at 125% app zoom is only 336
     // logical px, and one row of 6 text keys + 3 icon keys + paging + gaps
     // cannot fit that - the trailing × would be pushed out of the visible
-    // area. Narrow therefore SPLITS the bar into two rows (never removes a
-    // control): row 1 keeps identity/navigation/close, row 2 is the compact
-    // zoom/copy row; each row is far under 300 px, so every button - the ×
-    // included - stays reachable. Wide bars keep the original single row.
+    // area. With an image, narrow bars split into two rows: row 1 keeps
+    // identity/navigation/close, row 2 holds zoom/copy; both rows have room
+    // for every button. Wide bars keep the original single row.
     // The measured width (winWidth) is used once reported; otherwise assume
     // the worst case (overlay opens >= 420px, which at 125% is already narrow).
     const narrow = (this.winWidth > 0 ? this.winWidth / zoom() : 420) < 520;
@@ -398,6 +397,8 @@ class WindowMode {
     }
     row1.child(iconButton("lp-refresh", "refresh", "", (cx) => this.refresh(cx), t))
       .child(iconButton("lp-close", "close", "", () => this.close(), t));
+    if (!this.item) return row1;
+
     // Row 2: the compact action row -, +, Fit, 1:1 and copy path.
     const row2 = h_flex().flex_none().h(36).px(12).gap(8).items_center()
       .border_b(1).border_color(t.border)

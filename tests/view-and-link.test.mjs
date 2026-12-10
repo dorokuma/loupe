@@ -582,6 +582,8 @@ test("main.js: an empty floating window keeps a closable top bar (drag, Refresh,
   assert.ok(calls.some(([m]) => m === "cursor_grab"), "empty top bar is still a drag handle");
   assert.ok(calls.some(([m]) => m === "track_focus"), "empty window tracks focus so keys reach it");
   assert.ok(!ids.includes("lp-prev") && !ids.includes("lp-next"), "no paging controls without a gallery");
+  const imageActions = ["lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-copy"];
+  assert.deepEqual(ids.filter((id) => imageActions.includes(id)), [], "the empty top bar has no zoom or copy controls");
 
   const keyHandlers = calls.filter(([m]) => m === "on_key_down").map(([, fn]) => fn);
   assert.ok(keyHandlers.length >= 1, "empty window registers on_key_down");
@@ -1107,115 +1109,114 @@ test("main.js WindowMode: paging to a failing image warns and rolls back (includ
   });
 });
 
-test("main.js WindowMode: narrow top bar (420px / 336px) splits into TWO rows; every control stays wired and clickable", async () => {
-  const store = new Map();
-  const herdr = herdrMock({
-    props: () => ({ mode: "window", overlay: "ov1", item: shownItem() }),
-    focused: windowFocus, spaces: () => [{ id: "s1", machine: null }],
-    hc: async () => stdout("/tmp/a.png\n/tmp/b.png\n"),
-    exec: windowExec(store),
-  }, store);
-  const calls = [];
-  // Tagged factory: v_flex/h_flex rows are recorded so the test can prove the
-  // narrow bar is really TWO rows, not one squeezed row.
-  const mkEl = () => {
-    const el = new Proxy({}, {
-      get(_t, prop) {
-        if (prop === "then") return undefined;
-        return (...args) => { calls.push([String(prop), ...args]); return el; };
+test("main.js WindowMode: narrow top bar (420px / 336px) splits into two rows with wired controls", async () => {
+  // Keep each builder's attributes and the children actually attached to it.
+  const mkEl = (kind) => () => {
+    const el = new Proxy({ kind, kids: [], attrs: new Map() }, {
+      get(node, prop) {
+        if (prop in node || prop === "then") return node[prop];
+        return (arg) => {
+          if (prop === "child") node.kids.push(arg);
+          else node.attrs.set(prop, arg);
+          return el;
+        };
       },
     });
     return el;
   };
-  const ctx = makeContext({ Date: { now: () => WINDOW_NOW } });
-  const mocks = {
-    herdr, "fs/promises": fsMock(store).fs,
-    "gpui-kit": { View: class {}, div: mkEl, svg: mkEl, image: mkEl },
-    "gpui-base": {
-      v_flex: () => { calls.push(["v_flex"]); return mkEl(); },
-      h_flex: () => { calls.push(["h_flex"]); return mkEl(); },
-      Scrollbar: { vertical: () => mkEl() }, ScrollHandle: { new: () => ({}) },
-    },
-  };
-  const main = (await loadModule("main.js", ctx, mocks, { fresh: true })).namespace;
-  const tasks = [];
-  const cx = {
-    focus_handle: () => ({ focus() {} }), notify() {}, write_to_clipboard() {},
-    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
-  };
-  const inst = new main.default();
-  inst.init({}, cx);
-  const wm = inst.windowMode;
-  wm.gallery = [WINDOW_A, WINDOW_B];
-  wm.index = 0;
-  // No function is ever removed at narrow widths: only INFORMATION folds.
-  const allControls = ["lp-prev", "lp-page-index", "lp-next", "lp-refresh", "lp-close", "lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-copy"];
-  for (const width of [420, 336]) {
-    calls.length = 0;
-    wm.winWidth = width;
-    inst.render();
-    const ids = () => calls.filter(([m]) => m === "id").map(([, v]) => v);
-    assert.deepEqual(ids().filter((id) => id !== "lp-window-root"), allControls,
-      width + "px: every control survives the narrow split");
-    // Two-row layout, in CONSTRUCTION order (children are built before the
-    // parent's .child() runs): root v_flex, row 1 h_flex, row 2 h_flex, then
-    // the top bar's v_flex wrapper, then the bottom path bar's h_flex.
-    const kinds = calls.filter(([m]) => m === "v_flex" || m === "h_flex").map(([m]) => m);
-    assert.deepEqual(kinds, ["v_flex", "h_flex", "h_flex", "v_flex", "h_flex"],
-      width + "px: the top bar is a v_flex with exactly two h_flex rows");
-    assert.ok(!calls.some(([m, v]) => (m === "w" && v === 44) || (m === "child" && v === "3x5")),
-      width + "px: both metadata and the zoom readout fold");
-    const titleEnd = calls.findIndex(([m, v]) => m === "child" && v === "a.png");
-    const title = calls.slice(calls.slice(0, titleEnd).findLastIndex(([m]) => m === "child") + 1, titleEnd);
-    assert.ok(title.some(([m]) => m === "flex_1") && title.some(([m, v]) => m === "min_w" && v === 0) && title.some(([m]) => m === "overflow_hidden"),
-      width + "px: the title, not the key controls, can collapse");
-  }
-  // Every narrow button is actually WIRED and triggers when clicked.
-  wm.winWidth = 420;
-  calls.length = 0;
-  inst.render();
-  const clickOf = (id) => {
-    const button = calls.slice(calls.findIndex(([m, v]) => m === "id" && v === id));
-    return button.slice(0, button.findIndex(([m]) => m === "child")).find(([m]) => m === "on_click")?.[1];
-  };
-  for (const id of allControls) {
-    if (id === "lp-page-index") continue; // not a button
-    assert.equal(typeof clickOf(id), "function", id + " is wired");
-  }
-  const copySeen = [];
-  cx.write_to_clipboard = (text) => copySeen.push(text);
-  clickOf("lp-plus")({}, {});
-  assert.deepEqual([wm.mode, wm.scale], ["manual", 1.25], "+ engages manual zoom from fit");
-  clickOf("lp-one")({}, {});
-  assert.deepEqual([wm.mode, wm.scale], ["manual", 1], "1:1 pins scale to 1");
-  clickOf("lp-minus")({}, {});
-  assert.ok(Math.abs(wm.scale - 0.8) < 1e-9, "- zooms out");
-  clickOf("lp-fit")({}, {});
-  assert.equal(wm.mode, "fit", "Fit returns to fit mode");
-  clickOf("lp-copy")({}, {});
-  assert.deepEqual(copySeen, [WINDOW_A.pathOrUrl], "copy path puts the shown path on the clipboard");
-  clickOf("lp-next")({}, {});
-  await flushWindow();
-  assert.equal(wm.index, 1, "the next button pages");
-  await Promise.all(tasks); // let B's load land so prev can re-select A
-  clickOf("lp-prev")({}, {});
-  await flushWindow();
-  assert.equal(wm.index, 0, "the prev button pages back");
-  clickOf("lp-refresh")({}, {});
-  assert.ok(wm.scanning, "the top-bar Refresh actually starts a scan");
-  while (tasks.length || wm.loading) { await Promise.all(tasks.splice(0)); }
-  assert.equal(wm.scanning, false, "the scan completed");
-  assert.equal(wm.loading, false, "the re-verified image load completed");
-  clickOf("lp-close")({}, {});
-  assert.deepEqual(herdr.calls.filter(([c]) => c === "closeOverlay"), [["closeOverlay", "ov1"]]);
+  const navIds = ["lp-prev", "lp-page-index", "lp-next", "lp-refresh", "lp-close"];
+  const actionIds = ["lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-copy"];
+  const idOf = (node) => node?.attrs?.get("id");
+  const idsOf = (row) => row.kids.map(idOf).filter(Boolean);
+  const readouts = (nodes) => [
+    nodes.some((node) => node.kids?.includes("3x5")),
+    nodes.some((node) => node.attrs?.get("w") === 44),
+  ];
+  for (const appZoom of [1, 1.25]) {
+    const width = (420 / appZoom) + "px";
+    const store = new Map();
+    const herdr = herdrMock({
+      props: () => ({ mode: "window", overlay: "ov1", item: shownItem() }),
+      settings: () => ({ zoom: appZoom }),
+      focused: windowFocus, spaces: () => [{ id: "s1", machine: null }],
+      hc: async () => stdout("/tmp/a.png\n/tmp/b.png\n"),
+      exec: windowExec(store),
+    }, store);
+    const ctx = makeContext({ Date: { now: () => WINDOW_NOW } });
+    const mocks = {
+      herdr, "fs/promises": fsMock(store).fs,
+      "gpui-kit": { View: class {}, div: mkEl("div"), svg: mkEl("svg"), image: mkEl("image") },
+      "gpui-base": {
+        v_flex: mkEl("v_flex"), h_flex: mkEl("h_flex"),
+        Scrollbar: { vertical: mkEl("scrollbar") }, ScrollHandle: { new: () => ({}) },
+      },
+    };
+    const main = (await loadModule("main.js", ctx, mocks, { fresh: true })).namespace;
+    const tasks = [], copySeen = [];
+    const cx = {
+      focus_handle: () => ({ focus() {} }), notify() {},
+      write_to_clipboard(text) { copySeen.push(text); },
+      spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+    };
+    const inst = new main.default();
+    inst.init({}, cx);
+    const wm = inst.windowMode;
+    wm.gallery = [WINDOW_A, WINDOW_B];
+    wm.index = 0;
 
-  // Wide (>= 520 logical px): the ORIGINAL single row, unchanged.
-  calls.length = 0;
-  wm.winWidth = 900;
-  inst.render();
-  const ids = () => calls.filter(([m]) => m === "id").map(([, v]) => v);
-  assert.ok(allControls.every((id) => ids().includes(id)), "wide bar keeps every control");
-  assert.ok(calls.some(([m, v]) => m === "w" && v === 44) && calls.some(([m, v]) => m === "child" && v === "3x5"), "wide bar restores the folded metadata");
-  const wideKinds = calls.filter(([m]) => m === "v_flex" || m === "h_flex").map(([m]) => m);
-  assert.deepEqual(wideKinds, ["v_flex", "h_flex", "h_flex"], "wide bar is the original SINGLE row (root + bar + bottom path bar)");
+    if (appZoom === 1) {
+      wm.winWidth = 900;
+      const [wide] = inst.render().kids;
+      assert.equal(wide.kind, "h_flex", "wide top bar is a single row");
+      assert.deepEqual(idsOf(wide).sort(), [...navIds, ...actionIds].sort(), "wide row keeps every control");
+      assert.deepEqual(readouts(wide.kids), [true, true], "wide row retains both metadata readouts");
+    }
+
+    wm.winWidth = 420;
+    const [bar] = inst.render().kids;
+    assert.equal(bar.kind, "v_flex", width + ": the top bar stacks its rows");
+    assert.deepEqual(bar.kids.map((row) => row.kind), ["h_flex", "h_flex"], width + ": exactly two direct rows");
+    const [nav, actions] = bar.kids;
+    assert.deepEqual(idsOf(nav), navIds, width + ": row one owns paging, Refresh and close");
+    assert.deepEqual(idsOf(actions), actionIds, width + ": row two owns zoom and copy");
+    const page = nav.kids.find((node) => idOf(node) === "lp-page-index");
+    assert.deepEqual(page.kids, ["1/2"], width + ": row one renders the page count");
+    assert.equal(page.attrs.has("on_click"), false, width + ": the page count is read-only");
+    const controls = [...nav.kids, ...actions.kids];
+    assert.deepEqual(readouts(controls), [false, false], width + ": both metadata readouts fold");
+    const title = nav.kids.find((node) => node.kids?.includes("a.png"));
+    assert.ok(title?.attrs.has("flex_1") && title.attrs.get("min_w") === 0 && title.attrs.has("overflow_hidden"),
+      width + ": the title, not the key controls, can collapse");
+
+    const click = (id) => {
+      const onClick = controls.find((node) => idOf(node) === id)?.attrs.get("on_click");
+      assert.equal(typeof onClick, "function", width + ": " + id + " is wired");
+      onClick({}, cx);
+    };
+    click("lp-plus");
+    assert.deepEqual([wm.mode, wm.scale], ["manual", 1.25], width + ": + engages manual zoom from fit");
+    click("lp-one");
+    assert.deepEqual([wm.mode, wm.scale], ["manual", 1], width + ": 1:1 pins scale to 1");
+    click("lp-minus");
+    assert.ok(Math.abs(wm.scale - 0.8) < 1e-9, width + ": - zooms out");
+    click("lp-fit");
+    assert.equal(wm.mode, "fit", width + ": Fit returns to fit mode");
+    click("lp-copy");
+    assert.deepEqual(copySeen, [WINDOW_A.pathOrUrl], width + ": copy uses the shown path");
+    click("lp-next");
+    await Promise.all(tasks.splice(0));
+    assert.deepEqual([wm.index, wm.item?.displayPath], [1, WINDOW_B.pathOrUrl], width + ": Next shows B");
+    click("lp-prev");
+    await Promise.all(tasks.splice(0));
+    assert.deepEqual([wm.index, wm.item?.displayPath], [0, WINDOW_A.pathOrUrl], width + ": Prev shows A");
+    click("lp-refresh");
+    assert.ok(wm.scanning, width + ": Refresh starts a scan");
+    await Promise.all(tasks.splice(0)); // The scan schedules the re-verification load.
+    assert.equal(tasks.length, 1, width + ": Refresh queues a reload");
+    await Promise.all(tasks.splice(0));
+    assert.deepEqual([wm.scanning, wm.loading, wm.item?.displayPath], [false, false, WINDOW_A.pathOrUrl],
+      width + ": the scan and reload complete with A still shown");
+    click("lp-close");
+    assert.deepEqual(herdr.calls.filter(([c]) => c === "closeOverlay"), [["closeOverlay", "ov1"]], width + ": close targets this overlay");
+  }
 });
