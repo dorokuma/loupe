@@ -14,7 +14,7 @@
 
 # Loupe
 
-**Native image preview window and recent-output gallery mod for [Herdr](https://herdr.dev).**
+**Native image preview window and recent-image gallery mod for [Herdr](https://herdr.dev).**
 
 [![Latest Release](https://img.shields.io/github/v/release/dorokuma/loupe?style=flat-square&labelColor=18181b&color=e8a94c)](https://github.com/dorokuma/loupe/releases)
 [![Herdr Mod](https://img.shields.io/badge/herdr-mod-5e95d7?style=flat-square&labelColor=18181b)](https://herdr.dev)
@@ -31,7 +31,7 @@ English · [简体中文](README.zh-CN.md)
   <img src="assets/preview.png" width="100%" alt="Loupe preview: floating image viewer over a herdr-app terminal with the Recent gallery panel on the right" />
 </div>
 
-Click any local, remote, or web image link printed in a terminal to inspect it in a floating GPUI window, or open the **Loupe · Recent** side panel (`Ctrl+Shift+I` when unbound) to browse recently generated images. Source files stay read-only and untouched, and no Node.js runtime is required.
+Loupe adds two things to Herdr: a floating GPUI window that shows any image you click in a terminal, and a **Loupe · Recent** side gallery of images generated recently in your workspace. Originals stay read-only and untouched, and no Node.js runtime is required.
 
 ## Quick Start
 
@@ -49,11 +49,11 @@ curl -fsSL https://dorokuma.github.io/loupe | bash
 irm https://dorokuma.github.io/loupe.ps1 | iex
 ```
 
-The installer follows `herdr-app` config resolution (`$HERDR_APP_HOME`, then `$XDG_CONFIG_HOME/herdr-app`, defaulting to `~/.config/herdr-app` on macOS/Linux or `%USERPROFILE%\.config\herdr-app` on Windows), verifies the release archive `sha256` checksum, and registers Loupe in `layouts/Magpie.json` (used alongside [`herdr-magpie`](https://github.com/dorokuma/herdr-magpie)) and `keys.json` while preserving your existing edits. On macOS and Linux, both install and `--uninstall` require `python3`.
+The installer looks for your `herdr-app` config in `$HERDR_APP_HOME`, then `$XDG_CONFIG_HOME/herdr-app`, then the default directory (`~/.config/herdr-app` on macOS/Linux, `%USERPROFILE%\.config\herdr-app` on Windows). It verifies the release archive `sha256` checksum before unpacking, then registers Loupe in `layouts/Magpie.json` (used alongside [`herdr-magpie`](https://github.com/dorokuma/herdr-magpie)) and `keys.json`, keeping all of your existing edits. macOS and Linux need `python3` installed; Windows does not.
 
 ### Uninstall
 
-To remove Loupe and restore your layout and keybindings:
+Uninstall removes Loupe's own changes only. Everything else you edited stays as it is:
 
 ```bash
 # macOS / Linux (requires python3)
@@ -65,22 +65,35 @@ curl -fsSL https://github.com/dorokuma/loupe/releases/latest/download/install.sh
 $env:LOUPE_UNINSTALL=1; try { irm https://dorokuma.github.io/loupe.ps1 | iex } finally { Remove-Item Env:LOUPE_UNINSTALL -ErrorAction SilentlyContinue }
 ```
 
+Both install and uninstall ask a running Herdr window to reload the Magpie layout after updating your config, so Loupe shows up right away. If it does not, switch layouts or restart Herdr.
+
 ## Features
 
-- **Click-to-Preview Floating Window**: Click any matching image file link or direct image URL in a terminal to open a draggable floating viewer with Fit-to-window, `1:1` actual size, smooth zoom, one-click path copy, and `Esc` to close.
-- **`Loupe · Recent` Side Gallery**: Browse the latest images generated in your active workspace from a collapsible right-side drawer with live large previews and source badges.
-- **Local, Remote & Web Images**: Works out of the box across macOS, Linux, and Windows desktops as well as remote SSH/daemon machines connected through `herdr-core`.
-- **Read-Only & Zero Node.js**: Runs natively on Herdr's embedded QuickJS engine with zero `node_modules`. Previews use an isolated cache under Herdr's data folder (`data/loupe/`) and never modify or delete your original images.
+Three ways to open an image:
+
+1. **Click a link in the terminal.** Click any image file path or direct image URL that Herdr prints, and a floating preview window pops up on top of your terminal.
+2. **Open the Recent gallery.** Click the persistent **Loupe** button at the bottom of the sidebar footer, or press `Ctrl+Shift+I`, to show or hide the right-side **Loupe · Recent** panel any time.
+3. **Quick Look from the gallery.** Press `↑` / `↓` to pick an image, then `Space` or `Enter` (or double-click the row, or click its expand button) to pop it into the floating window, just like macOS Quick Look.
+
+Inside the floating window:
+
+- Zoom with `Ctrl` + scroll wheel (`Cmd` + scroll on macOS), centered on your pointer. When the image is larger than the window, hold the left button to drag it around, or scroll normally to pan.
+- The top bar offers `Fit`, `1:1`, `-` / `+` zoom, copy path, `←` / `→` paging through recent images, and a refresh button. Close with `Space`, `Esc`, or the `×` button. Narrow windows and the empty state keep refresh and close available.
+
+Also included:
+
+- **Local, remote, and web images**: works across macOS, Linux, and Windows desktops, and previews images on remote SSH/daemon machines connected through `herdr-core`.
+- **Read-only, zero Node.js**: runs on Herdr's built-in QuickJS engine with no `node_modules`. Preview copies live in an isolated cache under `data/loupe/`; originals are never modified or deleted.
 
 ## Formats and Sources
 
-- **Image formats & size limits**: `png`, `jpg` / `jpeg`, `webp`, `gif`, and `svg` (up to **25 MiB** for local files, and up to **20 MiB** for remote `herdr-core` hosts and `http` / `https` web images).
-- **Terminal link clicks**: Opens clickable terminal file links (`file://` URIs, POSIX paths like `/path/to/img.png` or `~/img.png`, Windows drive paths like `C:\path\img.png`, including trailing `:line:col` or `#L` anchors) and `http://` / `https://` URLs whose path ends with a supported image extension (such as `https://example.com/plot.png?raw=1`).
-- **`Loupe · Recent` scan sources** (up to 40 newest images sorted by modification time, skipping `.git`, `node_modules`, and internal cache folders):
-  - `TERM`: Image links extracted from the last 150 lines of the focused terminal (including Markdown image syntax, quoted paths, and soft-wrapped file paths), prioritized at the top of the list.
-  - `AGY`: Local Antigravity / `agy` `brain` directories (last 14 days).
-  - `CWD`: The focused terminal's current working directory (last 7 days).
-  - `TMP`: The system temporary directory on the focused terminal's host (last 7 days).
+- **Formats & size limits**: `png`, `jpg` / `jpeg`, `webp`, `gif`, and `svg`. Local files up to **25 MiB**; remote `herdr-core` hosts and `http` / `https` web images up to **20 MiB**.
+- **Terminal link clicks**: opens clickable terminal file links (`file://` URIs, POSIX paths like `/path/to/img.png` or `~/img.png`, Windows drive paths like `C:\path\img.png`, including trailing `#L` anchors) and `http(s)` URLs whose path ends with a supported image extension (such as `https://example.com/plot.png?raw=1`).
+- **`Loupe · Recent` scan sources** (the 40 newest images by modification time, skipping `.git`, `node_modules`, and cache folders):
+  - `TERM`: image links in the last 150 lines of the focused terminal (Markdown image syntax, quoted paths, and soft-wrapped paths), shown at the top of the list.
+  - `AGY`: local Antigravity / `agy` `brain` directories (last 14 days).
+  - `CWD`: the focused terminal's working directory (last 7 days).
+  - `TMP`: the system temporary directory on the focused terminal's host (last 7 days).
 
 ## Development
 
@@ -89,8 +102,8 @@ Clone the repository to run the verification suite or install from source:
 ```bash
 git clone https://github.com/dorokuma/loupe.git
 cd loupe
-make check   # Runs unit tests, release-check --ci, and herdr-app check
-./install.sh # Install locally on macOS/Linux (use .\install.ps1 on Windows)
+make check   # unit tests, release-check --ci, and herdr-app check
+./install.sh # local install on macOS/Linux (use .\install.ps1 on Windows)
 ```
 
 ## License

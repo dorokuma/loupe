@@ -31,7 +31,7 @@
   <img src="assets/preview.png" width="100%" alt="Loupe 预览：herdr-app 终端上方的悬浮图片预览窗与右侧 Recent 画廊侧栏" />
 </div>
 
-装上后点击终端里的本地、远端或网页图片链接，即可直接弹出悬浮预览窗；打开右侧 **Loupe · Recent** 侧栏（快捷键空闲时默认绑定 `Ctrl+Shift+I`），还能直接浏览最近生成的图片。全程只读不改原图，桌面端无需安装 Node.js。
+Loupe 给 Herdr 加了两样东西：一个悬浮 GPUI 预览窗，点终端里的图片链接就能看大图；还有一个 **Loupe · Recent** 侧栏，汇总工作区最近生成的图片。原图只读不改，桌面端不需要 Node.js。
 
 ## 快速开始
 
@@ -43,17 +43,17 @@
 curl -fsSL https://dorokuma.github.io/loupe | bash
 ```
 
-**Windows**（请在 Windows 原生 PowerShell 中执行，勿在 WSL 内运行）：
+**Windows**（请在 Windows 原生 PowerShell 中运行，勿在 WSL 内执行）：
 
 ```powershell
 irm https://dorokuma.github.io/loupe.ps1 | iex
 ```
 
-安装脚本遵循 `herdr-app` 的配置目录顺序（依次查找 `$HERDR_APP_HOME` 与 `$XDG_CONFIG_HOME/herdr-app`，默认位于 `~/.config/herdr-app` 或 `%USERPROFILE%\.config\herdr-app`），自动校验发布包 `sha256` 摘要，并在保留原有配置修改的前提下将 Loupe 注入 `layouts/Magpie.json`（配合 [`herdr-magpie`](https://github.com/dorokuma/herdr-magpie) 使用）与 `keys.json`。macOS 与 Linux 下的安装与卸载脚本需系统装有 `python3`。
+安装脚本按 `$HERDR_APP_HOME`、`$XDG_CONFIG_HOME/herdr-app`、默认目录的顺序查找 `herdr-app` 配置。默认目录在 macOS/Linux 是 `~/.config/herdr-app`，Windows 是 `%USERPROFILE%\.config\herdr-app`。解压前先校验发布包 `sha256` 摘要，然后在保留已有修改的前提下，把 Loupe 写入 `layouts/Magpie.json`（配合 [`herdr-magpie`](https://github.com/dorokuma/herdr-magpie)）与 `keys.json`。macOS 与 Linux 需要系统装有 `python3`，Windows 不需要。
 
 ### 卸载
 
-如需卸载插件并还原布局与快捷键配置：
+卸载只撤销 Loupe 自身的改动，你改过的其它配置原样保留：
 
 ```bash
 # macOS / Linux（需系统装有 python3）
@@ -65,26 +65,39 @@ curl -fsSL https://github.com/dorokuma/loupe/releases/latest/download/install.sh
 $env:LOUPE_UNINSTALL=1; try { irm https://dorokuma.github.io/loupe.ps1 | iex } finally { Remove-Item Env:LOUPE_UNINSTALL -ErrorAction SilentlyContinue }
 ```
 
+安装和卸载更新配置后，都会尝试让运行中的 Herdr 重载 Magpie 布局，装完即可见。如果没出现，切换布局或重启 Herdr。
+
 ## 核心功能
 
-- **点击即开悬浮预览**：点击终端中的图片文件链接或带图片扩展名的直链网址，立即打开可拖拽 GPUI 悬浮窗，支持适应窗口、`1:1` 原寸、自由缩放、一键复制路径及 `Esc` 关闭。
-- **`Loupe · Recent` 侧栏画廊**：在右侧抽屉自动汇总当前工作区最新生成的图片，支持大图实时预览并标注来源徽标。
-- **支持本机、远端与网页图片**：同时兼容 macOS、Linux 与 Windows 客户端，连接 `herdr-core` 远端主机时也能直接拉取预览远端图片。
-- **原图只读与零 Node.js 依赖**：直接运行在 Herdr 内置的 QuickJS 引擎上，无需 Node.js 或 `node_modules`。预览副本独立存放在 `data/loupe/` 缓存目录，绝不修改或删除原始图片。
+打开图片有三种常用方式：
+
+1. **点击终端链接**：终端里输出的图片路径或图片直链，点一下即弹出悬浮预览窗。
+2. **打开 Recent 画廊**：点侧边栏底部常驻的 **Loupe** 按钮，或按 `Ctrl+Shift+I`，随时展开或收起右侧 **Loupe · Recent** 面板。
+3. **画廊里看大图**：用 `↑` / `↓` 选图，按 `Space` 或 `Enter`（也可双击行，或点展开按钮），像 macOS Quick Look 一样弹出大图。
+
+悬浮预览窗里可以这样操作：
+
+- `Ctrl+滚轮`（macOS 为 `Cmd+滚轮`）以指针位置为焦点缩放。放大后按住左键拖拽平移，普通滚轮也能移动画面。
+- 顶栏提供 `Fit` 适应窗口、`1:1` 原寸、`-` / `+` 缩放、复制路径、`←` / `→` 翻页与刷新按钮。按 `Space`、`Esc` 或点 `×` 关闭。窗口很窄或暂无图片时，刷新与关闭同样可用。
+
+此外还有：
+
+- **本机、远端与网页图片**：兼容 macOS、Linux 与 Windows 客户端，连接 `herdr-core` 远端主机时也能预览远端图片。
+- **原图只读，零 Node.js**：运行在 Herdr 内置的 QuickJS 引擎上，无需 Node.js 或 `node_modules`。预览副本存放在 `data/loupe/` 缓存目录，绝不修改或删除原图。
 
 ## 支持格式与扫描来源
 
-- **支持格式与体积上限**：`png`、`jpg` / `jpeg`、`webp`、`gif` 与 `svg`（本机文件上限 **25 MiB**，`herdr-core` 远端主机与 `http` / `https` 网页图片上限 **20 MiB**）。
-- **终端链接点击**：识别终端可点击的文件链接（`file://` URI、`/path/to/img.png` 或 `~/img.png` 等 POSIX 路径、`C:\path\img.png` 等 Windows 盘符路径，兼容末尾 `:line:col` 或 `#L` 行号后缀）以及 URL 路径以支持的图片扩展名结尾的 `http://` / `https://` 链接（如 `https://example.com/plot.png?raw=1`）。
-- **`Loupe · Recent` 扫描来源**（按修改时间排序保留最新 40 张，自动跳过 `.git`、`node_modules` 与缓存目录）：
-  - `TERM`：当前聚焦终端最近 150 行输出中的图片链接（支持 Markdown 图片语法、带引号路径与终端软换行路径），优先置顶展示。
+- **支持格式与体积上限**：`png`、`jpg` / `jpeg`、`webp`、`gif`、`svg`（本机文件上限 **25 MiB**，`herdr-core` 远端与 `http` / `https` 网页图片上限 **20 MiB**）。
+- **终端链接点击**：识别终端可点击的文件链接（`file://` URI、`/path/to/img.png` 或 `~/img.png` 等 POSIX 路径、`C:\path\img.png` 等 Windows 盘符路径，兼容末尾 `#L` 行号后缀），以及 URL 路径以图片扩展名结尾的 `http(s)` 链接（如 `https://example.com/plot.png?raw=1`）。
+- **`Loupe · Recent` 扫描来源**（按修改时间保留最新 40 张，跳过 `.git`、`node_modules` 与缓存目录）：
+  - `TERM`：当前聚焦终端最近 150 行输出中的图片链接（支持 Markdown 图片语法、带引号路径与软换行路径），置顶展示。
   - `AGY`：本机 Antigravity / `agy` 的 `brain` 目录（最近 14 天）。
-  - `CWD`：当前聚焦终端所在工作目录（最近 7 天）。
-  - `TMP`：当前终端所在主机的系统临时目录（最近 7 天）。
+  - `CWD`：当前聚焦终端的工作目录（最近 7 天）。
+  - `TMP`：终端所在主机的系统临时目录（最近 7 天）。
 
 ## 本地开发
 
-克隆仓库即可在本地运行检查或通过源码安装：
+克隆仓库即可在本地运行检查，或通过源码安装：
 
 ```bash
 git clone https://github.com/dorokuma/loupe.git
