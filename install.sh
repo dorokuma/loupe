@@ -166,6 +166,34 @@ fi
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
+# -------------------------------------------------- reload a running layout --
+# A running herdr-app keeps the layout it loaded: writing layouts/Magpie.json
+# alone leaves the person pressing Ctrl+Shift+I against the OLD tree ("no node
+# loupe in the shown layout", terminal links stay plain) until they switch or
+# restart. Ask the running window to reload Magpie — best effort, never a reason
+# to fail an install: no window, another shown layout, or an older herdr-app all
+# just mean "nothing to do".
+reload_running_layout() {
+  [ -n "${HERDR_APP_BIN:-}" ] || return 0
+  # Stream stdout unchanged: command substitution would strip NUL bytes.
+  # With pipefail, either a failed status or a rejected parse is non-fatal.
+  if ! "$HERDR_APP_BIN" status 2>/dev/null | python3 -c 'import json,sys
+def reject(name):
+    raise ValueError("non-standard constant: " + name)
+try:
+    d = json.loads(sys.stdin.buffer.read().decode("utf-8", "strict"), parse_constant=reject)
+except ValueError:
+    sys.exit(1)
+sys.exit(0 if isinstance(d, dict) and d.get("layout") == "Magpie" else 1)' >/dev/null 2>&1; then
+    return 0
+  fi
+  if "$HERDR_APP_BIN" do layout.switch '{"name":"Magpie"}' >/dev/null 2>&1; then
+    echo "Reloaded the running herdr-app layout (Magpie)."
+  else
+    echo "install.sh: could not reload the running herdr-app layout; switch layouts or restart Herdr if Loupe does not show up." >&2
+  fi
+}
+
 # Handle a finished transaction by its exit status. The caller sets
 # IV_KEEP_STAGE=1 BEFORE starting the transaction, so a SIGINT/SIGTERM that
 # kills the python child mid-flight can never make the EXIT trap reap the stage
@@ -203,7 +231,15 @@ tx_status() {
 #   removeDir. Backups live under stage/backup; a journal records the exact
 #   phase each step reached so rollback reverses only what actually changed.
 run_transaction() {
-  python3 - "$HERDR_HOME" "$stage" <<'PY'
+  # Capture the transaction exit code EXPLICITLY: callers use
+  # `run_transaction || tx_status $?`, and inside a function on the left of
+  # `||` Bash disables `set -e`. Without this capture the journal check below
+  # would become the function's last statement and return 0 for ANY outcome,
+  # silently reporting success for a transaction that failed (1), failed to
+  # roll back (3) or crashed - deleting the only backups and switching the
+  # layout anyway.
+  local py_rc=0
+  python3 - "$HERDR_HOME" "$stage" <<'PY' || py_rc=$?
 import json, os, shutil, stat, sys
 
 home, stage = sys.argv[1], sys.argv[2]
@@ -427,6 +463,32 @@ except Exception as e:
     sys.exit(1)
 print("transaction complete: %d step(s)" % len(plan["publish"]))
 PY
+  # A FAILED transaction (py_rc != 0) is authoritative on its own: never read
+  # the journal and never swallow the code. tx_status maps the code (1 = clean
+  # rollback, 3 = rollback failed with backups kept, anything else = unconfirmed
+  # state); the stage-keep contract depends on this return being exact.
+  if [ "$py_rc" -ne 0 ]; then
+    CONFIG_WRITTEN=0
+    return "$py_rc"
+  fi
+  # Publish CONFIRMED (py_rc == 0): the journal now decides WHICH config files
+  # actually changed. The
+  # planner only stages a file it rewrote, but a byte-identical live config is
+  # skipped at publish time (no journal step), so the staged file alone is NOT
+  # proof the config changed - two concurrent installs with the same plan would
+  # both believe the config was modified and fire a redundant layout.switch.
+  # The journal is the authority: a writeFile step reached phase "written".
+  CONFIG_WRITTEN=0
+  if [ -f "$stage/journal.json" ]; then
+    if python3 - "$stage/journal.json" <<'JEND'
+import json, sys
+j = json.load(open(sys.argv[1], encoding="utf-8"))
+sys.exit(0 if any(s.get("rel") in ("layouts/Magpie.json", "keys.json")
+                  and s.get("phase") == "written" for s in j) else 1)
+JEND
+    then CONFIG_WRITTEN=1; fi
+  fi
+  return 0
 }
 
 # --------------------------------------------------------------- uninstall --
@@ -596,7 +658,11 @@ PY
   tx_rc=0
   run_transaction || tx_rc=$?
   tx_status "$tx_rc" "uninstall transaction failed (rolled back or see message above)"
+  # run_transaction set CONFIG_WRITTEN from the journal: a config file really
+  # reached the live tree, which is the signal that justifies a layout reload.
+  # A staged-but-byte-identical (unpublished) config does NOT trigger one.
   rm -rf -- "$stage"
+  if [ "$CONFIG_WRITTEN" = "1" ]; then reload_running_layout; fi
   echo "Uninstall complete."
 }
 
@@ -835,6 +901,8 @@ PY
   tx_rc=0
   run_transaction || tx_rc=$?
   tx_status "$tx_rc" "install transaction failed (rolled back or see message above)"
+  # Same signal as uninstall: run_transaction set CONFIG_WRITTEN from the
+  # journal - only a config that was ACTUALLY published counts.
   if [ -s "$stage/missing" ]; then
     echo "warning: herdr-app has not written these files yet:"
     while IFS= read -r rel; do echo "  - $rel"; done < "$stage/missing"
@@ -845,6 +913,10 @@ PY
   else
     rm -rf -- "$stage"
     echo "Install complete: $HERDR_HOME/mods/$MOD_NAME"
+  fi
+  if [ "$CONFIG_WRITTEN" = "1" ]; then
+    reload_running_layout
+    echo "If the Loupe panel or Ctrl+Shift+I does not show up yet, switch layouts or restart Herdr."
   fi
   echo "Run 'herdr-app check $HERDR_HOME/mods/$MOD_NAME' to verify the installed copy."
 }

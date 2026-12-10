@@ -86,6 +86,33 @@ function localPlatform() {
   } catch (_) { return "linux"; }
 }
 
+/** A small text button used by the floating window's top bar. */
+function barButton(t, id, txt, act) {
+  return div().id(id).h(26).min_w(30).px(8).rounded(6).flex_none()
+    .flex().items_center().justify_center().text_size(12).text_color(t.foreground)
+    .cursor_pointer().hover((s) => s.bg(t.hover))
+    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+    .on_click((_e, cx) => act(cx)).child(txt);
+}
+
+/** True for the Escape key, whatever spelling the host reports. */
+function isEscapeKey(e) {
+  const raw = String((e && (e.key || e.keystroke)) || "").toLowerCase();
+  return raw === "escape";
+}
+
+/**
+ * Arrow-key direction: -1 left, 1 right, 0 neither. GPUI spells the arrow keys
+ * "left" / "right"; the "arrow*" spellings are accepted too, so a host that
+ * names them differently cannot silently disable paging.
+ */
+function arrowDir(e) {
+  const raw = String((e && (e.key || e.keystroke)) || "").toLowerCase().replace(/[^a-z]/g, "");
+  if (raw === "left" || raw === "arrowleft") return -1;
+  if (raw === "right" || raw === "arrowright") return 1;
+  return 0;
+}
+
 /** A small icon button used in both modes. */
 function iconButton(id, iconName, tip, onClick, t) {
   return div().id(id).size(26).rounded(6).flex_none()
@@ -135,9 +162,163 @@ class WindowMode {
     this.mode = "fit";
     this.scale = 1;
     this.viewport = { width: 0, height: 0 };
+    this.winWidth = 0;    // measured overlay width for the narrow-bar guard
+    // Recent-image gallery this window discovers for itself: opened without an
+    // item (mod.open / the command palette) or after Refresh it scans exactly
+    // like PanelMode, shows the newest image, and ← / → walk the rest.
+    this.gallery = [];
+    this.index = -1;
+    this.scanning = false;
+    this.loading = false;
+    this.error = null;
+    this.scanGen = 0;   // monotonically increasing scan generation
+    this.loadSeq = 0;   // monotonically increasing load request id
+    this.userSelectSeq = 0; // bumped by every USER page()/select() call
+    this.targetKey = null;  // identity of the requested or displayed item
   }
 
   close() { closeOverlay(props()?.overlay); }
+
+  /** Identity of a gallery entry: machine + path, so the same path on a
+   *  different machine never collides. Matches discovery entries (pathOrUrl)
+   *  and cached items (displayPath, machine). On this machine only, Windows
+   *  drive paths are folded to forward slashes: a terminal link carries
+   *  `C:/foo/bar.png` while a directory scan reports `C:\foo\bar.png`, and
+   *  the raw strings would never match. Only the identity key is folded -
+   *  cache keys, signed URLs and remote paths stay untouched. */
+  itemIdentity(it) {
+    if (!it) return null;
+    const raw = it.displayPath || it.pathOrUrl || "";
+    const p = !it.machine && /^[A-Za-z]:[\\/]/.test(raw) ? raw.replace(/\\/g, "/") : raw;
+    return `${it.machine ?? ""}\u0000${p}`;
+  }
+
+  /** Keep the displayed image aligned with the latest gallery on failure. */
+  reportLoadError(message) {
+    const shownKey = this.itemIdentity(this.item);
+    this.index = shownKey === null ? -1 : this.gallery.findIndex((entry) => this.itemIdentity(entry) === shownKey);
+    this.targetKey = shownKey;
+    this.error = message;
+    notify({ title: "Loupe", body: message, level: "warning" });
+  }
+
+  /**
+   * Show the gallery entry at `idx`; the previous image stays until it lands.
+   * A user action raises the generation so an in-flight scan respects it.
+   */
+  select(idx, fromUser = false, opts = null) {
+    const item = this.gallery[idx];
+    if (!item) return;
+    if (fromUser) this.userSelectSeq++;
+    this.index = idx;
+    this.targetKey = this.itemIdentity(item);
+    this.error = null;
+    this.loading = true;
+    if (!opts?.preserveView || this.targetKey !== this.itemIdentity(this.item)) this.mode = "fit";
+    this.host.cxNotify();
+    const seq = ++this.loadSeq;
+    const deadlineMs = Date.now() + PREVIEW_BUDGET_MS;
+    const timeoutMessage = "image load timed out after " + PREVIEW_BUDGET_MS / 1000 + "s";
+    const started = this.host.spawn(async () => {
+      try {
+        const cached = await cacheImageSource(
+          { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source },
+          { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
+          deadlineMs,
+        );
+        if (seq !== this.loadSeq || this.host.closed) return; // a newer page won
+        if (Date.now() >= deadlineMs) throw new Error(timeoutMessage);
+        this.item = cached;
+      } catch (e) {
+        if (seq !== this.loadSeq || this.host.closed) return;
+        const message = Date.now() >= deadlineMs ? timeoutMessage : (e?.message || String(e));
+        this.reportLoadError(message);
+      } finally {
+        // Only the owning request clears the spinner; an older one must not
+        // clear a newer page's loading state.
+        if (seq === this.loadSeq) { this.loading = false; this.host.cxNotify(); }
+      }
+    });
+    if (!started && seq === this.loadSeq && !this.host.closed) {
+      this.loading = false;
+      this.reportLoadError("could not start the image load");
+      this.host.cxNotify();
+    }
+  }
+
+  /** Walk the gallery; wraps so paging never dead-ends. Needs >1 entry. */
+  page(delta) {
+    const n = this.gallery.length;
+    if (n < 2 || this.host.closed) return;
+    const from = this.index < 0 ? 0 : this.index;
+    this.select(((from + delta) % n + n) % n, true);
+  }
+
+  /**
+   * Rescan recent images with the SAME focused terminal/machine context the
+   * panel uses, then show the current image when it is still listed, else the
+   * newest one. Guarded by checking() so a check never starts a scan.
+   */
+  refresh(cx) {
+    if (checking?.() || this.host.closed || this.scanning) return;
+    const f = focused?.() || {};
+    const machine = focusedMachine();
+    this.scanning = true;
+    this.error = null;
+    this.host.cxNotify();
+    const gen = ++this.scanGen;
+    // Generation of user selections BEFORE this scan: if the user pages while
+    // the scan runs, the refresh must respect the NEW choice, not re-select the
+    // item that was showing when the scan started.
+    const selectSeqAtStart = this.userSelectSeq;
+    const ctx = {
+      exec, hc,
+      homeDir: home(), appHomeDir: appHome(),
+      platform: localPlatform(),
+      focusCtx: { terminal: f.terminal || null, machine, cwd: f.cwd || null },
+    };
+    const started = this.host.spawn(async () => {
+      try {
+        const items = await discoverRecentImages(ctx);
+        if (gen !== this.scanGen || this.host.closed) return; // stale scan
+        this.gallery = items;
+        if (!items.length) {
+          // Withdraw pending loads so a late result cannot refill or overwrite,
+          // but keep the already-shown image on the canvas: opening a cached
+          // image, then Refreshing in a terminal with no recent images, must
+          // not blank the window.
+          this.loadSeq++;
+          this.loading = false;
+          this.gallery = [];
+          this.index = -1;
+          this.targetKey = null;
+          return;
+        }
+        // A live load (even if it predates this scan) or a newer user choice
+        // owns the selection. Otherwise use the image already on the canvas.
+        const loadingNow = this.loading || this.userSelectSeq !== selectSeqAtStart;
+        const key = loadingNow ? this.targetKey : this.itemIdentity(this.item);
+        const idx = items.findIndex((entry) => this.itemIdentity(entry) === key);
+        if (idx < 0) this.select(0); // Target gone; invalidate its load and pick the newest.
+        else if (loadingNow) {
+          // Re-selecting would interrupt an in-flight load or override the user's
+          // new choice; only keep the mapping fresh.
+          this.index = idx;
+          this.targetKey = key;
+        } else {
+          // Re-read the same source even if mtime and size match, without
+          // resetting the view. The usual stale-load guards still apply.
+          this.select(idx, false, { preserveView: true });
+        }
+      } catch (e) {
+        if (gen !== this.scanGen || this.host.closed) return;
+        this.error = e && e.message ? e.message : String(e);
+      } finally {
+        if (gen === this.scanGen) { this.scanning = false; this.host.cxNotify(); }
+      }
+    });
+    if (!started) this.scanning = false;
+  }
 
   zoomBy(factor) {
     if (this.mode === "fit") { this.mode = "manual"; this.scale = 1; }
@@ -152,14 +333,105 @@ class WindowMode {
     catch (_) { /* clipboard unavailable */ }
   }
 
-  render(t) {
-    if (!this.item) {
-      return v_flex().size_full().bg(t.popover).items_center().justify_center().gap(12)
-        .child(svg(ICON("loupe")).size(36).text_color(t.muted))
-        .child(div().text_size(13).text_color(t.muted).child("No image to show"))
-        .child(div().id("lp-empty-refresh").px(14).py(7).rounded(7).bg(t.raised).text_color(t.foreground)
-          .cursor_pointer().on_click((_e, cx) => { this.host.refreshFromShared(cx); }).child("Refresh"));
+  /**
+   * One top bar for every state, so an EMPTY window still has the drag handle,
+   * the title, Refresh and the × that closes it. Paging controls appear only
+   * when there is more than one image to page through.
+   */
+  topBar(t) {
+    const canPage = this.gallery.length > 1;
+    // Narrow-window guard: a 420px-wide overlay at 125% app zoom is only 336
+    // logical px, and one row of 6 text keys + 3 icon keys + paging + gaps
+    // cannot fit that - the trailing × would be pushed out of the visible
+    // area. With an image, narrow bars split into two rows: row 1 keeps
+    // identity/navigation/close, row 2 holds zoom/copy; both rows have room
+    // for every button. Wide bars keep the original single row.
+    // The measured width (winWidth) is used once reported; otherwise assume
+    // the worst case (overlay opens >= 420px, which at 125% is already narrow).
+    const narrow = (this.winWidth > 0 ? this.winWidth / zoom() : 420) < 520;
+    const title = div().flex_1().min_w(0).overflow_hidden().text_size(13).font_semibold()
+      .text_color(t.foreground).truncate()
+      .child(this.item ? baseName(this.item.displayPath || this.item.pathOrUrl) : "Loupe");
+    if (!narrow) {
+      const bar = h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
+        .border_b(1).border_color(t.border)
+        .child(svg(ICON("loupe")).size(15).text_color(t.accent))
+        // The title shrinks and never grows past its share; in a narrow bar it
+        // can collapse to zero width so the fixed controls always fit.
+        .child(title);
+      if (this.item) {
+        bar.child(div().text_size(11).text_color(t.dim).flex_none()
+          .child(this.loading ? "Loading..." : `${this.item.width || "?"}x${this.item.height || "?"}`));
+      }
+      if (canPage) {
+        bar.child(barButton(t, "lp-prev", "\u2190", () => this.page(-1)))
+          .child(div().id("lp-page-index").text_size(11).text_color(t.dim).flex_none()
+            .child(`${this.index < 0 ? "-" : this.index + 1}/${this.gallery.length}`))
+          .child(barButton(t, "lp-next", "\u2192", () => this.page(1)));
+      }
+      bar.child(iconButton("lp-refresh", "refresh", "", (cx) => this.refresh(cx), t));
+      if (this.item) {
+        bar.child(barButton(t, "lp-minus", "-", () => this.zoomBy(1 / 1.25)))
+          .child(barButton(t, "lp-fit", "Fit", () => this.setFit()))
+          .child(barButton(t, "lp-one", "1:1", () => this.setOneToOne()))
+          .child(barButton(t, "lp-plus", "+", () => this.zoomBy(1.25)))
+          .child(div().w(1).h(16).bg(t.border).flex_none())
+          .child(iconButton("lp-copy", "copy", "", () => this.copyPath(), t));
+        bar.child(div().text_size(11).text_color(t.dim).w(44).flex_none()
+          .child(this.mode === "fit" ? "Fit" : `${Math.round(this.scale * 100)}%`));
+      }
+      bar.child(iconButton("lp-close", "close", "", () => this.close(), t));
+      return bar;
     }
+    // Row 1: icon + title (flex-truncated) + paging (when a gallery exists) +
+    // Refresh + ×. The two metadata readouts fold away here.
+    const row1 = h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
+      .border_b(1).border_color(t.border)
+      .child(svg(ICON("loupe")).size(15).text_color(t.accent))
+      .child(title);
+    if (canPage) {
+      row1.child(barButton(t, "lp-prev", "\u2190", () => this.page(-1)))
+        .child(div().id("lp-page-index").text_size(11).text_color(t.dim).flex_none()
+          .child(`${this.index < 0 ? "-" : this.index + 1}/${this.gallery.length}`))
+        .child(barButton(t, "lp-next", "\u2192", () => this.page(1)));
+    }
+    row1.child(iconButton("lp-refresh", "refresh", "", (cx) => this.refresh(cx), t))
+      .child(iconButton("lp-close", "close", "", () => this.close(), t));
+    if (!this.item) return row1;
+
+    // Row 2: the compact action row -, +, Fit, 1:1 and copy path.
+    const row2 = h_flex().flex_none().h(36).px(12).gap(8).items_center()
+      .border_b(1).border_color(t.border)
+      .child(barButton(t, "lp-minus", "-", () => this.zoomBy(1 / 1.25)))
+      .child(barButton(t, "lp-plus", "+", () => this.zoomBy(1.25)))
+      .child(barButton(t, "lp-fit", "Fit", () => this.setFit()))
+      .child(barButton(t, "lp-one", "1:1", () => this.setOneToOne()))
+      .child(div().w(1).h(16).bg(t.border).flex_none())
+      .child(iconButton("lp-copy", "copy", "", () => this.copyPath(), t));
+    return v_flex().flex_none().child(row1).child(row2);
+  }
+
+  /** Empty state: says what it is doing and offers a real scan, not a toast. */
+  emptyBody(t) {
+    const busy = this.loading || this.scanning;
+    const text = busy ? "Loading..." : (this.error || "No recent image to show");
+    return v_flex().flex_1().min_h(0).items_center().justify_center().gap(12)
+      .child(svg(ICON("loupe")).size(36).text_color(t.muted))
+      .child(div().text_size(13).text_color(busy ? t.muted : (this.error ? t.accent : t.muted)).child(text))
+      .child(div().id("lp-empty-refresh").px(14).py(7).rounded(7).bg(t.raised).text_color(t.foreground)
+        .cursor_pointer().on_click((_e, cx) => { this.refresh(cx); }).child("Refresh"));
+  }
+
+  render(t) {
+    const root = v_flex().id("lp-window-root").track_focus(this.host.handle).size_full().bg(t.popover)
+      .on_key_down((e, cx) => {
+        if (isEscapeKey(e)) { this.close(); cx.stop_propagation(); return; }
+        const dir = arrowDir(e);
+        if (dir !== 0 && this.gallery.length > 1) { this.page(dir); cx.stop_propagation(); }
+      })
+      .child(this.topBar(t));
+    if (!this.item) return root.child(this.emptyBody(t));
+
     const z = zoom();
     const availW = Math.max(40, this.viewport.width / z - 16);
     const availH = Math.max(40, this.viewport.height / z - 16);
@@ -167,40 +439,13 @@ class WindowMode {
       width: this.item.width || 800, height: this.item.height || 600,
       availW, availH, mode: this.mode, scale: this.scale,
     });
-    const label = this.mode === "fit" ? "Fit" : `${Math.round(this.scale * 100)}%`;
-    const barBtn = (id, txt, act) =>
-      div().id(id).h(26).min_w(30).px(8).rounded(6).flex_none()
-        .flex().items_center().justify_center().text_size(12).text_color(t.foreground)
-        .cursor_pointer().hover((s) => s.bg(t.hover))
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_click((_e, cx) => act(cx)).child(txt);
-
-    return v_flex().id("lp-window-root").track_focus(this.host.handle).size_full().bg(t.popover)
-      .on_key_down((e, cx) => {
-        if (e.key === "escape" || e.keystroke === "escape") { this.close(); cx.stop_propagation(); }
-      })
-      // Top bar: press on empty area drags the window; controls stop propagation.
-      .child(h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
-        .border_b(1).border_color(t.border)
-        .child(svg(ICON("loupe")).size(15).text_color(t.accent))
-        .child(div().text_size(13).font_semibold().text_color(t.foreground)
-          .truncate().child(baseName(this.item.displayPath || this.item.pathOrUrl)))
-        .child(div().text_size(11).text_color(t.dim).flex_none()
-          .child(`${this.item.width || "?"}x${this.item.height || "?"}`))
-        .child(div().flex_1())
-        .child(barBtn("lp-minus", "-", () => this.zoomBy(1 / 1.25)))
-        .child(barBtn("lp-fit", "Fit", () => this.setFit()))
-        .child(barBtn("lp-one", "1:1", () => this.setOneToOne()))
-        .child(barBtn("lp-plus", "+", () => this.zoomBy(1.25)))
-        .child(div().w(1).h(16).bg(t.border).flex_none())
-        .child(iconButton("lp-copy", "copy", "", () => this.copyPath(), t))
-        .child(div().text_size(11).text_color(t.dim).w(44).flex_none().child(label))
-        .child(iconButton("lp-close", "close", "", () => this.close(), t)))
+    return root
       // Canvas: scrollable, wheel/pinch zoom, size tracking.
       .child(div().relative().flex_1().min_h(0).overflow_scroll()
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .on_size_change((size, cx) => {
           this.viewport = { width: size.width, height: size.height };
+          if (size && size.width > 0) this.winWidth = size.width;
           cx.notify();
         })
         .on_scroll_wheel((e) => {
@@ -465,6 +710,19 @@ export default class Loupe extends View {
     if (checking?.()) return;
 
     try { this.handle.focus(); } catch (_) { /* not focusable in overlay */ }
+    if (this.windowMode && !this.windowMode.item) {
+      // Opened without an item (mod.open / command palette): discover the
+      // recent images and show the newest, so an empty window is useful and
+      // never a dead end. Spawned like the panel bootstrap, never in init's
+      // synchronous path.
+      try {
+        cx.spawn(async (cx2) => {
+          this.cxRef = cx2;
+          if (this.closed || !this.windowMode || this.windowMode.item) return;
+          this.windowMode.refresh(cx2);
+        });
+      } catch (_) { /* no task scope: the window keeps its empty state */ }
+    }
     if (this.panelMode) {
       try {
         this.timer = cx.timer.every(PANEL_REFRESH_MS, (cx2) => {
@@ -498,15 +756,6 @@ export default class Loupe extends View {
       return true;
     } catch (_) { return false; }
   }
-  refreshFromShared(cx) {
-    if (this.windowMode) {
-      const last = shared("loupe.last");
-      // Best effort: open most recent cached image if we can derive one.
-      notify({ title: "Loupe", body: "Open an image from the terminal or the Loupe panel.", level: "info" });
-    }
-    cx?.notify?.();
-  }
-
   async close() {
     this.closed = true;
     this.timer = null;

@@ -214,6 +214,130 @@
     if ($proc.ExitCode -ne 0) { throw "herdr-app check failed for $ModDir (exit $($proc.ExitCode))" }
   }
 
+  # PS 5.1's ConvertFrom-Json accepts single quotes. Instead, lex RFC 8259
+  # tokens strictly at the current offset and parse the container grammar.
+  # Decode only top-level keys and the selected string; nested values must
+  # still parse completely. Like JsonDocument, the last exact key wins.
+  function Read-StrictStatusLayout([string]$Text) {
+    $lex = [regex]'\G[ \t\r\n]*(?<token>"(?>[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[{}\[\]:,])'
+    $endOfText = [regex]'\G[ \t\r\n]*\z'
+    $state = @{ Offset = 0; Token = ''; Layout = $null }
+
+    function Read-StatusToken {
+      $match = $lex.Match($Text, $state.Offset)
+      if (-not $match.Success) { throw 'Invalid status JSON.' }
+      $state.Offset += $match.Length
+      $state.Token = $match.Groups['token'].Value
+    }
+
+    function Decode-StatusString([string]$Literal) {
+      $inner = $Literal.Substring(1, $Literal.Length - 2)
+      return [regex]::Replace($inner, '\\(?:u[0-9a-fA-F]{4}|.)', [Text.RegularExpressions.MatchEvaluator]{
+        param($match)
+        switch -CaseSensitive ($match.Value[1]) {
+          'u' { return [string][char]([Convert]::ToInt32($match.Value.Substring(2), 16)) }
+          'b' { return [string][char]8 }
+          'f' { return [string][char]12 }
+          'n' { return [string][char]10 }
+          'r' { return [string][char]13 }
+          't' { return [string][char]9 }
+          default { return [string]$match.Value[1] }
+        }
+      })
+    }
+
+    function Read-StatusValue([int]$Depth) {
+      $kind = $state.Token[0]
+      if ($kind -ne '{' -and $kind -ne '[') {
+        if ('}]:,'.Contains([string]$kind)) { throw 'Invalid status JSON value.' }
+        return
+      }
+      if ($Depth -gt 64) { throw 'Status JSON nesting limit exceeded.' }
+      $isObject = $kind -eq '{'
+      $end = if ($isObject) { '}' } else { ']' }
+      Read-StatusToken
+      if ($state.Token[0] -eq $end) { return }
+      while ($true) {
+        if ($isObject) {
+          if ($state.Token[0] -ne '"') { throw 'Invalid status JSON key.' }
+          $isLayout = $Depth -eq 1 -and [string]::Equals((Decode-StatusString $state.Token), 'layout', [StringComparison]::Ordinal)
+          Read-StatusToken
+          if ($state.Token[0] -ne ':') { throw 'Missing colon in status JSON.' }
+          Read-StatusToken
+          if ($isLayout) {
+            $state.Layout = if ($state.Token[0] -eq '"') { Decode-StatusString $state.Token } else { $null }
+          }
+        }
+        Read-StatusValue ($Depth + 1)
+        Read-StatusToken
+        if ($state.Token[0] -eq $end) { return }
+        if ($state.Token[0] -ne ',') { throw 'Missing separator in status JSON.' }
+        Read-StatusToken
+      }
+    }
+
+    Read-StatusToken
+    if ($state.Token[0] -ne '{') { return }
+    Read-StatusValue 1
+    if (-not $endOfText.IsMatch($Text, $state.Offset)) { throw 'Trailing characters in status JSON.' }
+    return $state.Layout
+  }
+
+  # A running herdr-app keeps the layout it loaded: writing layouts\Magpie.json
+  # alone leaves the person pressing Ctrl+Shift+I against the OLD tree ("no node
+  # loupe in the shown layout", terminal links stay plain) until they switch or
+  # restart. Ask the running window to reload Magpie. Best effort by design: no
+  # window, another shown layout, or an older herdr-app all mean "nothing to do"
+  # and never fail the install.
+  function Update-RunningLayout {
+    if ($null -eq $HerdrAppBin) { return }
+    $out = Join-Path ([IO.Path]::GetTempPath()) ("loupe-status-" + [Guid]::NewGuid().ToString('N') + '.txt')
+    $errFile = "$out.err"
+    try {
+      # Start-Process -Wait -NoNewWindow is the reliable way to run a
+      # GUI-subsystem herdr-app.exe and read its exit code under 5.1.
+      $proc = Start-Process -FilePath $HerdrAppBin -ArgumentList @('status') -Wait -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $errFile
+      # A non-zero status (no window, older herdr-app) means nothing to reload;
+      # stderr is redirected away so the JSON stays clean.
+      if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $out)) { return }
+      # Resolve the type safely on 5.1, where System.Text.Json is absent.
+      try {
+        $raw = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($out))
+        $JsonType = 'System.Text.Json.JsonDocument' -as [type]
+        if ($null -ne $JsonType) {
+          $doc = $JsonType::Parse($raw)
+          try {
+            if (-not [string]::Equals($doc.RootElement.ValueKind.ToString(), 'Object', [StringComparison]::Ordinal)) { return }
+            $prop = $null
+            if (-not $doc.RootElement.TryGetProperty('layout', [ref]$prop)) { return }
+            if (-not [string]::Equals($prop.ValueKind.ToString(), 'String', [StringComparison]::Ordinal)) { return }
+            $layout = $prop.GetString()
+          } finally {
+            $doc.Dispose()
+          }
+        } else {
+          $layout = Read-StrictStatusLayout $raw
+        }
+      } catch { return }
+      if (-not [string]::Equals($layout, 'Magpie', [StringComparison]::Ordinal)) { return }
+      # Start-Process -ArgumentList joins the array into a command line and is
+      # NOT controlled by $PSNativeCommandArgumentPassing. Windows command-line
+      # escaping (\" keeps the quotes through both 5.1's and 7.3+ native argv)
+      # means the child always receives the valid JSON {"name":"Magpie"}.
+      $sw = Start-Process -FilePath $HerdrAppBin -ArgumentList @('do', 'layout.switch', '{\"name\":\"Magpie\"}') -Wait -NoNewWindow -PassThru
+      if ($sw.ExitCode -eq 0) {
+        Write-Output 'Reloaded the running herdr-app layout (Magpie).'
+      } else {
+        Write-Warning 'could not reload the running herdr-app layout; switch layouts or restart Herdr if Loupe does not show up.'
+      }
+    } catch {
+      Write-Warning "could not reload the running herdr-app layout: $($_.Exception.Message)"
+    } finally {
+      if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
+      if (Test-Path -LiteralPath $errFile) { Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue }
+    }
+  }
+
   $Tmp = $null
   $Stage = $null
   $OldModBackup = $null
@@ -369,6 +493,9 @@
         $manifest = New-EmptyManifest
       }
 
+      # Set when this uninstall really rewrote a config: only then does the
+      # running window need to reload the layout.
+      $configUpdated = $false
       $layout = Read-JsonConfig $LayoutRel $null
       if ($null -ne $layout) {
         $before = $layout | ConvertTo-Json -Depth 40
@@ -392,6 +519,7 @@
         }
         if (($layout | ConvertTo-Json -Depth 40) -ne $before) {
           Write-Utf8NoBom (Join-Path $HerdrHome $LayoutRel) ($layout | ConvertTo-Json -Depth 40)
+          $configUpdated = $true
         }
       }
 
@@ -407,6 +535,7 @@
         }
         if (($keys | ConvertTo-Json -Depth 40) -ne $before) {
           Write-Utf8NoBom (Join-Path $HerdrHome $KeysRel) ($keys | ConvertTo-Json -Depth 40)
+          $configUpdated = $true
         }
       }
 
@@ -414,6 +543,7 @@
         $p = Join-Path $HerdrHome $d
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
       }
+      if ($configUpdated) { Update-RunningLayout }
       Write-Output 'Uninstall complete.'
       $global:LASTEXITCODE = 0
       return
@@ -599,6 +729,10 @@
       Write-Output "Mod files installed: $destMod (panel and shortcut pending)"
     } else {
       Write-Output "Install complete: $destMod"
+    }
+    if ($null -ne $newLayoutText -or $null -ne $newKeysText) {
+      Update-RunningLayout
+      Write-Output 'If the Loupe panel or Ctrl+Shift+I does not show up yet, switch layouts or restart Herdr.'
     }
     Write-Output "Run 'herdr-app check $destMod' to verify the installed copy."
   } finally {
