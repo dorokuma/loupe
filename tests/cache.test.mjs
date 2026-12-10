@@ -250,6 +250,14 @@ test("Windows platform: local copy and curl both go through powershell.exe/Syste
   assert.equal(refreshed.width, 9);
   assert.deepEqual(store.get(`${APP}/${local.relPath}`), PNG, "the shown cache copy was not rewritten");
   assert.deepEqual(store.get(`${APP}/${refreshed.relPath}`), payload);
+  // Regression (must-fix): a PLAIN read after the refresh must resolve the stat
+  // key through the revision map and return the refreshed copy — and the old
+  // stat copy must keep its original bytes, never be overwritten.
+  const plainAgain = await cacheImageSource(target, deps);
+  assert.equal(plainAgain.relPath, refreshed.relPath, "the plain read reused the refreshed copy via the revision map");
+  assert.equal(plainAgain.width, 9);
+  assert.deepEqual(store.get(`${APP}/${local.relPath}`), PNG, "the old stat copy was not overwritten by the plain read");
+  assert.deepEqual(store.get(`${APP}/${refreshed.relPath}`), payload);
   // URL download on Windows: curl.exe is RESOLVED from $env:SystemRoot (#9),
   // not hardcoded to C:\Windows (the system drive can differ).
   const { fs: fs2, store: store2 } = memFs();
@@ -672,11 +680,13 @@ test("budget crosses deadline while reading index: real staged temp cleaned, no 
     throw new Error("unexpected exec " + cmd);
   });
   const origRead = fs.readFile;
+  let idxReads = 0;
   let crossed = false;
   fs.readFile = async (p, enc) => {
     // Expire the budget exactly when commitIndex reads index.json (AFTER a
-    // real staged temp exists and was read).
-    if (p === idxPath && !crossed) { crossed = true; while (Date.now() < deadline) {} }
+    // real staged temp exists and was read). The first index read is the
+    // pre-transfer revision-map probe; the transaction read is the second.
+    if (p === idxPath) { idxReads++; if (idxReads === 2 && !crossed) { crossed = true; while (Date.now() < deadline) {} } }
     return origRead(p, enc);
   };
   await assert.rejects(
@@ -1401,7 +1411,9 @@ test("commit: a stale save whose WINNING index holds the SAME key keeps that hos
   assert.equal(store.has(dest), true, "the copy the winning index accounts for is preserved");
   assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are untouched");
   assert.equal(fs.unlinkCalls.includes(dest), false, "the winner's copy was never even unlinked");
-  assert.equal(indexReads.length, 1, "index.json was read ONCE: no post-rejection re-read can race an unlink");
+  // One pre-transfer revision-map probe + the transaction read; the rejection
+  // must NOT trigger any further read that could race an unlink.
+  assert.equal(indexReads.length, 2, "index.json was read only before the transfer and in the transaction");
   assert.equal(store.get(idxPath), winning, "the winning index was never overwritten");
   assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
 });
@@ -1429,7 +1441,7 @@ test("commit: a stale save whose winning index lacks the key still KEEPS the com
   assert.equal(store.has(dest), true, "the complete copy is left on disk");
   assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are intact");
   assert.equal(fs.unlinkCalls.includes(dest), false, "the copy was never even unlinked");
-  assert.equal(indexReads.length, 1, "index.json was read ONCE: no post-rejection re-read can race an unlink");
+  assert.equal(indexReads.length, 2, "index.json was read only before the transfer and in the transaction");
   assert.equal(store.get(idxPath), foreign, "the other host's index was never overwritten");
   assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
 });
@@ -1457,7 +1469,9 @@ test("commit: an index re-read failing with EIO after a rejected save never dele
   assert.equal(store.has(dest), true, "the complete copy survives the EIO re-read");
   assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are intact");
   assert.equal(fs.unlinkCalls.includes(dest), false, "no unlink was attempted on the copy");
-  assert.equal(reads, 1, "index.json was read exactly once (the initial snapshot)");
+  // reads 1 = the pre-transfer revision-map probe, reads 2 = the transaction
+  // snapshot; the EIO on the second read must not justify any later read.
+  assert.equal(reads, 2, "index.json was read exactly twice (pre-transfer probe + transaction snapshot)");
   assert.equal(store.get(idxPath), JSON.stringify({ entries: [] }), "the old index is intact");
   assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
 });

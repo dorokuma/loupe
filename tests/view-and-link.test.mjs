@@ -902,6 +902,19 @@ test("main.js WindowMode: refresh re-verifies an equal-length same-second overwr
   await tasks[3];
   assert.equal(wm.item.displayPath, WINDOW_B.pathOrUrl);
   assert.equal(wm.mode, "fit", "changing pages still resets the view");
+
+  // Regression (must-fix): page back to A with a PLAIN read. The same-second
+  // equal-length overwrite was refreshed into a new copy; the ordinary load
+  // must resolve the stat key through the revision map and show the NEW image,
+  // never fall back to the stale base copy.
+  wm.page(-1);
+  await tasks[4];
+  assert.equal(wm.item.displayPath, WINDOW_A.pathOrUrl);
+  assert.deepEqual([wm.item.width, wm.item.height], [4, 4], "paging back to A shows the refreshed image, not the stale base copy");
+  assert.notEqual(wm.item.relPath, firstRelPath, "the plain read reused the refreshed copy, not the old stat file");
+  assert.deepEqual(store.get(herdr.appHome() + "/" + wm.item.relPath), replacement);
+  assert.equal(wm.loading, false);
+  assert.deepEqual(windowWarnings(herdr), []);
 });
 
 test("main.js WindowMode: refresh keeps the shown image by machine+path identity (remote focus, non-first index)", async () => {
