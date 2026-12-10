@@ -49,37 +49,38 @@ curl -fsSL https://dorokuma.github.io/loupe | bash
 irm https://dorokuma.github.io/loupe.ps1 | iex
 ```
 
-安装脚本遵循 `herdr-app` 的配置目录顺序（依次查找 `$HERDR_APP_HOME` 与 `$XDG_CONFIG_HOME/herdr-app`，默认落于 `~/.config/herdr-app` 或 `%USERPROFILE%\.config\herdr-app`），自动校验发布包 `sha256` 摘要并注入布局与快捷键，同时完整保留你原有的配置修改。
+安装脚本遵循 `herdr-app` 的配置目录顺序（依次查找 `$HERDR_APP_HOME` 与 `$XDG_CONFIG_HOME/herdr-app`，默认位于 `~/.config/herdr-app` 或 `%USERPROFILE%\.config\herdr-app`），自动校验发布包 `sha256` 摘要，并在保留原有配置修改的前提下将 Loupe 注入 `layouts/Magpie.json`（配合 [`herdr-magpie`](https://github.com/dorokuma/herdr-magpie) 使用）与 `keys.json`。macOS 与 Linux 下的安装与卸载脚本需系统装有 `python3`。
 
 ### 卸载
 
 如需卸载插件并还原布局与快捷键配置：
 
 ```bash
-# macOS / Linux
+# macOS / Linux（需系统装有 python3）
 curl -fsSL https://github.com/dorokuma/loupe/releases/latest/download/install.sh | bash -s -- --uninstall
 ```
 
 ```powershell
 # Windows
-$env:LOUPE_UNINSTALL=1; irm https://dorokuma.github.io/loupe.ps1 | iex
+$env:LOUPE_UNINSTALL=1; try { irm https://dorokuma.github.io/loupe.ps1 | iex } finally { Remove-Item Env:LOUPE_UNINSTALL -ErrorAction SilentlyContinue }
 ```
 
 ## 核心功能
 
-- **点击即开悬浮预览**：点击终端输出的任意图片路径或网址，立即打开可拖拽 GPUI 悬浮窗，支持适应窗口、`1:1` 原寸、自由缩放、一键复制路径及 `Esc` 关闭。
-- **`Loupe · Recent` 侧栏画廊**：在右侧抽屉自动汇总当前工作区最新生成的图片，支持大图实时预览并标注来源。
+- **点击即开悬浮预览**：点击终端中的图片文件链接或带图片扩展名的直链网址，立即打开可拖拽 GPUI 悬浮窗，支持适应窗口、`1:1` 原寸、自由缩放、一键复制路径及 `Esc` 关闭。
+- **`Loupe · Recent` 侧栏画廊**：在右侧抽屉自动汇总当前工作区最新生成的图片，支持大图实时预览并标注来源徽标。
 - **支持本机、远端与网页图片**：同时兼容 macOS、Linux 与 Windows 客户端，连接 `herdr-core` 远端主机时也能直接拉取预览远端图片。
 - **原图只读与零 Node.js 依赖**：直接运行在 Herdr 内置的 QuickJS 引擎上，无需 Node.js 或 `node_modules`。预览副本独立存放在 `data/loupe/` 缓存目录，绝不修改或删除原始图片。
 
 ## 支持格式与扫描来源
 
-- **支持格式**：`png`、`jpg` / `jpeg`、`webp`、`gif` 与 `svg`（单文件上限 20 MB）。
-- **终端点击识别**：支持 `file://` URI、`http://` 与 `https://` 链接、Markdown 图片语法、带引号路径、POSIX 路径（`/path/to/img.png`、`~/img.png`）与 Windows 盘符路径（`C:\path\img.png`）。
-- **`Loupe · Recent` 扫描来源**（按修改时间保留最新 40 张，自动跳过 `.git`、`node_modules` 与缓存目录）：
-  - `TERM`：当前聚焦终端最近 150 行输出中出现的图片路径。
-  - `AGY`：`pig` 与 `agy` 等 Agent 的 `brain` 输出目录。
-  - `TMP`：当前终端所在工作目录与系统临时目录。
+- **支持格式与体积上限**：`png`、`jpg` / `jpeg`、`webp`、`gif` 与 `svg`（本机文件上限 **25 MiB**，`herdr-core` 远端主机与 `http` / `https` 网页图片上限 **20 MiB**）。
+- **终端链接点击**：识别终端可点击的文件链接（`file://` URI、`/path/to/img.png` 或 `~/img.png` 等 POSIX 路径、`C:\path\img.png` 等 Windows 盘符路径，兼容末尾 `:line:col` 或 `#L` 行号后缀）以及 URL 路径以支持的图片扩展名结尾的 `http://` / `https://` 链接（如 `https://example.com/plot.png?raw=1`）。
+- **`Loupe · Recent` 扫描来源**（按修改时间排序保留最新 40 张，自动跳过 `.git`、`node_modules` 与缓存目录）：
+  - `TERM`：当前聚焦终端最近 150 行输出中的图片链接（支持 Markdown 图片语法、带引号路径与终端软换行路径），优先置顶展示。
+  - `AGY`：本机 Antigravity / `agy` 的 `brain` 目录（最近 14 天）。
+  - `CWD`：当前聚焦终端所在工作目录（最近 7 天）。
+  - `TMP`：当前终端所在主机的系统临时目录（最近 7 天）。
 
 ## 本地开发
 
