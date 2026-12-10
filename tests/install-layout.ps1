@@ -68,14 +68,30 @@ public static class HerdrAppStub
 }
 '@
 
-# Compile the stub in an isolated bin dir. $BinDir is a parameter (not $BIN,
-# which PowerShell treats as read-only).
+# Compile the stub in an isolated bin dir. $binDir is a local, not a parameter
+# (not $BIN, which PowerShell treats as read-only).
 $binDir = Join-Path ([IO.Path]::GetTempPath()) ('loupe-stub-bin-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-Add-Type -TypeDefinition $cs -OutputType ConsoleApplication -OutputAssembly (Join-Path $binDir 'herdr-app.exe')
+$exePath = Join-Path $binDir 'herdr-app.exe'
+$cscCandidates = @(
+  (Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'),
+  (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
+)
+$csc = $cscCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+if ($csc) {
+  # PS 7+ Add-Type output lacks .runtimeconfig.json and cannot run standalone;
+  # the .NET Framework 4.x csc.exe produces a directly runnable exe.
+  $csPath = Join-Path $binDir 'herdr-app.cs'
+  [IO.File]::WriteAllText($csPath, $cs)
+  & $csc /nologo /target:exe ('/out:' + $exePath) $csPath
+  if ($LASTEXITCODE -ne 0) { throw ('stub csc.exe compile failed with exit {0}' -f $LASTEXITCODE) }
+} else {
+  Add-Type -TypeDefinition $cs -OutputType ConsoleApplication -OutputAssembly $exePath
+}
 
 $engine = (Get-Process -Id $PID).Path
 $cases = [IO.File]::ReadAllText($InputCases) | ConvertFrom-Json
+$origPath = $env:PATH
 $root = Join-Path ([IO.Path]::GetTempPath()) ('loupe-fixture-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force -Path $root | Out-Null
 try {
@@ -93,7 +109,7 @@ try {
     $env:HERDR_APP_HOME = $testHome
     $env:TEMP = $tmp
     $env:TMP = $tmp
-    $env:PATH = $binDir + [IO.Path]::PathSeparator + $env:PATH
+    $env:PATH = $binDir + [IO.Path]::PathSeparator + $origPath
     $env:LOUPE_STUB_PAYLOAD_B64 = [string]$case.payload
     $env:LOUPE_STUB_STATUS_RC = [string]$case.code
     $statusLog = Join-Path $testHome 'status.log'
@@ -120,7 +136,7 @@ try {
 
       $switches = @()
       if (Test-Path -LiteralPath $doLog) {
-        $switches = @([IO.File]::ReadAllLines($doLog) | Where-Object { $_.Trim() } | ForEach-Object { (ConvertFrom-Json $_).argv })
+        $switches = @([IO.File]::ReadAllLines($doLog) | Where-Object { $_.Trim() } | ForEach-Object { ConvertFrom-Json $_ })
       }
       $wantSwitch = [bool]$case.shouldSwitch
       if ($wantSwitch -and $switches.Count -ne 1) {
@@ -130,8 +146,11 @@ try {
         throw ('{0}/{1}: expected 0 layout.switch, saw {2}' -f $case.name, $action, $switches.Count)
       }
       if ($wantSwitch) {
-        $sw = @($switches[0])
-        if ($sw.Count -ne 3 -or $sw[0] -cne 'do' -or $sw[1] -cne 'layout.switch' -or $sw[2] -cne '{"name":"Magpie"}') {
+        $sw = @($switches[0].argv)
+        if ($sw.Count -ne 3 -or
+            ![string]::Equals([string]$sw[0], 'do', [StringComparison]::Ordinal) -or
+            ![string]::Equals([string]$sw[1], 'layout.switch', [StringComparison]::Ordinal) -or
+            ![string]::Equals([string]$sw[2], '{"name":"Magpie"}', [StringComparison]::Ordinal)) {
           throw ('{0}/{1}: layout.switch argv not intact: {2}' -f $case.name, $action, ($sw -join ' '))
         }
       }
@@ -144,6 +163,7 @@ try {
   }
   Write-Output ('install-layout fixture passed on ' + $engine)
 } finally {
+  $env:PATH = $origPath
   Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $binDir -Recurse -Force -ErrorAction SilentlyContinue
 }
