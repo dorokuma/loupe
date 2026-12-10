@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-10
+
+### Added
+
+- **`HIST` viewing history in Recent (`mods/loupe/discover.js`, `mods/loupe/main.js`)**: `Loupe · Recent` now merges previously viewed images from `data/loupe/index.json` across terminals, remote hosts, and web URLs, and falls back to the local cached copy if an original file moves or its remote host is offline.
+- **Themed optical logo (`mods/loupe/icons/logo-dark.svg`, `mods/loupe/icons/logo-light.svg`, `mods/loupe/main.js`)**: replaced the old monochrome magnifier in the panel header, floating window bar, and empty state with a 24px optical-grid aperture logo that automatically switches between dark and light variants based on theme background luminance.
+
+### Changed
+
+- **Cleaner Recent discovery without blind `/tmp` scans (`mods/loupe/discover.js`)**: removed unconditional `/tmp` and `%TEMP%` directory scanning so unrelated temp/test fixtures no longer flood Recent (explicit `/tmp/...` paths printed in the terminal are still captured by `TERM`).
+- **Fixed 180px preview stage & stable panel state (`mods/loupe/main.js`)**: locked the inline preview stage height at `180px` across landscape, portrait, loading, and error states so clicking list items never jumps the list; preserved last valid terminal focus when clicking sidebar/panel UI; preserved selected item by `machine|path` identity across refreshes; kept `TERM` timestamps stable once first seen.
+- **README header cleanup (`README.md`, `README.zh-CN.md`)**: removed the duplicate standalone logo under the hero banner, switched the hero banner to GitHub theme fragments (`#gh-dark-mode-only` / `#gh-light-mode-only`), and updated scan source docs from `TMP` to `HIST`.
+
+### Fixed
+
+- **Ghost `TERM` file paths (`mods/loupe/discover.js`)**: `TERM` now verifies that extracted file paths actually exist before adding them to Recent, keeping prose/log mentions of non-existent images out of the list.
+- **Infinite `Loading preview…` on error (`mods/loupe/main.js`)**: failed previews now display `Preview unavailable: <reason>` instead of staying stuck on `Loading preview…`.
+- **Test `/tmp` cleanup (`tests/cache.test.mjs`)**: wrapped the `lp-queue-real-*` concurrency test in `try / finally` so temporary test fixtures are always removed.
+
 ## [0.1.6] - 2026-12-10
 
 ### Changed
