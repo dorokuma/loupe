@@ -583,6 +583,43 @@ def make_block(bare):
 def is_canonical_node(node, container_id):
     return isinstance(node, dict) and deep_equal(node, make_block(container_id == "sheet"))
 
+# ---- persistent Loupe trigger (sidebar-footer embedding) ----
+FOOTER_ID = "sidebar-footer"
+ROW_ID = "loupe-footer-row"
+TRIGGER_ID = "loupe-trigger"
+
+def find_in_lists(obj, node_id):
+    """First node with the given id sitting directly in some children list.
+    Returns (list, index, node) or None."""
+    found = [None]
+    def walk(n):
+        if found[0] is not None:
+            return
+        if isinstance(n, dict):
+            for v in n.values():
+                walk(v)
+        elif isinstance(n, list):
+            for i, c in enumerate(n):
+                if isinstance(c, dict) and c.get("id") == node_id:
+                    found[0] = (n, i, c)
+                    return
+                walk(c)
+    walk(obj)
+    return found[0]
+
+def make_trigger_block():
+    return {"id": TRIGGER_ID, "type": "block", "size": {"px": 78},
+            "content": {"mod": ID, "props": {"mode": "trigger"}}}
+
+def footer_child(original):
+    f = json.loads(json.dumps(original))
+    f["size"] = {"weight": 1}
+    return f
+
+def make_footer_row(original):
+    return {"id": ROW_ID, "type": "row", "size": {"px": 32},
+            "children": [footer_child(original), make_trigger_block()]}
+
 def migrate(raw):
     m = raw if isinstance(raw, dict) else {}
     if int(m.get("version", 0) or 0) >= 3:
@@ -625,6 +662,23 @@ if layout:
             container = find_container(layout, b["containerId"])
             if container:
                 del container["children"][b["index"]]
+    # Unwrap the persistent trigger row back to the ORIGINAL sidebar-footer.
+    # The manifest carries the pre-install block (its original size included),
+    # so the restored layout matches the pre-install baseline byte for byte;
+    # without a saved node the row's first non-trigger child is the fallback.
+    row_ref = find_in_lists(layout, ROW_ID)
+    if row_ref is not None:
+        saved = manifest.get("footer") if isinstance(manifest.get("footer"), dict) else {}
+        target = saved.get("node") if isinstance(saved.get("node"), dict) else None
+        if target is None:
+            kids = row_ref[2].get("children")
+            if isinstance(kids, list):
+                for k in kids:
+                    if isinstance(k, dict) and k.get("id") != TRIGGER_ID:
+                        target = k
+                        break
+        if isinstance(target, dict):
+            row_ref[0][row_ref[1]] = json.loads(json.dumps(target))
     if json.dumps(layout, sort_keys=True) != before:
         out = os.path.join(stage, "new", LAYOUT)
         os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -756,6 +810,43 @@ def find_container(obj, cid):
     walk(obj)
     return found[0]
 
+# ---- persistent Loupe trigger (sidebar-footer embedding) ----
+FOOTER_ID = "sidebar-footer"
+ROW_ID = "loupe-footer-row"
+TRIGGER_ID = "loupe-trigger"
+
+def find_in_lists(obj, node_id):
+    """First node with the given id sitting directly in some children list.
+    Returns (list, index, node) or None."""
+    found = [None]
+    def walk(n):
+        if found[0] is not None:
+            return
+        if isinstance(n, dict):
+            for v in n.values():
+                walk(v)
+        elif isinstance(n, list):
+            for i, c in enumerate(n):
+                if isinstance(c, dict) and c.get("id") == node_id:
+                    found[0] = (n, i, c)
+                    return
+                walk(c)
+    walk(obj)
+    return found[0]
+
+def make_trigger_block():
+    return {"id": TRIGGER_ID, "type": "block", "size": {"px": 78},
+            "content": {"mod": ID, "props": {"mode": "trigger"}}}
+
+def footer_child(original):
+    f = json.loads(json.dumps(original))
+    f["size"] = {"weight": 1}
+    return f
+
+def make_footer_row(original):
+    return {"id": ROW_ID, "type": "row", "size": {"px": 32},
+            "children": [footer_child(original), make_trigger_block()]}
+
 def find_first_container(obj):
     sheet = find_container(obj, "sheet")
     if sheet:
@@ -812,6 +903,7 @@ manifest = {
     "linkHandler": ID if old.get("linkHandler") == ID else None,
     "blocks": list(old.get("blocks") or []),
     "keys": list(old.get("keys") or []),
+    "footer": old.get("footer") if isinstance(old.get("footer"), dict) else None,
     "installedAt": old.get("installedAt") or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "updatedAt": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
 }
@@ -838,6 +930,31 @@ if layout:
                 and is_canonical_node(c["node"], c["containerId"]) and deep_equal(c["node"], b.get("node"))):
             managed = [b]
     manifest["blocks"] = managed
+    # ---- persistent Loupe trigger: wrap sidebar-footer into a 32px row ----
+    # Done BEFORE the panel-block insert so the recorded block index stays
+    # valid. Re-wrapping an existing row refreshes its children in place with
+    # identical bytes, so an idempotent reinstall publishes nothing.
+    footer_ref = find_in_lists(layout, FOOTER_ID)
+    row_ref = find_in_lists(layout, ROW_ID)
+    saved = manifest.get("footer") if isinstance(manifest.get("footer"), dict) else {}
+    saved_node = saved.get("node") if isinstance(saved.get("node"), dict) else None
+    if row_ref is not None:
+        parent, idx, row = row_ref
+        kids = row.get("children") if isinstance(row.get("children"), list) else []
+        if saved_node is None:
+            for k in kids:
+                if isinstance(k, dict) and k.get("id") != TRIGGER_ID:
+                    saved_node = k
+                    break
+        if isinstance(saved_node, dict):
+            manifest["footer"] = {"node": json.loads(json.dumps(saved_node))}
+            row["children"] = [footer_child(saved_node), make_trigger_block()]
+    elif footer_ref is not None:
+        parent, idx, node = footer_ref
+        if saved_node is None:
+            saved_node = node
+        manifest["footer"] = {"node": json.loads(json.dumps(saved_node))}
+        parent[idx] = make_footer_row(saved_node)
     container, container_id, bare = find_first_container(layout)
     if container and not managed and not cands:
         block = make_block(bare)

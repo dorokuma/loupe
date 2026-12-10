@@ -99,10 +99,17 @@ function keyName(e) {
   return String(e?.key || e?.keystroke || "").toLowerCase();
 }
 
+/** A BARE action key carries NO modifier at all. The host's `key` string
+ *  never includes modifiers, so Shift+Space / Ctrl+Enter chords arrive with
+ *  the same key name - only the full modifier fields can tell them apart. */
+function isBare(e) {
+  const m = e?.modifiers || {};
+  return !(m.control || m.alt || m.platform || m.shift || m.function);
+}
+
 function isPlainSpace(e) {
   const key = keyName(e);
-  const m = e?.modifiers;
-  return (key === "space" || key === " ") && !(m?.control || m?.alt || m?.platform);
+  return (key === "space" || key === " ") && isBare(e);
 }
 
 /**
@@ -128,7 +135,7 @@ function iconButton(id, iconName, tip, onClick, t) {
 }
 
 /** Open an item in a floating window (shared by panel and link handler). */
-async function popWindow(item) {
+async function popWindow(item, isStale = null) {
   if (!item) return;
   const popDeadline = Date.now() + PREVIEW_BUDGET_MS;
   try {
@@ -139,6 +146,10 @@ async function popWindow(item) {
         { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
         Date.now() + PREVIEW_BUDGET_MS,
       );
+      // A newer open request superseded this one (or the panel closed): drop
+      // the late result instead of replacing a newer window or re-popping a
+      // closed one under the same key.
+      if (isStale && isStale()) return;
       if (Date.now() >= popDeadline) return; // drop popup at/past the shared budget
     }
     const budgetW = 960, budgetH = 740 - 68;
@@ -247,7 +258,11 @@ class WindowMode {
     this.targetKey = this.itemIdentity(item);
     this.error = null;
     this.loading = true;
-    if (!opts?.preserveView || this.targetKey !== this.itemIdentity(this.item)) this.resetFit();
+    // Whether the view survives this switch is decided NOW (against the item
+    // still on the canvas) but APPLIED only when the image lands: resetting at
+    // request time would let zooms/drags made on the still-visible old image
+    // during the wait be inherited by the new one.
+    const keepView = opts?.preserveView === true && this.targetKey === this.itemIdentity(this.item);
     this.host.cxNotify();
     const seq = ++this.loadSeq;
     const deadlineMs = Date.now() + PREVIEW_BUDGET_MS;
@@ -261,6 +276,20 @@ class WindowMode {
         );
         if (seq !== this.loadSeq || this.host.closed) return; // a newer page won
         if (Date.now() >= deadlineMs) throw new Error(timeoutMessage);
+        if (keepView) {
+          // Same image re-verified (e.g. Refresh): end any stale drag, then
+          // clampPan tightens the pan to the NEW image's dimensions.
+          this.dragging = false;
+        } else {
+          // Switching images: land in Fit, centered, with no drag, so a zoom
+          // or drag made on the old image while this one loaded cannot carry
+          // over into the new view.
+          this.mode = "fit";
+          this.scale = 1;
+          this.panX = 0;
+          this.panY = 0;
+          this.dragging = false;
+        }
         this.item = cached;
         this.panTo(this.panX, this.panY);
       } catch (e) {
@@ -565,6 +594,11 @@ class WindowMode {
       .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.startDrag(e); })
       .on_mouse_move((e) => this.moveDrag(e))
       .on_mouse_up("left", () => this.endDrag())
+      // Element-level move/up only arrive while hovering THIS element: a drag
+      // released outside the canvas (e.g. on the status bar) would otherwise
+      // leave the old anchor armed, and re-entering with left held would yank
+      // the image. Ending the drag on hover-leave covers that boundary.
+      .on_hover((hovered) => { if (!hovered && this.dragging) this.endDrag(); })
       .on_size_change((size, cx) => {
         this.viewport = { width: size.width, height: size.height };
         if (size.width > 0) this.winWidth = size.width;
@@ -585,8 +619,11 @@ class WindowMode {
   render(t) {
     const root = v_flex().id("lp-window-root").track_focus(this.host.handle).size_full().bg(t.popover)
       .on_key_down((e, cx) => {
-        if (keyName(e) === "escape" || isPlainSpace(e)) { this.close(); cx.stop_propagation(); return; }
-        const dir = arrowDir(e);
+        // Open/close keys reject held repeats (a long-pressed Space must not
+        // let the repeat key immediately close the window it just opened) and
+        // any modifier chord; arrows page only as bare keys.
+        if (!e.is_held && isBare(e) && (keyName(e) === "escape" || isPlainSpace(e))) { this.close(); cx.stop_propagation(); return; }
+        const dir = isBare(e) ? arrowDir(e) : 0;
         if (dir !== 0 && this.gallery.length > 1) { this.page(dir); cx.stop_propagation(); }
       })
       .child(this.topBar(t));
@@ -619,6 +656,7 @@ class PanelMode {
     this.scanGen = 0;       // monotonically increasing focus generation
     this.scanInFlight = 0;  // merge overlapping scans
     this.previewSeq = 0;    // monotonically increasing preview request id
+    this.openSeq = 0;       // monotonically increasing Quick Look open request id
     this.panelWidth = 320;  // overridden by measured width via on_size_change
   }
 
@@ -740,19 +778,25 @@ class PanelMode {
 
   openSelected() {
     const item = this.items[this.selected];
-    if (item) popWindow(this.preview || item);
+    if (!item) return;
+    // Request generation: only the LATEST open request may pop. A slow image
+    // (e.g. a remote pull) that lands after a newer open must not replace the
+    // newer window, nor re-open one the user already closed, under the shared
+    // key "loupe".
+    const seq = ++this.openSeq;
+    popWindow(this.preview || item, () => seq !== this.openSeq || this.host.closed);
   }
 
   onKeyDown(e, cx) {
     if (!this.items.length) return;
     const key = keyName(e);
     let delta = 0;
-    if (key === "down" || key === "arrowdown") delta = 1;
-    else if (key === "up" || key === "arrowup") delta = -1;
+    if (key === "down" || key === "arrowdown") delta = isBare(e) ? 1 : 0;
+    else if (key === "up" || key === "arrowup") delta = isBare(e) ? -1 : 0;
     if (delta) {
       const i = Math.max(0, Math.min(this.items.length - 1, this.selected + delta));
       if (i !== this.selected) this.select(i, cx);
-    } else if (key === "enter" || isPlainSpace(e)) this.openSelected();
+    } else if (!e.is_held && isBare(e) && (key === "enter" || isPlainSpace(e))) this.openSelected();
     else return;
     cx.stop_propagation();
   }
@@ -850,6 +894,28 @@ class PanelMode {
 }
 
 /* ------------------------------------------------------------------ */
+/* Persistent trigger button (sidebar footer, props.mode === "trigger") */
+/* ------------------------------------------------------------------ */
+class TriggerMode {
+  constructor(host) { this.host = host; }
+
+  /**
+   * A bare toggle button for the layout's sidebar footer: no focus grab, no
+   * scan, no timer - the footer must never steal the terminal's keyboard nor
+   * start work on its own. Clicking toggles the right-side gallery.
+   */
+  render(t) {
+    return h_flex().id("lp-trigger-root").w_full().h_full().items_center().justify_center().px(4)
+      .child(div().id("lp-trigger").flex_none().h(24).px(8).rounded(6)
+        .flex().items_center().justify_center().gap(6).text_size(12).text_color(t.foreground)
+        .cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, _cx) => run("layout.toggle:loupe"))
+        .child(svg(ICON("loupe")).size(14).text_color(t.accent))
+        .child("Loupe"));
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* View host                                                          */
 /* ------------------------------------------------------------------ */
 export default class Loupe extends View {
@@ -860,10 +926,12 @@ export default class Loupe extends View {
     this.panelWidth = 320;
     this.windowMode = null;
     this.panelMode = null;
+    this.triggerMode = null;
     this.timer = null;
     const p = props() || {};
     const isWindow = p.mode === "window" || Boolean(p.overlay);
     if (isWindow) this.windowMode = new WindowMode(this);
+    else if (p.mode === "trigger") this.triggerMode = new TriggerMode(this);
     else this.panelMode = new PanelMode(this);
 
     // No side effects during `herdr-app check`.
@@ -928,6 +996,7 @@ export default class Loupe extends View {
   render(cx) {
     const t = theme();
     if (this.windowMode) return this.windowMode.render(t);
+    if (this.triggerMode) return this.triggerMode.render(t);
     if (this.panelMode) {
       this.panelMode.host = this;
       return this.panelMode.render(t);

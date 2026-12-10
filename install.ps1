@@ -198,6 +198,53 @@
     return (Test-DeepEqual $Node (New-Block ($ContainerId -eq 'sheet')))
   }
 
+  # ---- persistent Loupe trigger (sidebar-footer embedding) ----
+  # Locate the first node with the given id sitting directly inside some
+  # children array. Returns [PSCustomObject]@{ Parent = <array>; Index; Node }.
+  function Find-NodeInList($Obj, $NodeId) {
+    $stack = New-Object System.Collections.Stack
+    $stack.Push($Obj)
+    while ($stack.Count -gt 0) {
+      $n = $stack.Pop()
+      if ($null -eq $n -or $n -is [string]) { continue }
+      if ($n -is [System.Collections.IList]) {
+        for ($i = 0; $i -lt @($n).Count; $i++) {
+          $c = @($n)[$i]
+          if ($null -ne $c -and $c -is [PSCustomObject] -and (Test-HasProp $c 'id') -and $c.id -eq $NodeId) {
+            return [PSCustomObject]@{ Parent = $n; Index = $i; Node = $c }
+          }
+          $stack.Push($c)
+        }
+        continue
+      }
+      if ($n -is [PSCustomObject]) {
+        foreach ($p in @($n.PSObject.Properties)) {
+          if ($null -ne $p.Value) { $stack.Push($p.Value) }
+        }
+      }
+    }
+    return $null
+  }
+
+  function New-TriggerBlockNode {
+    $b = [ordered]@{
+      id = 'loupe-trigger'; type = 'block'; size = [ordered]@{ px = 78 }
+      content = [ordered]@{ mod = $ModName; props = [ordered]@{ mode = 'trigger' } }
+    }
+    return ($b | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
+  }
+
+  # Set (or replace) one property on a parsed JSON node.
+  function Set-NodeProp($Node, $Name, $Value) {
+    if (Test-HasProp $Node $Name) { $Node.$Name = $Value }
+    else { $Node | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force }
+  }
+
+  # A deep, key-order-preserving clone through the JSON round trip.
+  function Clone-Node($Node) {
+    return ($Node | ConvertTo-Json -Depth 40 | ConvertFrom-Json)
+  }
+
   # The herdr-app binary: on PATH first, then the Windows install folder.
   $HerdrAppBin = $null
   $cmd = Get-Command herdr-app -ErrorAction SilentlyContinue
@@ -517,6 +564,20 @@
             }
           }
         }
+        # Unwrap the persistent trigger row back to the ORIGINAL sidebar-footer:
+        # the manifest carries the pre-install block (original size included),
+        # so the restored layout matches the pre-install baseline byte for byte;
+        # without a saved node the row's first non-trigger child is the fallback.
+        $rowRef = Find-NodeInList $layout 'loupe-footer-row'
+        if ($null -ne $rowRef) {
+          $target = Get-Prop (Get-Prop $manifest 'footer' $null) 'node' $null
+          if ($null -eq $target -and (Test-HasProp $rowRef.Node 'children') -and $null -ne $rowRef.Node.children) {
+            foreach ($k in @($rowRef.Node.children)) {
+              if ($null -ne $k -and $k -is [PSCustomObject] -and -not ((Test-HasProp $k 'id') -and $k.id -eq 'loupe-trigger')) { $target = $k; break }
+            }
+          }
+          if ($null -ne $target) { $rowRef.Parent[$rowRef.Index] = $target }
+        }
         if (($layout | ConvertTo-Json -Depth 40) -ne $before) {
           Write-Utf8NoBom (Join-Path $HerdrHome $LayoutRel) ($layout | ConvertTo-Json -Depth 40)
           $configUpdated = $true
@@ -604,6 +665,37 @@
         }
       }
       $manifest.blocks = $managed
+      # ---- persistent Loupe trigger: wrap sidebar-footer into a 32px row ----
+      # Done BEFORE the panel-block insert so the recorded block index stays
+      # valid; re-wrapping an existing row refreshes its children in place with
+      # identical bytes, so an idempotent reinstall publishes nothing.
+      $footerRef = Find-NodeInList $layout 'sidebar-footer'
+      $rowRef = Find-NodeInList $layout 'loupe-footer-row'
+      $savedFooter = Get-Prop (Get-Prop $old 'footer' $null) 'node' $null
+      if ($null -ne $rowRef) {
+        $row = $rowRef.Node
+        $savedNode = $savedFooter
+        if ($null -eq $savedNode -and (Test-HasProp $row 'children') -and $null -ne $row.children) {
+          foreach ($k in @($row.children)) {
+            if ($null -ne $k -and $k -is [PSCustomObject] -and -not ((Test-HasProp $k 'id') -and $k.id -eq 'loupe-trigger')) { $savedNode = $k; break }
+          }
+        }
+        if ($null -ne $savedNode -and (Test-HasProp $row 'children')) {
+          $manifest['footer'] = [PSCustomObject]@{ node = (Clone-Node $savedNode) }
+          $clone = Clone-Node $savedNode
+          Set-NodeProp $clone 'size' ([PSCustomObject]@{ weight = 1 })
+          $row.children = @($clone, (New-TriggerBlockNode))
+        }
+      } elseif ($null -ne $footerRef) {
+        $nodeToWrap = if ($null -ne $savedFooter) { $savedFooter } else { $footerRef.Node }
+        $manifest['footer'] = [PSCustomObject]@{ node = (Clone-Node $nodeToWrap) }
+        $clone = Clone-Node $nodeToWrap
+        Set-NodeProp $clone 'size' ([PSCustomObject]@{ weight = 1 })
+        $footerRef.Parent[$footerRef.Index] = [PSCustomObject]@{
+          id = 'loupe-footer-row'; type = 'row'; size = [PSCustomObject]@{ px = 32 }
+          children = @($clone, (New-TriggerBlockNode))
+        }
+      }
       $container = $null; $containerId = $null
       foreach ($cid in @('sheet', 'work-body')) {
         $found = Get-Container $layout $cid

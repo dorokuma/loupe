@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -105,6 +106,75 @@ test("installer layout reload requires successful status and a strict, exact Mag
     assert.deepEqual(counts, cases.flatMap((row) => ["install", "uninstall"].map((action) => [
       row.name, action, row.shouldSwitch ? ["status", 'layout.switch {"name":"Magpie"}'] : ["status"],
     ])));
+  } finally {
+    rmSync(dir, { force: true, recursive: true });
+  }
+});
+
+test("installer embeds a persistent Loupe trigger into sidebar-footer, idempotently, and restores it byte-for-byte on uninstall", () => {
+  if (process.platform === "win32") return; // the PS counterpart is covered by windows-latest CI
+  const dir = mkdtempSync(join(tmpdir(), "loupe-test-footer-"));
+  try {
+    const bin = join(dir, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "herdr-app"), fakeHerdr, { mode: 0o700 });
+    const home = join(dir, "home");
+    const layouts = join(home, "layouts");
+    mkdirSync(layouts, { recursive: true });
+    // Baseline WITHOUT link_handlers on purpose: the installer adds them and
+    // the uninstaller must remove them again for a byte-identical restore.
+    const baseline = {
+      root: {
+        id: "sheet", type: "container",
+        children: [
+          { id: "terminal", type: "block", size: { px: 100 } },
+          { id: "sidebar-footer", type: "block", size: { px: 32 }, content: { mod: "statusbar" } },
+        ],
+      },
+    };
+    const baselineText = JSON.stringify(baseline, null, 2) + "\n";
+    writeFileSync(join(layouts, "Magpie.json"), baselineText);
+    writeFileSync(join(home, "keys.json"), '{\n  "global": {}\n}\n');
+    const log = join(home, "calls");
+    const env = {
+      ...process.env, HERDR_APP_HOME: home, HOME: home, TMPDIR: dir,
+      PATH: bin + delimiter + process.env.PATH, LOUPE_TEST_CALLS: log,
+      LOUPE_TEST_RAW_NUL: "0", LOUPE_TEST_STATUS: '{"layout":"Magpie"}',
+      LOUPE_TEST_STATUS_RC: "0", LOUPE_TEST_FAIL_STEP: "", LOUPE_TEST_ROLLBACK_FAIL: "",
+    };
+    const sha256 = (s) => createHash("sha256").update(s).digest("hex");
+
+    // 1) install: sidebar-footer is wrapped in place into loupe-footer-row.
+    writeFileSync(log, "");
+    run("bash", [rootPath("../install.sh")], env, "footer install");
+    const installed = JSON.parse(readFileSync(join(layouts, "Magpie.json"), "utf8"));
+    const row = installed.root.children.find((c) => c.id === "loupe-footer-row");
+    assert.ok(row, "sidebar-footer was wrapped into loupe-footer-row");
+    assert.deepEqual(row.size, { px: 32 });
+    assert.equal(row.children[0].id, "sidebar-footer");
+    assert.deepEqual(row.children[0].size, { weight: 1 }, "the original footer flexes to fill the row");
+    assert.deepEqual(row.children[1], {
+      id: "loupe-trigger", type: "block", size: { px: 78 },
+      content: { mod: "loupe", props: { mode: "trigger" } },
+    });
+    const manifest = JSON.parse(readFileSync(join(home, "data/loupe/install-manifest.json"), "utf8"));
+    assert.deepEqual(manifest.footer.node.size, { px: 32 }, "the manifest kept the pre-install footer size");
+    assert.ok(installed.root.children.some((c) => c.id === "loupe"), "the panel block was still added");
+
+    // 2) idempotent reinstall: identical bytes and ZERO layout reloads.
+    const afterFirst = readFileSync(join(layouts, "Magpie.json"), "utf8");
+    writeFileSync(log, "");
+    run("bash", [rootPath("../install.sh")], env, "footer reinstall");
+    assert.equal(readFileSync(join(layouts, "Magpie.json"), "utf8"), afterFirst, "reinstall rewrites nothing");
+    assert.equal(readFileSync(log, "utf8").trim(), "",
+      "reinstall makes NO layout calls at all - not even a reload probe (the config never changed)");
+
+    // 3) uninstall: byte-for-byte baseline restore (sha256 equal).
+    writeFileSync(log, "");
+    run("bash", [rootPath("../install.sh"), "--uninstall"], env, "footer uninstall");
+    const restored = readFileSync(join(layouts, "Magpie.json"), "utf8");
+    assert.equal(restored, baselineText, "uninstall restores the baseline bytes exactly");
+    assert.equal(sha256(restored), sha256(baselineText), "the restored Magpie.json sha256 matches the pre-install baseline");
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
