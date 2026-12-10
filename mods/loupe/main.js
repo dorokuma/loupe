@@ -49,8 +49,8 @@ function baseName(p) {
   const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
   return i >= 0 ? s.slice(i + 1) : s;
 }
-function isVisibleInLayout(root, modName) {
-  if (!root || typeof root !== "object") return true;
+function isVisibleInLayout(root, modName, fallback = true) {
+  if (!root || typeof root !== "object") return fallback;
   let found = false, visible = false;
   const walk = (node, vis) => {
     if (!node || typeof node !== "object") return;
@@ -64,13 +64,13 @@ function isVisibleInLayout(root, modName) {
     }
   };
   walk(root, true);
-  return found ? visible : true;
+  return found ? visible : fallback;
 }
-function panelVisible() {
+function panelVisible(fallback = true) {
   try {
     if (herdrWindow && herdrWindow()?.visible === false) return false;
-    return isVisibleInLayout(layout?.(), "loupe");
-  } catch (_) { return true; }
+    return isVisibleInLayout(layout?.(), "loupe", fallback);
+  } catch (_) { return fallback; }
 }
 function zoom() {
   try { return Math.max(0.25, Number(settings?.()?.zoom) || 1); } catch (_) { return 1; }
@@ -917,13 +917,22 @@ class TriggerMode {
    * start work on its own. Clicking toggles the right-side gallery.
    */
   render(t) {
+    // Open state: the right-side gallery is currently expanded. The button is
+    // a pure 24px icon inside its 34px slot - same-family grey palette as the
+    // native gear button, never a bright accent.
+    // Unlike panel callers, the trigger only lights up for a known visible panel.
+    const open = panelVisible(false);
     return h_flex().id("lp-trigger-root").w_full().h_full().items_center().justify_center().px(4)
-      .child(div().id("lp-trigger").flex_none().h(24).px(8).rounded(6)
-        .flex().items_center().justify_center().gap(6).text_size(12).text_color(t.foreground)
-        .cursor_pointer().hover((s) => s.bg(t.hover))
+      .border_t(1).border_color(t.border)
+      .child(div().w(1).h(14).bg(t.border).flex_none())
+      .child(div().id("lp-trigger").flex_none().w(24).h(24).rounded(6)
+        .flex().items_center().justify_center()
+        .text_color(t.dim).cursor_pointer()
+        .tooltip("Loupe (Ctrl+Shift+I)")
+        .hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .when(open, (el) => el.bg(t.hover).text_color(t.foreground))
         .on_click((_e, _cx) => run("layout.toggle:loupe"))
-        .child(svg(ICON("loupe")).size(14).text_color(t.accent))
-        .child("Loupe"));
+        .child(svg(ICON("gallery")).size(16)));
   }
 }
 

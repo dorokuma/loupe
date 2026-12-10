@@ -265,7 +265,7 @@
 
   function New-TriggerBlockNode {
     $b = [ordered]@{
-      id = 'loupe-trigger'; type = 'block'; size = [ordered]@{ px = 78 }
+      id = 'loupe-trigger'; type = 'block'; size = [ordered]@{ px = 34 }
       content = [ordered]@{ mod = $ModName; props = [ordered]@{ mode = 'trigger' } }
     }
     return ($b | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
@@ -743,9 +743,9 @@
       # valid. Only nodes in a layout `children` array can be wrapped or maintained,
       # and both shapes must match (footer = block, row = row with children). The
       # manifest records STRUCTURED ownership (rowId/triggerId/wrappedId/
-      # origSize): an idempotent reinstall only re-adds a MISSING trigger and
-      # never rewrites the row's other children, so user edits to the footer or
-      # same-row controls survive every reinstall.
+      # origSize): an idempotent reinstall only re-adds a MISSING trigger or
+      # narrows a legacy 78px own trigger to 34px IN PLACE without rewriting
+      # its other fields or the row's other children.
       $footerRef = Find-ChildNodeInLayout $layout 'sidebar-footer'
       $rowRef = Find-ChildNodeInLayout $layout 'loupe-footer-row'
       $layoutRoot = Get-LayoutRoot $layout
@@ -763,9 +763,36 @@
         if ($owned -or ($null -ne $legacyNode)) {
           $row = $rowRef.Node
           $kids = @($row.children)
+          $triggerId = 'loupe-trigger'
+          # Placeholder test stays case-insensitive: any node whose id equals
+          # the trigger id under -eq counts as an existing trigger, so we NEVER
+          # append a second button beside it.
           $hasTrigger = $false
-          foreach ($k in $kids) { if ($null -ne $k -and $k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and $k.id -eq 'loupe-trigger') { $hasTrigger = $true; break } }
+          foreach ($k in $kids) {
+            if ($k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and
+                ($k.id -is [string]) -and $k.id -eq $triggerId) { $hasTrigger = $true; break }
+          }
+          # Only an EXACT match (ordinal id, ordinal mod 'loupe', legacy size
+          # { px = 78 }) is authorized for in-place migration to 34px.
+          $exactTrig = $null
+          foreach ($k in $kids) {
+            if ($k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and
+                ($k.id -is [string]) -and [string]::Equals($k.id, $triggerId, [StringComparison]::Ordinal)) { $exactTrig = $k; break }
+          }
           if (-not $hasTrigger) { $row.children = @($kids + (New-TriggerBlockNode)) }
+          if ($null -ne $exactTrig) {
+            $kt = $exactTrig
+            if ((Test-HasProp $kt 'content') -and ($kt.content -is [PSCustomObject]) -and (Test-HasProp $kt.content 'mod') -and
+                (Test-HasProp $kt 'size') -and ($kt.size -is [PSCustomObject])) {
+              $m = $kt.content.mod
+              $sizeProps = @($kt.size.PSObject.Properties)
+              if (($m -is [string]) -and [string]::Equals($m, 'loupe', [StringComparison]::Ordinal) -and
+                  $sizeProps.Count -eq 1 -and [string]::Equals($sizeProps[0].Name, 'px', [StringComparison]::Ordinal)) {
+                $px = $sizeProps[0].Value
+                if (($px -is [int] -or $px -is [long]) -and $px -eq 78) { $kt.size.px = 34 }
+              }
+            }
+          }
           if (-not $owned) {
             # Legacy migration: record the proven old ownership as the
             # structured record. The saved node supplies the true pre-wrap
