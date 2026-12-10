@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-10
+
+### Added
+
+- **Minimal native-style S2 gallery trigger button (`mods/loupe/main.js`)**: the persistent sidebar trigger is now a pure 24px icon inside its 34px slot - no text, no accent color. It renders the new monochrome `gallery.svg` frame icon (1.8px uniform stroke, `currentColor`) in the same soft neutral grey as the native gear menu button, with a continuous 1px top border so the footer divider runs unbroken across the bar, an elegant vertically-centered 1px divider next to the gear button, and a `Loupe (Ctrl+Shift+I)` tooltip. Hover and expanded-gallery states use the same restrained grey family (hover tint + foreground icon) instead of a bright blue.
+- **Installers slim the trigger slot to 34px (`install.sh`, `install.ps1`)**: the embedded `loupe-trigger` block is now `{ "px": 34 }`, and reinstalling over a v0.1.2/v0.1.3 install updates the owned trigger node in place to the current spec (a same-id node owned by another mod is never touched).
+
+### Fixed
+
+- **Windows CI layout-gate timeout (`tests/install-layout.test.mjs`)**: relaxed the `spawnSync` timeout for the `powershell.exe` / `pwsh` branch from 60s to 180s, so slow Windows runners that spawn the stub dozens of times no longer trip `ETIMEDOUT`.
+
 ## [0.1.3] - 2026-12-10
 
 ### Fixed

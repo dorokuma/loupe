@@ -265,7 +265,7 @@
 
   function New-TriggerBlockNode {
     $b = [ordered]@{
-      id = 'loupe-trigger'; type = 'block'; size = [ordered]@{ px = 78 }
+      id = 'loupe-trigger'; type = 'block'; size = [ordered]@{ px = 34 }
       content = [ordered]@{ mod = $ModName; props = [ordered]@{ mode = 'trigger' } }
     }
     return ($b | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
@@ -743,9 +743,11 @@
       # valid. Only nodes in a layout `children` array can be wrapped or maintained,
       # and both shapes must match (footer = block, row = row with children). The
       # manifest records STRUCTURED ownership (rowId/triggerId/wrappedId/
-      # origSize): an idempotent reinstall only re-adds a MISSING trigger and
-      # never rewrites the row's other children, so user edits to the footer or
-      # same-row controls survive every reinstall.
+      # origSize): an idempotent reinstall only re-adds a MISSING trigger or
+      # refreshes an OUTDATED own trigger IN PLACE (e.g. the 78px v0.1.2/v0.1.3
+      # block becomes the current 34px spec) and never rewrites the row's other
+      # children, so user edits to the footer or same-row controls survive every
+      # reinstall.
       $footerRef = Find-ChildNodeInLayout $layout 'sidebar-footer'
       $rowRef = Find-ChildNodeInLayout $layout 'loupe-footer-row'
       $layoutRoot = Get-LayoutRoot $layout
@@ -764,8 +766,20 @@
           $row = $rowRef.Node
           $kids = @($row.children)
           $hasTrigger = $false
-          foreach ($k in $kids) { if ($null -ne $k -and $k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and $k.id -eq 'loupe-trigger') { $hasTrigger = $true; break } }
+          $triggerIdx = -1
+          for ($i = 0; $i -lt $kids.Count; $i++) { if ($null -ne $kids[$i] -and $kids[$i] -is [PSCustomObject] -and (Test-HasProp $kids[$i] 'id') -and $kids[$i].id -eq 'loupe-trigger') { $hasTrigger = $true; $triggerIdx = $i; break } }
           if (-not $hasTrigger) { $row.children = @($kids + (New-TriggerBlockNode)) }
+          else {
+            # Upgrade path: a trigger written by an older release keeps its id
+            # but may carry an outdated spec; replace OUR OWN node in place with
+            # the current one. A same-id node that is NOT ours (foreign mod) is
+            # never touched.
+            $kt = $kids[$triggerIdx]
+            if ((Test-HasProp $kt 'content') -and ($null -ne $kt.content) -and ($kt.content -is [PSCustomObject]) -and (Test-HasProp $kt.content 'mod') -and $kt.content.mod -eq $ModName) {
+              $kids[$triggerIdx] = New-TriggerBlockNode
+              $row.children = $kids
+            }
+          }
           if (-not $owned) {
             # Legacy migration: record the proven old ownership as the
             # structured record. The saved node supplies the true pre-wrap

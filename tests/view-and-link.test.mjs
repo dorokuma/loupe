@@ -1709,11 +1709,15 @@ test("main.js WindowMode: leaving the canvas mid-drag ends the drag (no stale-an
   assert.deepEqual([wm.panX, wm.panY], before, "re-entering with left held does not pull the image on the old anchor");
 });
 
-test("main.js: props.mode==='trigger' renders the lp-trigger button and toggles the layout with no scans", async () => {
+test("main.js: props.mode==='trigger' renders the pure-icon 34px gallery trigger and toggles the layout with no scans", async () => {
   const herdr = herdrMock({ checking: () => false, props: () => ({ mode: "trigger" }) });
   const calls = [];
   const ctx = makeContext();
-  const main = (await loadModule("main.js", ctx, { herdr, "fs/promises": fsMock().fs, ...gpui(calls) }, { fresh: true })).namespace;
+  const main = (await loadModule("main.js", ctx, {
+    herdr, "fs/promises": fsMock().fs,
+    "gpui-kit": { View: class {}, div: () => makeEl(calls), svg: (src) => { calls.push(["svg", src]); return makeEl(calls); }, image: () => makeEl(calls) },
+    "gpui-base": { v_flex: () => makeEl(calls), h_flex: () => makeEl(calls), Scrollbar: { vertical: () => makeEl(calls) }, ScrollHandle: { new: () => ({}) } },
+  }, { fresh: true })).namespace;
   let focusGrabs = 0;
   const cx = {
     focus_handle: () => ({ focus() { focusGrabs++; } }), notify() {},
@@ -1727,6 +1731,13 @@ test("main.js: props.mode==='trigger' renders the lp-trigger button and toggles 
   assert.doesNotThrow(() => inst.render());
   const ids = calls.filter(([m]) => m === "id").map(([, v]) => v);
   assert.ok(ids.includes("lp-trigger-root") && ids.includes("lp-trigger"), "the footer wrapper and the trigger button are drawn");
+  assert.ok(!calls.some(([m, v]) => m === "child" && v === "Loupe"), "the button is a pure icon: no Loupe text");
+  assert.ok(calls.some(([m, v]) => m === "svg" && v === "mods/loupe/icons/gallery.svg"), "the gallery.svg frame icon is rendered");
+  assert.ok(calls.some(([m, v]) => m === "border_t" && v === 1) && calls.some(([m, v]) => m === "border_color" && v === "#555"), "a continuous 1px top divider closes the footer seam");
+  assert.ok(calls.some(([m, v]) => m === "w" && v === 1) && calls.some(([m, v]) => m === "h" && v === 14) && calls.some(([m, v]) => m === "bg" && v === "#555"), "the vertical divider is drawn beside the gear button");
+  assert.ok(calls.some(([m, v]) => m === "w" && v === 24) && calls.some(([m, v]) => m === "h" && v === 24), "the button is a 24px icon inside its 34px slot");
+  assert.ok(calls.some(([m, v]) => m === "text_color" && v === "#888"), "the idle state uses the soft neutral grey, not the accent");
+  assert.ok(calls.some(([m, v]) => m === "tooltip" && v === "Loupe (Ctrl+Shift+I)"), "the tooltip names the shortcut");
   const i = calls.findIndex(([m, v]) => m === "id" && v === "lp-trigger");
   const click = calls.slice(i).find(([m]) => m === "on_click")[1];
   assert.equal(typeof click, "function", "the trigger button is wired");

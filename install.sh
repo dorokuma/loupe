@@ -890,7 +890,7 @@ def owned_footer(footer):
             and isinstance(footer.get("triggerId"), str) and bool(footer.get("triggerId")))
 
 def make_trigger_block():
-    return {"id": TRIGGER_ID, "type": "block", "size": {"px": 78},
+    return {"id": TRIGGER_ID, "type": "block", "size": {"px": 34},
             "content": {"mod": ID, "props": {"mode": "trigger"}}}
 
 def footer_child(original):
@@ -992,9 +992,11 @@ if layout:
     # valid. Only nodes in a layout `children` array can be wrapped or maintained,
     # and both shapes must match (footer = block, row = row with children). The
     # manifest records STRUCTURED ownership (rowId/triggerId/wrappedId/
-    # origSize): an idempotent reinstall only re-adds a MISSING trigger and
-    # never rewrites the row's other children, so user edits to the footer or
-    # same-row controls survive every reinstall.
+    # origSize): an idempotent reinstall only re-adds a MISSING trigger or
+    # refreshes an OUTDATED own trigger IN PLACE (e.g. the 78px v0.1.2/v0.1.3
+    # block becomes the current 34px spec) and never rewrites the row's other
+    # children, so user edits to the footer or same-row controls survive every
+    # reinstall.
     footer_ref = find_child_by_id(layout, FOOTER_ID)
     row_ref = find_child_by_id(layout, ROW_ID)
     layout_root = get_layout_root(layout)
@@ -1010,8 +1012,18 @@ if layout:
         # orphan trigger into it.
         if owned or legacy_node is not None:
             kids = row_ref[2]["children"]
-            if not any(isinstance(k, dict) and k.get("id") == TRIGGER_ID for k in kids):
+            idx = next((i for i, k in enumerate(kids)
+                        if isinstance(k, dict) and k.get("id") == TRIGGER_ID), None)
+            if idx is None:
                 kids.append(make_trigger_block())
+            else:
+                # Upgrade path: a trigger written by an older release keeps its
+                # id but may carry an outdated spec; replace OUR OWN node in
+                # place with the current one. A same-id node that is NOT ours
+                # (foreign content.mod) is never touched.
+                k = kids[idx]
+                if isinstance(k.get("content"), dict) and k["content"].get("mod") == ID:
+                    kids[idx] = make_trigger_block()
             if not owned:
                 # Legacy migration: record the proven old ownership as the
                 # structured record. The saved node supplies the true pre-wrap
