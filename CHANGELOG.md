@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
+### Fixed
+
+- **The floating window always closes (`mods/loupe/main.js`)**: an empty window (opened from the command palette or `mod.open`) rendered a bare body with no top bar, no `×`, no `track_focus` and no `Escape` handler, so it could not be dismissed, and its `Refresh` button only raised a toast. Every state now draws the same top bar — drag handle, title, Refresh, `×` — and tracks focus, so `Escape` closes the window whatever it shows.
+- **A running `herdr-app` reloads the layout after install/uninstall (`install.sh`, `install.ps1`)**: writing `layouts/Magpie.json` left the already-loaded tree untouched, so the first `Ctrl+Shift+I` reported `no node "loupe" in the shown layout` and terminal image links stayed plain until the person switched or restarted Herdr. When the transaction changed a config and `herdr-app status` shows `Magpie`, the installers now run `herdr-app do layout.switch {"name":"Magpie"}` — best effort, never fatal, silently skipped when no window is running or another layout is shown.
+
+### Added
+
+- **A self-sufficient floating window (`mods/loupe/main.js`)**: opening it without an item — or pressing its Refresh button — now scans the focused terminal, agent brain directories, the working directory and the temp dir with the same `focused()` / `focusedMachine()` context the panel uses (including a remote Linux machine through `hc read` and remote `find`), caches the newest image and shows it. A `←` / `→` pair, the `ArrowLeft` / `ArrowRight` keys and a `1/8` index page through the whole gallery, so the lightbox no longer needs the side panel.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

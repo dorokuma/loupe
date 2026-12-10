@@ -166,6 +166,33 @@ fi
 
 fail() { echo "install.sh: $*" >&2; exit 1; }
 
+# -------------------------------------------------- reload a running layout --
+# A running herdr-app keeps the layout it loaded: writing layouts/Magpie.json
+# alone leaves the person pressing Ctrl+Shift+I against the OLD tree ("no node
+# loupe in the shown layout", terminal links stay plain) until they switch or
+# restart. Ask the running window to reload Magpie — best effort, never a reason
+# to fail an install: no window, another shown layout, or an older herdr-app all
+# just mean "nothing to do".
+reload_running_layout() {
+  [ -n "${HERDR_APP_BIN:-}" ] || return 0
+  local status_out shown
+  status_out="$("$HERDR_APP_BIN" status 2>&1 || true)"
+  # The status line is "layout: <name>"; trim it, drop optional quotes, and
+  # accept a bare space or "=" separator so a wording change cannot silently
+  # disable the reload.
+  shown="$(printf '%s\n' "$status_out" | sed -n 's/^[[:space:]]*layout[[:space:]:=]*//p' | head -n 1 \
+    | sed -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')"
+  [ -n "$shown" ] || return 0
+  # Only reload when the SHOWN layout is Magpie (boundary-matched, so a layout
+  # named "Magpie-old" never matches).
+  printf '%s' "$shown" | grep -qE '(^|[^A-Za-z0-9_-])Magpie([^A-Za-z0-9_-]|$)' || return 0
+  if "$HERDR_APP_BIN" do layout.switch '{"name":"Magpie"}' >/dev/null 2>&1; then
+    echo "Reloaded the running herdr-app layout (Magpie)."
+  else
+    echo "install.sh: could not reload the running herdr-app layout; switch layouts or restart Herdr if Loupe does not show up." >&2
+  fi
+}
+
 # Handle a finished transaction by its exit status. The caller sets
 # IV_KEEP_STAGE=1 BEFORE starting the transaction, so a SIGINT/SIGTERM that
 # kills the python child mid-flight can never make the EXIT trap reap the stage
@@ -596,7 +623,14 @@ PY
   tx_rc=0
   run_transaction || tx_rc=$?
   tx_status "$tx_rc" "uninstall transaction failed (rolled back or see message above)"
+  # The planner stages these two files exactly when it rewrote them, so this is
+  # the "config really changed" signal that justifies a layout reload.
+  config_updated=0
+  if [ -f "$stage/new/layouts/Magpie.json" ] || [ -f "$stage/new/keys.json" ]; then
+    config_updated=1
+  fi
   rm -rf -- "$stage"
+  if [ "$config_updated" = "1" ]; then reload_running_layout; fi
   echo "Uninstall complete."
 }
 
@@ -835,6 +869,11 @@ PY
   tx_rc=0
   run_transaction || tx_rc=$?
   tx_status "$tx_rc" "install transaction failed (rolled back or see message above)"
+  # Same signal as uninstall: the planner only stages a config it rewrote.
+  config_updated=0
+  if [ -f "$stage/new/layouts/Magpie.json" ] || [ -f "$stage/new/keys.json" ]; then
+    config_updated=1
+  fi
   if [ -s "$stage/missing" ]; then
     echo "warning: herdr-app has not written these files yet:"
     while IFS= read -r rel; do echo "  - $rel"; done < "$stage/missing"
@@ -845,6 +884,10 @@ PY
   else
     rm -rf -- "$stage"
     echo "Install complete: $HERDR_HOME/mods/$MOD_NAME"
+  fi
+  if [ "$config_updated" = "1" ]; then
+    reload_running_layout
+    echo "If the Loupe panel or Ctrl+Shift+I does not show up yet, switch layouts or restart Herdr."
   fi
   echo "Run 'herdr-app check $HERDR_HOME/mods/$MOD_NAME' to verify the installed copy."
 }

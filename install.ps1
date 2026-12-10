@@ -214,6 +214,53 @@
     if ($proc.ExitCode -ne 0) { throw "herdr-app check failed for $ModDir (exit $($proc.ExitCode))" }
   }
 
+  # A running herdr-app keeps the layout it loaded: writing layouts\Magpie.json
+  # alone leaves the person pressing Ctrl+Shift+I against the OLD tree ("no node
+  # loupe in the shown layout", terminal links stay plain) until they switch or
+  # restart. Ask the running window to reload Magpie. Best effort by design: no
+  # window, another shown layout, or an older herdr-app all mean "nothing to do"
+  # and never fail the install.
+  function Update-RunningLayout {
+    if ($null -eq $HerdrAppBin) { return }
+    $out = Join-Path ([IO.Path]::GetTempPath()) ("loupe-status-" + [Guid]::NewGuid().ToString('N') + '.txt')
+    $errFile = "$out.err"
+    try {
+      # Start-Process -Wait -NoNewWindow is the reliable way to run a
+      # GUI-subsystem herdr-app.exe and read its exit code under 5.1.
+      $proc = Start-Process -FilePath $HerdrAppBin -ArgumentList @('status') -Wait -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $errFile
+      if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $out)) { return }
+      $shown = $null
+      foreach ($line in ([IO.File]::ReadAllText($out) -split "`r?`n")) {
+        # "layout: <name>", also accepting a bare space or "=" separator, so a
+        # wording change cannot silently disable the reload.
+        if ($line -match '^\s*layout\b\s*[:=]?\s*(.+?)\s*$') { $shown = $Matches[1]; break }
+      }
+      if ([string]::IsNullOrEmpty($shown)) { return }
+      $shown = $shown.Trim([char[]]@('"', "'"))
+      # Only when the SHOWN layout is Magpie (boundary-matched, so a layout named
+      # "Magpie-old" never matches).
+      if ($shown -notmatch '(^|[^A-Za-z0-9_-])Magpie([^A-Za-z0-9_-]|$)') { return }
+      # PowerShell 5.1 (and 7.x in Legacy argument passing) strips the double
+      # quotes out of a bare JSON argument; escaping them as \" is what the JSON
+      # survives as there, and only there. The PSNativeCommandArgumentPassing
+      # variable does not exist before 7.3, so absence is Legacy too.
+      $argPassVar = Get-Variable -Name PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue
+      $legacy = ($null -eq $argPassVar) -or ($argPassVar.Value -eq 'Legacy')
+      $json = if ($legacy) { '{\"name\":\"Magpie\"}' } else { '{"name":"Magpie"}' }
+      $sw = Start-Process -FilePath $HerdrAppBin -ArgumentList @('do', 'layout.switch', $json) -Wait -NoNewWindow -PassThru
+      if ($sw.ExitCode -eq 0) {
+        Write-Output 'Reloaded the running herdr-app layout (Magpie).'
+      } else {
+        Write-Warning 'could not reload the running herdr-app layout; switch layouts or restart Herdr if Loupe does not show up.'
+      }
+    } catch {
+      Write-Warning "could not reload the running herdr-app layout: $($_.Exception.Message)"
+    } finally {
+      if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
+      if (Test-Path -LiteralPath $errFile) { Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue }
+    }
+  }
+
   $Tmp = $null
   $Stage = $null
   $OldModBackup = $null
@@ -369,6 +416,9 @@
         $manifest = New-EmptyManifest
       }
 
+      # Set when this uninstall really rewrote a config: only then does the
+      # running window need to reload the layout.
+      $configUpdated = $false
       $layout = Read-JsonConfig $LayoutRel $null
       if ($null -ne $layout) {
         $before = $layout | ConvertTo-Json -Depth 40
@@ -392,6 +442,7 @@
         }
         if (($layout | ConvertTo-Json -Depth 40) -ne $before) {
           Write-Utf8NoBom (Join-Path $HerdrHome $LayoutRel) ($layout | ConvertTo-Json -Depth 40)
+          $configUpdated = $true
         }
       }
 
@@ -407,6 +458,7 @@
         }
         if (($keys | ConvertTo-Json -Depth 40) -ne $before) {
           Write-Utf8NoBom (Join-Path $HerdrHome $KeysRel) ($keys | ConvertTo-Json -Depth 40)
+          $configUpdated = $true
         }
       }
 
@@ -414,6 +466,7 @@
         $p = Join-Path $HerdrHome $d
         if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
       }
+      if ($configUpdated) { Update-RunningLayout }
       Write-Output 'Uninstall complete.'
       $global:LASTEXITCODE = 0
       return
@@ -599,6 +652,10 @@
       Write-Output "Mod files installed: $destMod (panel and shortcut pending)"
     } else {
       Write-Output "Install complete: $destMod"
+    }
+    if ($null -ne $newLayoutText -or $null -ne $newKeysText) {
+      Update-RunningLayout
+      Write-Output 'If the Loupe panel or Ctrl+Shift+I does not show up yet, switch layouts or restart Herdr.'
     }
     Write-Output "Run 'herdr-app check $destMod' to verify the installed copy."
   } finally {

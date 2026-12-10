@@ -553,3 +553,101 @@ test("handleLink: budget spent at the boundary → no overlay, no shared write, 
   const note = herdr.calls.find(([c]) => c === "notify");
   assert.ok(note && /budget exhausted/.test(note[1].body), "budget error surfaced as warning");
 });
+
+test("main.js: an empty floating window keeps a closable top bar (drag, Refresh, ×, Escape)", async () => {
+  const herdr = herdrMock({ checking: () => false, props: () => ({ mode: "window", overlay: "ov1" }) });
+  const calls = [];
+  const ctx = makeContext();
+  const main = (await loadModule("main.js", ctx, { herdr, "fs/promises": fsMock().fs, ...gpui(calls) }, { fresh: true })).namespace;
+  // spawn is a no-op here: this test is about the rendered empty state only.
+  const cx = { focus_handle: () => ({}), notify: () => {}, timer: { every() {} }, spawn: () => {}, write_to_clipboard() {} };
+  const inst = new main.default();
+  inst.init({}, cx);
+  assert.equal(inst.windowMode.item, null, "the window really is empty");
+  assert.doesNotThrow(() => inst.render());
+
+  const ids = calls.filter(([m]) => m === "id").map(([, v]) => v);
+  assert.ok(ids.includes("lp-close"), "empty window draws the × close button");
+  assert.ok(ids.includes("lp-refresh"), "empty window draws a top-bar Refresh button");
+  assert.ok(ids.includes("lp-empty-refresh"), "empty body keeps its own Refresh button");
+  assert.ok(calls.some(([m]) => m === "cursor_grab"), "empty top bar is still a drag handle");
+  assert.ok(calls.some(([m]) => m === "track_focus"), "empty window tracks focus so keys reach it");
+  assert.ok(!ids.includes("lp-prev") && !ids.includes("lp-next"), "no paging controls without a gallery");
+
+  const keyHandlers = calls.filter(([m]) => m === "on_key_down").map(([, fn]) => fn);
+  assert.ok(keyHandlers.length >= 1, "empty window registers on_key_down");
+  const stop = { called: false, stop_propagation() { this.called = true; } };
+  keyHandlers[0]({ key: "escape", keystroke: "escape", modifiers: {} }, stop);
+  assert.ok(herdr.calls.some(([c, id]) => c === "closeOverlay" && id === "ov1"), "Escape closes the empty window");
+  assert.equal(stop.called, true, "Escape is consumed by the window");
+});
+
+test("main.js: an empty floating window scans on open, shows the newest image and pages with ← / →", async () => {
+  const store = new Map();
+  const { fs: fsMem } = fsMock(store);
+  const payloadFor = (p) => (p === "/tmp/new.png" ? PNG : PNG_B);
+  let hcReads = 0;
+  const herdr = herdrMock({
+    checking: () => false, props: () => ({ mode: "window", overlay: "ov1" }),
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "/work" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    // Terminal scrollback: the LAST line is the newest image.
+    hc: async () => { hcReads++; return { code: 0, stdout: "/tmp/old.png\n/tmp/new.png\n", stderr: "" }; },
+    exec: async (cmd, args) => {
+      if (cmd === "find") return { code: 0, stdout: "", stderr: "" };
+      if (cmd === "sh" && args[2] === "loupe-alloc") {
+        const p = args[3];
+        if (store.has(p)) return { code: 9, stdout: "", stderr: "" };
+        store.set(p, new Uint8Array(0));
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "rm") { store.delete(args[args.length - 1]); return { code: 0, stdout: "", stderr: "" }; }
+      if (cmd === "sh" && args[2] === "loupe-stat") {
+        const payload = payloadFor(args[3]);
+        return { code: 0, stdout: `1000\t${payload.length}\n`, stderr: "" };
+      }
+      if (cmd === "sh" && args[2] === "loupe-copy") {
+        const payload = payloadFor(args[3]);
+        store.set(args[4], payload);
+        return { code: 0, stdout: `${payload.length}\n`, stderr: "" };
+      }
+      throw new Error("unexpected exec " + cmd);
+    },
+  }, store);
+  const calls = [];
+  const ctx = makeContext();
+  const main = (await loadModule("main.js", ctx, { herdr, "fs/promises": fsMem, ...gpui(calls) }, { fresh: true })).namespace;
+  const taskCx = { notify: () => {}, write_to_clipboard: () => {}, spawn: (fn) => Promise.resolve().then(() => fn(taskCx)) };
+  const cx = { focus_handle: () => ({}), notify: () => {}, timer: { every() {} }, spawn: (fn) => Promise.resolve().then(() => fn(taskCx)), write_to_clipboard() {} };
+  const inst = new main.default();
+  inst.init({}, cx);
+  const wm = inst.windowMode;
+  assert.equal(wm.item, null, "opened empty");
+  const flush = () => new Promise((r) => setImmediate(r));
+  for (let i = 0; i < 40; i++) await flush();
+
+  assert.equal(wm.gallery.length, 2, "the window discovered both recent images");
+  assert.equal(wm.gallery[0].pathOrUrl, "/tmp/new.png", "newest first");
+  assert.equal(wm.index, 0, "the newest entry is selected");
+  assert.ok(wm.item && wm.item.relPath, "the newest image was cached and shown");
+  assert.equal(wm.item.displayPath, "/tmp/new.png");
+  assert.equal(wm.loading, false, "loading cleared once the image landed");
+  assert.equal(hcReads, 1, "the scan read the focused terminal with hc");
+
+  // With a gallery, the top bar grows ← / → and the 1/N index.
+  assert.doesNotThrow(() => inst.render());
+  const ids = calls.filter(([m]) => m === "id").map(([, v]) => v);
+  assert.ok(ids.includes("lp-prev") && ids.includes("lp-next") && ids.includes("lp-page-index"), "paging controls are drawn");
+  assert.ok(calls.some(([m, v]) => m === "child" && v === "1/2"), "the index reads 1/2");
+
+  wm.page(1);
+  for (let i = 0; i < 20; i++) await flush();
+  assert.equal(wm.index, 1);
+  assert.equal(wm.item.displayPath, "/tmp/old.png", "→ moved to the second image");
+
+  const keyHandlers = calls.filter(([m]) => m === "on_key_down").map(([, fn]) => fn);
+  keyHandlers[0]({ key: "right", keystroke: "right", modifiers: {} }, { stop_propagation() {} });
+  for (let i = 0; i < 20; i++) await flush();
+  assert.equal(wm.index, 0, "ArrowRight wraps back to the first image");
+  assert.equal(wm.item.displayPath, "/tmp/new.png");
+});
