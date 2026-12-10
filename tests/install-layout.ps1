@@ -264,24 +264,31 @@ try {
 {"link_handlers":["loupe"],"root":{"id":"custom","type":"container","children":[
   {"id":"loupe-footer-row","type":"row","size":{"px":32},"children":[
     {"id":"sidebar-footer","type":"block","size":{"weight":1},"content":{"mod":"statusbar"}},
-    {"id":"loupe-trigger","type":"block","size":{"px":78},"hidden":true,"content":{"mod":"__OWNER__","props":{"mode":"trigger"}}}
+    {"id":"__TRIGID__","type":"block","size":{"px":__TRIGSIZE__},"hidden":true,"content":{"mod":"__OWNER__","props":{"mode":"trigger"}}}
   ]}
 ]}}
 '@
-  foreach ($owner in @('loupe', 'Loupe')) {
-    $inputLayout = $legacyLayout.Replace('__OWNER__', $owner)
+  $reinstallCases = @(
+    @{ id = 'loupe-trigger'; owner = 'loupe';    px = 78; migrate = $true },
+    @{ id = 'loupe-trigger'; owner = 'Loupe';    px = 78; migrate = $false },
+    @{ id = 'Loupe-Trigger'; owner = 'othermod'; px = 52; migrate = $false }
+  )
+  foreach ($case in $reinstallCases) {
+    $inputLayout = $legacyLayout.Replace('__TRIGID__', $case.id).Replace('__OWNER__', $case.owner).Replace('__TRIGSIZE__', [string]$case.px)
     [IO.File]::WriteAllText($manifestPath, '{"version":3,"mod":"loupe","footer":{"rowId":"loupe-footer-row","triggerId":"loupe-trigger","wrappedId":"sidebar-footer","origSize":{"px":32}}}')
     [IO.File]::WriteAllText($layoutPath, $inputLayout)
     & $engine -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Installer
-    if ($LASTEXITCODE -ne 0) { throw ('trigger reinstall ({0}): install.ps1 exited {1}' -f $owner, $LASTEXITCODE) }
+    if ($LASTEXITCODE -ne 0) { throw ('trigger reinstall ({0}): install.ps1 exited {1}' -f $case.id, $LASTEXITCODE) }
     $layout = [IO.File]::ReadAllText($layoutPath) | ConvertFrom-Json
-    $trigger = $layout.root.children[0].children[1]
+    $rowKids = @($layout.root.children[0].children)
+    if ($rowKids.Count -ne 2) { throw ('trigger reinstall ({0}): row grew to {1} children, expected 2' -f $case.id, $rowKids.Count) }
+    $trigger = $rowKids[1]
     $expected = ($inputLayout | ConvertFrom-Json).root.children[0].children[1]
-    if ($owner -ceq 'loupe') { $expected.size.px = 34 }
+    if ($case.migrate) { $expected.size.px = 34 }
     $actualJson = $trigger | ConvertTo-Json -Depth 10 -Compress
     $expectedJson = $expected | ConvertTo-Json -Depth 10 -Compress
     if ($actualJson -cne $expectedJson) {
-      throw ('trigger reinstall ({0}): expected {1}, got {2}' -f $owner, $expectedJson, $actualJson)
+      throw ('trigger reinstall ({0}): expected {1}, got {2}' -f $case.id, $expectedJson, $actualJson)
     }
   }
   Write-Output ('install-layout fixture passed on ' + $engine)

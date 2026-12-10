@@ -763,18 +763,25 @@
         if ($owned -or ($null -ne $legacyNode)) {
           $row = $rowRef.Node
           $kids = @($row.children)
-          $triggerIdx = -1
-          for ($i = 0; $i -lt $kids.Count; $i++) {
-            $kid = $kids[$i]
-            if ($kid -is [PSCustomObject] -and (Test-HasProp $kid 'id') -and
-                ($kid.id -is [string]) -and [string]::Equals($kid.id, 'loupe-trigger', [StringComparison]::Ordinal)) {
-              $triggerIdx = $i
-              break
-            }
+          $triggerId = 'loupe-trigger'
+          # Placeholder test stays case-insensitive: any node whose id equals
+          # the trigger id under -eq counts as an existing trigger, so we NEVER
+          # append a second button beside it.
+          $hasTrigger = $false
+          foreach ($k in $kids) {
+            if ($k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and
+                ($k.id -is [string]) -and $k.id -eq $triggerId) { $hasTrigger = $true; break }
           }
-          if ($triggerIdx -lt 0) { $row.children = @($kids + (New-TriggerBlockNode)) }
-          else {
-            $kt = $kids[$triggerIdx]
+          # Only an EXACT match (ordinal id, ordinal mod 'loupe', legacy size
+          # { px = 78 }) is authorized for in-place migration to 34px.
+          $exactTrig = $null
+          foreach ($k in $kids) {
+            if ($k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and
+                ($k.id -is [string]) -and [string]::Equals($k.id, $triggerId, [StringComparison]::Ordinal)) { $exactTrig = $k; break }
+          }
+          if (-not $hasTrigger) { $row.children = @($kids + (New-TriggerBlockNode)) }
+          if ($null -ne $exactTrig) {
+            $kt = $exactTrig
             if ((Test-HasProp $kt 'content') -and ($kt.content -is [PSCustomObject]) -and (Test-HasProp $kt.content 'mod') -and
                 (Test-HasProp $kt 'size') -and ($kt.size -is [PSCustomObject])) {
               $m = $kt.content.mod
