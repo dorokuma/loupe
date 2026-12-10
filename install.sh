@@ -175,17 +175,16 @@ fail() { echo "install.sh: $*" >&2; exit 1; }
 # just mean "nothing to do".
 reload_running_layout() {
   [ -n "${HERDR_APP_BIN:-}" ] || return 0
-  local status_out shown
-  status_out="$("$HERDR_APP_BIN" status 2>&1 || true)"
-  # The status line is "layout: <name>"; trim it, drop optional quotes, and
-  # accept a bare space or "=" separator so a wording change cannot silently
-  # disable the reload.
-  shown="$(printf '%s\n' "$status_out" | sed -n 's/^[[:space:]]*layout[[:space:]:=]*//p' | head -n 1 \
-    | sed -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')"
-  [ -n "$shown" ] || return 0
-  # Only reload when the SHOWN layout is Magpie (boundary-matched, so a layout
-  # named "Magpie-old" never matches).
-  printf '%s' "$shown" | grep -qE '(^|[^A-Za-z0-9_-])Magpie([^A-Za-z0-9_-]|$)' || return 0
+  # Capture stdout ONLY (stderr never mixes into the JSON) and keep the real
+  # exit code: a failing status means there is nothing to reload.
+  local status_out
+  status_out="$("$HERDR_APP_BIN" status 2>/dev/null)" || return 0
+  # Real JSON ("layout": "Magpie") is parsed strictly: no window, non-JSON,
+  # or any layout that is not EXACTLY "Magpie" (e.g. "My Magpie") all return
+  # silently; never a fuzzy word-boundary match.
+  if ! printf '%s' "$status_out" | python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); sys.exit(0 if isinstance(d, dict) and d.get("layout") == "Magpie" else 1)' >/dev/null 2>&1; then
+    return 0
+  fi
   if "$HERDR_APP_BIN" do layout.switch '{"name":"Magpie"}' >/dev/null 2>&1; then
     echo "Reloaded the running herdr-app layout (Magpie)."
   else

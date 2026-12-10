@@ -651,3 +651,287 @@ test("main.js: an empty floating window scans on open, shows the newest image an
   assert.equal(wm.index, 0, "ArrowRight wraps back to the first image");
   assert.equal(wm.item.displayPath, "/tmp/new.png");
 });
+
+// ---------------------------------------------------------------------------
+// WindowMode refresh, paging, and toolbar regressions.
+// ---------------------------------------------------------------------------
+
+const WINDOW_A = { kind: "file", pathOrUrl: "/tmp/a.png", machine: null, source: "terminal" };
+const WINDOW_B = { ...WINDOW_A, pathOrUrl: "/tmp/b.png" };
+const WINDOW_NOW = 1_700_000_000_000;
+const windowFocus = () => ({ space: "s1", terminal: "t1", cwd: "/work" });
+const stdout = (s = "") => ({ code: 0, stdout: s, stderr: "" });
+const flushWindow = () => new Promise((resolve) => setImmediate(resolve));
+
+function shownItem(entry = WINDOW_A) {
+  // Same fields as a cache result passed by the panel/link, not a discovery entry.
+  return { displayPath: entry.pathOrUrl, machine: entry.machine, relPath: "data/loupe/a.png", width: 3, height: 5, bytes: PNG.length };
+}
+
+function windowExec(store, find = () => "") {
+  return execWithPng(store, PNG, { custom(cmd, args) {
+    if (cmd === "find") return stdout(find(args[0]));
+    if (cmd === "sh" && args[1] === 'printf "%s" "$HOME"') return stdout("/remote-home");
+    throw new Error("unexpected exec " + cmd);
+  } });
+}
+
+async function makeWindowMode(herdr, store, { now = () => WINDOW_NOW, calls = [] } = {}) {
+  const ctx = makeContext({ Date: { now } });
+  const mocks = { herdr, "fs/promises": fsMock(store).fs, ...gpui(calls) };
+  const main = (await loadModule("main.js", ctx, mocks, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = {
+    focus_handle: () => ({ focus() {} }), notify() {}, write_to_clipboard() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  return { inst, wm: inst.windowMode, tasks };
+}
+
+const windowWarnings = (herdr) => herdr.calls.filter(([c, n]) => c === "notify" && n.level === "warning").map(([, n]) => [n.title, n.body]);
+
+test("main.js WindowMode: user pages to B during a refresh - the refresh does not discard B", async (t) => {
+  for (const [order, pageBeforeScan, copyBeforeScan] of [
+    ["refresh finishes before B", false, false],
+    ["B finishes before refresh", false, true],
+    ["refresh starts with B already loading", true, false],
+  ]) {
+    await t.test(order, async () => {
+      const store = new Map();
+      const scan = Promise.withResolvers();
+      const copy = Promise.withResolvers();
+      const a = shownItem(); // Opening a cached image does not schedule an auto-scan.
+      const exec = windowExec(store);
+      let scanStarted = false, copyStarted = false;
+      const herdr = herdrMock({
+        props: () => ({ mode: "window", overlay: "ov1", item: a }),
+        focused: windowFocus,
+        hc: async () => {
+          scanStarted = true;
+          await scan.promise;
+          // hc supplies oldest-to-newest lines; discovery produces [B, A].
+          return stdout("/tmp/a.png\n/tmp/b.png\n");
+        },
+        exec: async (cmd, args, opts) => {
+          if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_B.pathOrUrl) {
+            copyStarted = true;
+            await copy.promise;
+          }
+          return exec(cmd, args, opts);
+        },
+      }, store);
+      const { wm, tasks } = await makeWindowMode(herdr, store);
+      wm.gallery = [WINDOW_A, WINDOW_B];
+      wm.index = 0;
+      assert.equal(tasks.length, 0, "no initialization scan can race the test");
+      if (pageBeforeScan) {
+        wm.page(1);
+        await flushWindow();
+        assert.ok(copyStarted && wm.loading);
+      }
+      wm.refresh();
+      const scanTask = tasks.at(-1);
+      if (!pageBeforeScan) {
+        await flushWindow();
+        assert.ok(scanStarted && wm.scanning, "refresh started before user paging");
+        wm.page(1);
+      }
+      const copyTask = tasks[pageBeforeScan ? 0 : 1];
+      await flushWindow();
+      assert.ok(scanStarted && wm.scanning && copyStarted && wm.loading);
+      assert.equal(wm.index, 1);
+      assert.equal(wm.item, a, "the canvas still shows A while B loads");
+      const loadSeq = wm.loadSeq;
+
+      if (copyBeforeScan) {
+        copy.resolve();
+        await copyTask;
+        assert.equal(wm.item.displayPath, WINDOW_B.pathOrUrl);
+        assert.equal(wm.scanning, true);
+      }
+      scan.resolve();
+      await scanTask;
+      const afterScan = [wm.index, wm.loadSeq, wm.loading, wm.item.displayPath];
+      copy.resolve();
+      await Promise.all(tasks);
+      assert.deepEqual(Array.from(wm.gallery, (entry) => entry.pathOrUrl), [WINDOW_B.pathOrUrl, WINDOW_A.pathOrUrl]);
+      assert.equal(afterScan[1], loadSeq, "refresh did not start a replacement load");
+      assert.deepEqual(afterScan, [0, loadSeq, !copyBeforeScan, copyBeforeScan ? WINDOW_B.pathOrUrl : WINDOW_A.pathOrUrl]);
+      assert.equal(wm.gallery[wm.index]?.pathOrUrl, WINDOW_B.pathOrUrl);
+      assert.equal(wm.item.displayPath, WINDOW_B.pathOrUrl, "the user's B landed on the canvas");
+      assert.equal(wm.loading, false);
+    });
+  }
+});
+
+test("main.js WindowMode: empty scan result withdraws in-flight loads (late image never backfills)", async () => {
+  const store = new Map();
+  const scan = Promise.withResolvers();
+  const copy = Promise.withResolvers();
+  const exec = windowExec(store);
+  let copyStarted = false;
+  const herdr = herdrMock({
+    props: () => ({ mode: "window", overlay: "ov1" }),
+    focused: windowFocus,
+    hc: async () => scan.promise,
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh" && args[2] === "loupe-copy") {
+        copyStarted = true;
+        await copy.promise;
+      }
+      return exec(cmd, args, opts);
+    },
+  }, store);
+  const { wm, tasks } = await makeWindowMode(herdr, store);
+  await flushWindow();
+  assert.ok(wm.scanning, "the empty window's auto-scan is held at hc");
+  wm.gallery = [WINDOW_A];
+  wm.select(0);
+  await flushWindow();
+  assert.ok(copyStarted && wm.loading, "A's actual cache transfer is also held");
+  scan.resolve(stdout());
+  await tasks[1]; // The scan, spawned by the window's bootstrap task.
+  const empty = [wm.gallery.length, wm.index, wm.loading];
+  copy.resolve();
+  await Promise.all(tasks);
+  assert.equal(wm.item, null, "the late load did not backfill into the emptied window");
+  assert.deepEqual(empty, [0, -1, false], "the scan reset the gallery, index and pending load before the copy returned");
+});
+
+test("main.js WindowMode: refresh keeps the shown image by machine+path identity (remote focus, non-first index)", async () => {
+  const store = new Map();
+  const brain = "/mock-home/.gemini/antigravity-cli/brain";
+  const same = brain + "/run/same.png";
+  const remote = "vps/t7";
+  const shown = shownItem({ pathOrUrl: same, machine: remote });
+  const herdr = herdrMock({
+    home: () => "/mock-home",
+    props: () => ({ mode: "window", overlay: "ov1", item: shown }),
+    focused: windowFocus, spaces: () => [{ id: "s1", machine: remote }],
+    hc: async () => stdout(same + "\n"),
+    // The newer LOCAL file with the same path must be ranked ahead of the
+    // focused REMOTE terminal entry, not mistaken for the shown cached item.
+    exec: windowExec(store, (dir) => dir === brain ? "1700000001\t" + PNG.length + "\t" + same + "\n" : ""),
+  }, store);
+  const { wm, tasks } = await makeWindowMode(herdr, store);
+  wm.refresh();
+  await tasks[0];
+  await Promise.all(tasks);
+  assert.deepEqual(Array.from(wm.gallery, ({ machine, pathOrUrl }) => [machine, pathOrUrl]), [[null, same], [remote, same]]);
+  assert.equal(wm.index, 1, "refresh retained the non-first entry from the correct machine");
+  assert.equal(wm.item, shown);
+});
+
+test("main.js WindowMode: paging to a failing image warns and rolls back (including the deadline)", async (t) => {
+  await t.test("B is missing after refresh reorders the gallery", async () => {
+    const store = new Map();
+    const scan = Promise.withResolvers();
+    let missing = Promise.withResolvers();
+    const exec = windowExec(store);
+    let reads = 0, probedB = false;
+    const herdr = herdrMock({
+      props: () => ({ mode: "window", overlay: "ov1" }), focused: windowFocus,
+      hc: async () => ++reads === 1 ? stdout("/tmp/c.png\n/tmp/b.png\n/tmp/a.png\n") : scan.promise,
+      exec: async (cmd, args, opts) => {
+        if (cmd === "sh" && args[2] === "loupe-stat" && args[3] === WINDOW_B.pathOrUrl) {
+          probedB = true;
+          return missing.promise;
+        }
+        return exec(cmd, args, opts);
+      },
+    }, store);
+    const { wm, tasks } = await makeWindowMode(herdr, store);
+    await flushWindow();
+    assert.equal(wm.index, 0);
+    assert.equal(wm.item?.displayPath, WINDOW_A.pathOrUrl, "A's real cache copy is shown before paging");
+    assert.equal(wm.gallery[1]?.pathOrUrl, WINDOW_B.pathOrUrl);
+    wm.refresh();
+    const scanTask = tasks.at(-1);
+    wm.page(1);
+    await flushWindow();
+    assert.ok(wm.loading && probedB, "B is awaiting its file probe");
+    assert.equal(wm.index, 1);
+    scan.resolve(stdout("/tmp/a.png\n/tmp/c.png\n/tmp/b.png\n"));
+    await scanTask;
+    assert.equal(wm.gallery[2]?.pathOrUrl, WINDOW_A.pathOrUrl, "the refreshed gallery moved A to index 2");
+    missing.resolve({ code: 2, stdout: "", stderr: "no such file or directory" });
+    await Promise.all(tasks);
+    assert.equal(wm.gallery[wm.index]?.pathOrUrl, WINDOW_A.pathOrUrl, "failed page uses A's index in the latest gallery");
+    assert.equal(wm.item.displayPath, WINDOW_A.pathOrUrl);
+    assert.equal(wm.targetKey, wm.itemIdentity(wm.item), "the next refresh will also target A");
+    assert.deepEqual(windowWarnings(herdr), [["Loupe", "local image not found or unreadable"]]);
+    assert.equal(wm.loading, false);
+
+    // An unresolved B probe does not block the user from paging back to A.
+    missing = Promise.withResolvers();
+    probedB = false;
+    wm.page(1);
+    await flushWindow();
+    assert.ok(wm.loading && probedB);
+    assert.equal(wm.index, 0);
+    wm.page(-1);
+    assert.equal(wm.index, 2);
+    missing.resolve({ code: 2, stdout: "", stderr: "no such file or directory" });
+    await Promise.all(tasks);
+    assert.equal(wm.item.displayPath, WINDOW_A.pathOrUrl);
+    assert.equal(windowWarnings(herdr).length, 1, "a superseded failure does not warn");
+  });
+
+  await t.test("B reaches the view at the deadline", async () => {
+    const store = new Map();
+    let now = WINDOW_NOW;
+    const a = shownItem();
+    const herdr = herdrMock({ props: () => ({ mode: "window", overlay: "ov1", item: a }), exec: windowExec(store) }, store);
+    const write = herdr.writeTextFile;
+    // The real cache transaction publishes B, then the deadline expires
+    // before the result reaches WindowMode. No real timer or sleep is needed.
+    herdr.writeTextFile = async (...args) => { await write(...args); now += 25_000; };
+    const { wm, tasks } = await makeWindowMode(herdr, store, { now: () => now });
+    wm.gallery = [WINDOW_A, WINDOW_B];
+    wm.index = 0;
+    wm.page(1);
+    await tasks[0];
+    const index = JSON.parse(store.get(herdr.appHome() + "/data/loupe/index.json"));
+    assert.equal(index.entries[0].original, WINDOW_B.pathOrUrl, "B was published before the view rejected the late result");
+    assert.equal(windowWarnings(herdr).length, 1, "a result arriving at the deadline must warn");
+    assert.equal(windowWarnings(herdr)[0][0], "Loupe");
+    assert.match(windowWarnings(herdr)[0][1], /timed out/i);
+    assert.equal(wm.item, a);
+    assert.equal(wm.index, 0);
+    assert.equal(wm.targetKey, wm.itemIdentity(a));
+    assert.equal(wm.loading, false);
+  });
+});
+
+test("main.js WindowMode: narrow (420px) top bar keeps paging + Refresh + x and folds 1:1/copy", async () => {
+  const herdr = herdrMock({ props: () => ({ mode: "window", overlay: "ov1", item: shownItem() }) });
+  const calls = [];
+  const { inst, wm } = await makeWindowMode(herdr, new Map(), { calls });
+  wm.gallery = [WINDOW_A, WINDOW_B];
+  wm.index = 0;
+  wm.winWidth = 420;
+  inst.render();
+  const ids = () => calls.filter(([m]) => m === "id").map(([, v]) => v);
+  const primary = ["lp-prev", "lp-page-index", "lp-next", "lp-refresh", "lp-minus", "lp-fit", "lp-close"];
+  const secondary = ["lp-one", "lp-plus", "lp-copy"];
+  assert.deepEqual(ids().filter((id) => id !== "lp-window-root"), primary, "paging, refresh, and close survive the narrow fold");
+  assert.ok(!calls.some(([m, v]) => (m === "w" && v === 44) || (m === "child" && v === "3x5")), "both metadata and the zoom readout fold too");
+  const titleEnd = calls.findIndex(([m, v]) => m === "child" && v === "a.png");
+  const title = calls.slice(calls.slice(0, titleEnd).findLastIndex(([m]) => m === "child") + 1, titleEnd);
+  assert.ok(title.some(([m]) => m === "flex_1") && title.some(([m, v]) => m === "min_w" && v === 0) && title.some(([m]) => m === "overflow_hidden"), "the title, not the key controls, can collapse");
+  for (const id of ["lp-prev", "lp-next", "lp-refresh", "lp-close"]) {
+    const button = calls.slice(calls.findIndex(([m, v]) => m === "id" && v === id));
+    const click = button.slice(0, button.findIndex(([m]) => m === "child")).find(([m]) => m === "on_click")?.[1];
+    assert.equal(typeof click, "function", id + " is wired");
+    if (id === "lp-close") click({}, {});
+  }
+  assert.deepEqual(herdr.calls.filter(([c]) => c === "closeOverlay"), [["closeOverlay", "ov1"]]);
+
+  calls.length = 0;
+  wm.winWidth = 900;
+  inst.render();
+  assert.ok([...primary, ...secondary].every((id) => ids().includes(id)), "wide bar restores the secondary controls");
+  assert.ok(calls.some(([m, v]) => m === "w" && v === 44) && calls.some(([m, v]) => m === "child" && v === "3x5"));
+});

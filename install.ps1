@@ -228,26 +228,22 @@
       # Start-Process -Wait -NoNewWindow is the reliable way to run a
       # GUI-subsystem herdr-app.exe and read its exit code under 5.1.
       $proc = Start-Process -FilePath $HerdrAppBin -ArgumentList @('status') -Wait -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $errFile
+      # A non-zero status (no window, older herdr-app) means nothing to reload;
+      # stderr is redirected away so the JSON stays clean.
       if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $out)) { return }
-      $shown = $null
-      foreach ($line in ([IO.File]::ReadAllText($out) -split "`r?`n")) {
-        # "layout: <name>", also accepting a bare space or "=" separator, so a
-        # wording change cannot silently disable the reload.
-        if ($line -match '^\s*layout\b\s*[:=]?\s*(.+?)\s*$') { $shown = $Matches[1]; break }
-      }
-      if ([string]::IsNullOrEmpty($shown)) { return }
-      $shown = $shown.Trim([char[]]@('"', "'"))
-      # Only when the SHOWN layout is Magpie (boundary-matched, so a layout named
-      # "Magpie-old" never matches).
-      if ($shown -notmatch '(^|[^A-Za-z0-9_-])Magpie([^A-Za-z0-9_-]|$)') { return }
-      # PowerShell 5.1 (and 7.x in Legacy argument passing) strips the double
-      # quotes out of a bare JSON argument; escaping them as \" is what the JSON
-      # survives as there, and only there. The PSNativeCommandArgumentPassing
-      # variable does not exist before 7.3, so absence is Legacy too.
-      $argPassVar = Get-Variable -Name PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue
-      $legacy = ($null -eq $argPassVar) -or ($argPassVar.Value -eq 'Legacy')
-      $json = if ($legacy) { '{\"name\":\"Magpie\"}' } else { '{"name":"Magpie"}' }
-      $sw = Start-Process -FilePath $HerdrAppBin -ArgumentList @('do', 'layout.switch', $json) -Wait -NoNewWindow -PassThru
+      # Real JSON ("layout": "Magpie") parsed strictly: no window, non-JSON, or
+      # any layout that is not EXACTLY "Magpie" (case-sensitive, e.g. "My Magpie")
+      # all return silently; never a fuzzy line match.
+      $status = $null
+      try { $status = [IO.File]::ReadAllText($out) | ConvertFrom-Json } catch { return }
+      if ($null -eq $status -or -not (Test-HasProp $status 'layout')) { return }
+      $shown = $status.layout
+      if ($shown -isnot [string] -or $shown -cne 'Magpie') { return }
+      # Start-Process -ArgumentList joins the array into a command line and is
+      # NOT controlled by $PSNativeCommandArgumentPassing. Windows command-line
+      # escaping (\" keeps the quotes through both 5.1's and 7.3+ native argv)
+      # means the child always receives the valid JSON {"name":"Magpie"}.
+      $sw = Start-Process -FilePath $HerdrAppBin -ArgumentList @('do', 'layout.switch', '{\"name\":\"Magpie\"}') -Wait -NoNewWindow -PassThru
       if ($sw.ExitCode -eq 0) {
         Write-Output 'Reloaded the running herdr-app layout (Magpie).'
       } else {
