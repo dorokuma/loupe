@@ -1,20 +1,9 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
-  <img src="assets/hero-light.svg" width="100%" alt="Loupe: native image preview window and recent-output gallery for Herdr" />
-</picture>
+<img src="assets/hero-dark.svg#gh-dark-mode-only" width="100%" alt="Loupe: native image preview window and recent-output gallery for Herdr" />
+<img src="assets/hero-light.svg#gh-light-mode-only" width="100%" alt="Loupe: native image preview window and recent-output gallery for Herdr" />
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-  <img src="assets/logo-light.svg" width="56" height="56" alt="Loupe logo" />
-</picture>
-
-# Loupe
-
-**Native image preview window and recent-image gallery mod for [Herdr](https://herdr.dev).**
+<br />
 
 [![Latest Release](https://img.shields.io/github/v/release/dorokuma/loupe?style=flat-square&labelColor=18181b&color=e8a94c)](https://github.com/dorokuma/loupe/releases)
 [![Herdr Mod](https://img.shields.io/badge/herdr-mod-5e95d7?style=flat-square&labelColor=18181b)](https://herdr.dev)

@@ -1,18 +1,7 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
-  <img src="assets/hero-light.svg" width="100%" alt="Loupe：Herdr 原生图片预览与近期画廊插件" />
-</picture>
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.svg">
-  <img src="assets/logo-light.svg" width="56" height="56" alt="Loupe 标志" />
-</picture>
-
-# Loupe
+<img src="assets/hero-dark.svg#gh-dark-mode-only" width="100%" alt="Loupe：Herdr 原生图片预览与近期画廊插件" />
+<img src="assets/hero-light.svg#gh-light-mode-only" width="100%" alt="Loupe：Herdr 原生图片预览与近期画廊插件" />
 
 **面向 [Herdr](https://herdr.dev) 的原生图片悬浮预览与近期画廊插件。**
 
