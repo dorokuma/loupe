@@ -333,6 +333,26 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     run("bash", [rootPath("../install.sh"), "--uninstall"], env5, "conflict uninstall");
     assert.equal(readFileSync(join(layouts5, "Magpie.json"), "utf8"), baseline5Text,
       "uninstall restores the conflict baseline byte-for-byte with no orphan trigger");
+
+    // The same conflict can be the real root itself, bare or wrapped.
+    const conflictRoot = {
+      id: "loupe-footer-row", type: "row", size: { px: 32 },
+      children: [baseline5.root.children[1]],
+    };
+    for (const [shape, input] of [["bare", conflictRoot], ["wrapped", { root: conflictRoot }]]) {
+      const conflictHome = mkHome("home-root-conflict-" + shape);
+      const path = join(conflictHome, "layouts", "Magpie.json");
+      writeFileSync(path, JSON.stringify(input));
+      writeFileSync(join(conflictHome, "calls"), "");
+      run("bash", [rootPath("../install.sh")], makeEnv(conflictHome), shape + " root conflict install");
+      const output = JSON.parse(readFileSync(path, "utf8"));
+      const root = output.root ?? output;
+      const count = [root, ...root.children].filter((c) => c.id === "loupe-footer-row").length;
+      assert.equal(count, 1, shape + " root conflict: no duplicate loupe-footer-row");
+      assert.deepEqual(root.children, conflictRoot.children, shape + " root conflict: the footer is not wrapped");
+      const conflictManifest = JSON.parse(readFileSync(join(conflictHome, "data/loupe/install-manifest.json"), "utf8"));
+      assert.equal(conflictManifest.footer, null, shape + " root conflict: no footer ownership");
+    }
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }

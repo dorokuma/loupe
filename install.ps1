@@ -199,6 +199,18 @@
   }
 
   # ---- persistent Loupe trigger (sidebar-footer embedding) ----
+  function Get-LayoutRoot($Obj) {
+    if ($Obj -is [PSCustomObject]) {
+      if ((Test-HasProp $Obj 'children') -and ($null -ne $Obj.children) -and ($Obj.children -is [System.Collections.IList])) {
+        return $Obj
+      }
+      if ((Test-HasProp $Obj 'root') -and ($Obj.root -is [PSCustomObject]) -and (Test-HasProp $Obj.root 'children') -and ($null -ne $Obj.root.children) -and ($Obj.root.children -is [System.Collections.IList])) {
+        return $Obj.root
+      }
+    }
+    return $null
+  }
+
   # Locate the first node with the given id inside the REAL layout tree: start
   # ONLY from a supported layout root - the top-level object itself when it
   # carries a `children` array, else its `root` wrapper - and recurse ONLY
@@ -207,14 +219,7 @@
   # such as a `content.props.children` list can never be mistaken for a real
   # layout node. Returns [PSCustomObject]@{ Children = <the children array>; Index; Node } or $null.
   function Find-ChildNodeInLayout($Obj, $NodeId) {
-    $root = $null
-    if ($Obj -is [PSCustomObject]) {
-      if ((Test-HasProp $Obj 'children') -and ($null -ne $Obj.children) -and ($Obj.children -is [System.Collections.IList])) {
-        $root = $Obj
-      } elseif ((Test-HasProp $Obj 'root') -and ($Obj.root -is [PSCustomObject]) -and (Test-HasProp $Obj.root 'children') -and ($null -ne $Obj.root.children) -and ($Obj.root.children -is [System.Collections.IList])) {
-        $root = $Obj.root
-      }
-    }
+    $root = Get-LayoutRoot $Obj
     if ($null -eq $root) { return $null }
     $stack = New-Object System.Collections.Stack
     $stack.Push($root)
@@ -735,14 +740,16 @@
       $manifest.blocks = $managed
       # ---- persistent Loupe trigger: wrap sidebar-footer into a 32px row ----
       # Done BEFORE the panel-block insert so the recorded block index stays
-      # valid. Only nodes found directly in a layout `children` array count and
-      # both shapes must match (footer = block, row = row with children). The
+      # valid. Only nodes in a layout `children` array can be wrapped or maintained,
+      # and both shapes must match (footer = block, row = row with children). The
       # manifest records STRUCTURED ownership (rowId/triggerId/wrappedId/
       # origSize): an idempotent reinstall only re-adds a MISSING trigger and
       # never rewrites the row's other children, so user edits to the footer or
       # same-row controls survive every reinstall.
       $footerRef = Find-ChildNodeInLayout $layout 'sidebar-footer'
       $rowRef = Find-ChildNodeInLayout $layout 'loupe-footer-row'
+      $layoutRoot = Get-LayoutRoot $layout
+      $rootIsRowId = (Test-HasProp $layoutRoot 'id') -and ($layoutRoot.id -is [string]) -and ($layoutRoot.id -ceq 'loupe-footer-row')
       $oldFooter = Get-Prop $old 'footer' $null
       $owned = Test-FooterOwnership $oldFooter
       $legacyNode = Get-Prop $oldFooter 'node' $null
@@ -777,11 +784,9 @@
             }
           }
         }
-      } elseif ($null -eq $rowRef -and $null -ne $footerRef -and (Test-BlockShape $footerRef.Node)) {
-        # First wrap ONLY when NO node named loupe-footer-row exists at all:
-        # an existing same-name node of another shape (or ours without
-        # ownership proof) means wrapping would create a DUPLICATE id, so the
-        # footer is left alone and no ownership is registered.
+      } elseif ($null -eq $rowRef -and (-not $rootIsRowId) -and $null -ne $footerRef -and (Test-BlockShape $footerRef.Node)) {
+        # First wrap only when the id is free both at the real root and
+        # among its descendants.
         $nodeToWrap = $footerRef.Node
         $origSize = if (Test-HasProp $nodeToWrap 'size') { Clone-Node $nodeToWrap.size } else { $null }
         $manifest['footer'] = [ordered]@{

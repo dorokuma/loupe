@@ -844,6 +844,14 @@ FOOTER_ID = "sidebar-footer"
 ROW_ID = "loupe-footer-row"
 TRIGGER_ID = "loupe-trigger"
 
+def get_layout_root(obj):
+    if isinstance(obj, dict):
+        if isinstance(obj.get("children"), list):
+            return obj
+        if isinstance(obj.get("root"), dict) and isinstance(obj["root"].get("children"), list):
+            return obj["root"]
+    return None
+
 def find_child_by_id(obj, node_id):
     """First node with the given id inside the REAL layout tree: start ONLY
     from a supported layout root - the top-level object itself when it carries
@@ -852,12 +860,7 @@ def find_child_by_id(obj, node_id):
     options, ...) and unrelated lists are NEVER traversed, so mod custom data
     such as a `content.props.children` list can never be mistaken for a real
     layout node. Returns (children_list, index, node) or None."""
-    root = None
-    if isinstance(obj, dict):
-        if isinstance(obj.get("children"), list):
-            root = obj
-        elif isinstance(obj.get("root"), dict) and isinstance(obj["root"].get("children"), list):
-            root = obj["root"]
+    root = get_layout_root(obj)
     if root is None:
         return None
     found = [None]
@@ -986,14 +989,16 @@ if layout:
     manifest["blocks"] = managed
     # ---- persistent Loupe trigger: wrap sidebar-footer into a 32px row ----
     # Done BEFORE the panel-block insert so the recorded block index stays
-    # valid. Only nodes found directly in a layout `children` array count and
-    # both shapes must match (footer = block, row = row with children). The
+    # valid. Only nodes in a layout `children` array can be wrapped or maintained,
+    # and both shapes must match (footer = block, row = row with children). The
     # manifest records STRUCTURED ownership (rowId/triggerId/wrappedId/
     # origSize): an idempotent reinstall only re-adds a MISSING trigger and
     # never rewrites the row's other children, so user edits to the footer or
     # same-row controls survive every reinstall.
     footer_ref = find_child_by_id(layout, FOOTER_ID)
     row_ref = find_child_by_id(layout, ROW_ID)
+    layout_root = get_layout_root(layout)
+    root_is_row_id = layout_root is not None and layout_root.get("id") == ROW_ID
     raw_footer = old.get("footer") if isinstance(old.get("footer"), dict) else {}
     owned = owned_footer(raw_footer)
     legacy_node = raw_footer.get("node") if isinstance(raw_footer.get("node"), dict) else None
@@ -1019,11 +1024,10 @@ if layout:
                         "rowId": ROW_ID, "triggerId": TRIGGER_ID, "wrappedId": FOOTER_ID,
                         "origSize": json.loads(json.dumps(size_src["size"])) if "size" in size_src else None,
                     }
-    elif row_ref is None and footer_ref is not None and footer_ref[2].get("type") == "block":
-        # First wrap ONLY when NO node named loupe-footer-row exists at all:
-        # an existing same-name node of another shape (or ours without
-        # ownership proof) means wrapping would create a DUPLICATE id, so the
-        # footer is left alone and no ownership is registered.
+    elif (row_ref is None and not root_is_row_id
+          and footer_ref is not None and footer_ref[2].get("type") == "block"):
+        # First wrap only when the id is free both at the real root and
+        # among its descendants.
         node = footer_ref[2]
         manifest["footer"] = {
             "rowId": ROW_ID, "triggerId": TRIGGER_ID, "wrappedId": FOOTER_ID,
