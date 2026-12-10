@@ -1019,7 +1019,11 @@ if layout:
                         "rowId": ROW_ID, "triggerId": TRIGGER_ID, "wrappedId": FOOTER_ID,
                         "origSize": json.loads(json.dumps(size_src["size"])) if "size" in size_src else None,
                     }
-    elif footer_ref is not None and footer_ref[2].get("type") == "block":
+    elif row_ref is None and footer_ref is not None and footer_ref[2].get("type") == "block":
+        # First wrap ONLY when NO node named loupe-footer-row exists at all:
+        # an existing same-name node of another shape (or ours without
+        # ownership proof) means wrapping would create a DUPLICATE id, so the
+        # footer is left alone and no ownership is registered.
         node = footer_ref[2]
         manifest["footer"] = {
             "rowId": ROW_ID, "triggerId": TRIGGER_ID, "wrappedId": FOOTER_ID,

@@ -626,9 +626,10 @@
             # The row is untouched ONLY in the exact shape the installer wrote:
             # id/type/size/children and nothing else, size px 32.
             $rowNames = @($row.PSObject.Properties.Name)
-            $rowPristine = ($rowNames.Count -eq 4)
-              -and (@($rowNames | Where-Object { $_ -notin @('id', 'type', 'size', 'children') }).Count -eq 0)
-              -and (Test-HasProp $row 'size') -and (Test-DeepEqual $row.size ([PSCustomObject]@{ px = 32 }))
+            $rowPristine = (($rowNames.Count -eq 4) -and
+              (@($rowNames | Where-Object { $_ -notin @('id', 'type', 'size', 'children') }).Count -eq 0) -and
+              (Test-HasProp $row 'size') -and
+              (Test-DeepEqual $row.size ([PSCustomObject]@{ px = 32 })))
             # The wrapped footer still flexes at the weight-1 size we set.
             $childPristine = ($null -ne $only -and $only -is [PSCustomObject] -and (Test-HasProp $only 'id') -and $only.id -eq $wrappedId
               -and (Test-HasProp $only 'size') -and (Test-DeepEqual $only.size ([PSCustomObject]@{ weight = 1 })))
@@ -776,7 +777,11 @@
             }
           }
         }
-      } elseif ($null -ne $footerRef -and (Test-BlockShape $footerRef.Node)) {
+      } elseif ($null -eq $rowRef -and $null -ne $footerRef -and (Test-BlockShape $footerRef.Node)) {
+        # First wrap ONLY when NO node named loupe-footer-row exists at all:
+        # an existing same-name node of another shape (or ours without
+        # ownership proof) means wrapping would create a DUPLICATE id, so the
+        # footer is left alone and no ownership is registered.
         $nodeToWrap = $footerRef.Node
         $origSize = if (Test-HasProp $nodeToWrap 'size') { Clone-Node $nodeToWrap.size } else { $null }
         $manifest['footer'] = [ordered]@{

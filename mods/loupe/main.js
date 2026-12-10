@@ -1000,8 +1000,12 @@ export default class Loupe extends View {
   notePanelHidden() {
     // Invalidate the SAME generation openSelected() reads (PanelMode.openSeq),
     // not a field on the host: otherwise a request that lands after the panel
-    // hid - or after it hid and showed again - would still pop.
-    if (this.panelWasVisible !== false) { this.panelWasVisible = false; this.panelMode?.invalidateOpen?.(); }
+    // hid - or after it hid and showed again - would still pop. EVERY hidden
+    // detection invalidates unconditionally: gating on panelWasVisible would
+    // miss a hide that happens before any visible timer tick re-registers the
+    // panel (hide -> show -> slow open -> hide again before the next tick).
+    this.panelWasVisible = false;
+    this.panelMode?.invalidateOpen?.();
   }
   cxWriteToClipboard(text) { try { this.cxRef?.write_to_clipboard?.(text); } catch (_) { /* unavailable */ } }
   /** @returns {boolean} true only if cx.spawn actually scheduled the task. */

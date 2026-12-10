@@ -1553,7 +1553,8 @@ test("main.js PanelMode: a hidden gallery behind the visible trigger is invisibl
   const store = new Map();
   const exec = execWithPng(store);
   const copyA = Promise.withResolvers();
-  let aStarted = false, findCalls = 0;
+  const copyB = Promise.withResolvers();
+  let aStarted = false, bStarted = false, findCalls = 0;
   const row = (panel) => ({ id: "sheet", type: "container", children: [
     { id: "sidebar-footer-row", type: "row", children: [
       { id: "sidebar-footer", type: "block", content: { mod: "statusbar" } },
@@ -1574,6 +1575,10 @@ test("main.js PanelMode: a hidden gallery behind the visible trigger is invisibl
       if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_A.pathOrUrl) {
         aStarted = true;
         await copyA.promise;
+      }
+      if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_B.pathOrUrl) {
+        bStarted = true;
+        await copyB.promise;
       }
       return exec(cmd, args, opts);
     },
@@ -1617,6 +1622,25 @@ test("main.js PanelMode: a hidden gallery behind the visible trigger is invisibl
   for (let i = 0; i < 20; i++) await flushWindow();
   assert.equal(herdr.calls.filter(([m]) => m === "openOverlay").length, 0,
     "the in-flight open never pops, even after the panel hid and showed again");
+
+  // SECOND hide cycle with NO visible timer tick in between: re-show the
+  // panel, start slow request B, then hide AGAIN before any visible tick can
+  // re-register the tracker. The second hidden detection must still
+  // invalidate B - a boolean only refreshed by visible ticks must not gate
+  // the invalidation.
+  inst.panelMode.selected = 1;
+  inst.panelMode.openSelected();
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.ok(bStarted, "B's transfer is in flight");
+
+  panelLayout = row(hidden); // hide again BEFORE the next visible tick
+  timerCb(cx);
+  panelLayout = row(shown);  // re-show: B lands while the panel is visible
+
+  copyB.resolve();
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(herdr.calls.filter(([m]) => m === "openOverlay").length, 0,
+    "the second hide cycle also intercepts B - no late window after two hide/show rounds");
 });
 
 test("main.js: Shift chords and held repeats never open or close; bare keys still do", async () => {

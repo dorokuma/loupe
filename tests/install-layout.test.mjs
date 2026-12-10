@@ -298,6 +298,41 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     assert.deepEqual(rowAfter4.children.map((c) => c.id), ["sidebar-footer"], "only loupe-trigger was removed");
     assert.ok(!JSON.stringify(afterUn4).includes("loupe-trigger"), "no trigger survives anywhere");
     assert.ok(!afterUn4.root.children.some((c) => c.id === "loupe"), "the panel block was removed");
+
+    // 7) conflicting same-name node: the layout ALREADY contains a user-owned
+    // "loupe-footer-row" that is not a row shape (a plain block) BEFORE the
+    // real sidebar-footer. Install must NOT wrap anything and must NOT create
+    // a duplicate id: the footer wrapping is skipped entirely and no footer
+    // ownership is registered; uninstall stays clean with no orphan trigger.
+    const home5 = mkHome("home-conflict");
+    const layouts5 = join(home5, "layouts");
+    const baseline5 = {
+      root: {
+        id: "sheet", type: "container",
+        children: [
+          { id: "loupe-footer-row", type: "block", size: { px: 24 }, content: { mod: "userstuff" } },
+          { id: "sidebar-footer", type: "block", size: { px: 32 }, content: { mod: "statusbar" } },
+        ],
+      },
+    };
+    const baseline5Text = JSON.stringify(baseline5, null, 2) + "\n";
+    writeFileSync(join(layouts5, "Magpie.json"), baseline5Text);
+    writeFileSync(join(home5, "keys.json"), '{\n  "global": {}\n}\n');
+    const env5 = makeEnv(home5);
+    writeFileSync(join(home5, "calls"), "");
+    run("bash", [rootPath("../install.sh")], env5, "conflict install");
+    const installed5 = JSON.parse(readFileSync(join(layouts5, "Magpie.json"), "utf8"));
+    const sameName5 = installed5.root.children.filter((c) => c.id === "loupe-footer-row");
+    assert.equal(sameName5.length, 1, "no duplicate loupe-footer-row is created next to the user's node");
+    assert.deepEqual(sameName5[0], baseline5.root.children[0], "the user's block node is untouched");
+    assert.ok(installed5.root.children.some((c) => c.id === "loupe"), "the panel block was still added");
+    const manifest5 = JSON.parse(readFileSync(join(home5, "data/loupe/install-manifest.json"), "utf8"));
+    assert.equal(manifest5.footer, null,
+      "no footer ownership is registered for a conflicting same-name node");
+    writeFileSync(join(home5, "calls"), "");
+    run("bash", [rootPath("../install.sh"), "--uninstall"], env5, "conflict uninstall");
+    assert.equal(readFileSync(join(layouts5, "Magpie.json"), "utf8"), baseline5Text,
+      "uninstall restores the conflict baseline byte-for-byte with no orphan trigger");
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }
