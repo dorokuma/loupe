@@ -11,7 +11,7 @@ case "$1" in
   check) exit 0 ;;
   status)
     printf 'status\n' >> "$LOUPE_TEST_CALLS"
-    printf 'noise on stderr\n' >&2
+    printf 'LOUPE_STDERR_SENTINEL\n' >&2
     if [ "$LOUPE_TEST_RAW_NUL" = 1 ]; then
       printf '{"layout":"Magpie"}\0'
     else
@@ -55,6 +55,11 @@ function run(cmd, args, env, label) {
   const result = spawnSync(cmd, args, { env, encoding: "utf8", timeout: 60_000 });
   assert.ifError(result.error);
   assert.equal(result.status, 0, label + "\n" + result.stdout + result.stderr);
+  // The installer must NEVER leak the stub's stderr sentinel on EITHER stream.
+  assert.ok(!result.stdout.includes("LOUPE_STDERR_SENTINEL"),
+    label + ": installer stdout leaked the stderr sentinel\n" + result.stdout);
+  assert.ok(!result.stderr.includes("LOUPE_STDERR_SENTINEL"),
+    label + ": installer stderr leaked the stderr sentinel\n" + result.stderr);
 }
 
 test("installer layout reload requires successful status and a strict, exact Magpie object", () => {

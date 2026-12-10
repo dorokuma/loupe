@@ -555,12 +555,21 @@ test("handleLink: budget spent at the boundary → no overlay, no shared write, 
 });
 
 test("main.js: an empty floating window keeps a closable top bar (drag, Refresh, ×, Escape)", async () => {
-  const herdr = herdrMock({ checking: () => false, props: () => ({ mode: "window", overlay: "ov1" }) });
+  // hc returns NO images, so a click on Refresh really runs a scan that finds
+  // nothing - the assertion below proves the button starts a scan, not a toast.
+  const herdr = herdrMock({
+    checking: () => false, props: () => ({ mode: "window", overlay: "ov1" }),
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "/work" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    hc: async (...a) => { herdr.calls.push(["hc", ...a]); return { code: 0, stdout: "", stderr: "" }; },
+  });
   const calls = [];
   const ctx = makeContext();
   const main = (await loadModule("main.js", ctx, { herdr, "fs/promises": fsMock().fs, ...gpui(calls) }, { fresh: true })).namespace;
-  // spawn is a no-op here: this test is about the rendered empty state only.
-  const cx = { focus_handle: () => ({}), notify: () => {}, timer: { every() {} }, spawn: () => {}, write_to_clipboard() {} };
+  // spawn runs the spawned task so the Refresh click can actually complete.
+  const tasks = [];
+  const cx = { focus_handle: () => ({}), notify: () => {}, timer: { every() {} },
+    spawn: (fn) => { tasks.push(Promise.resolve().then(() => fn(cx))); }, write_to_clipboard() {} };
   const inst = new main.default();
   inst.init({}, cx);
   assert.equal(inst.windowMode.item, null, "the window really is empty");
@@ -580,6 +589,21 @@ test("main.js: an empty floating window keeps a closable top bar (drag, Refresh,
   keyHandlers[0]({ key: "escape", keystroke: "escape", modifiers: {} }, stop);
   assert.ok(herdr.calls.some(([c, id]) => c === "closeOverlay" && id === "ov1"), "Escape closes the empty window");
   assert.equal(stop.called, true, "Escape is consumed by the window");
+
+  // The empty-body Refresh button must ACTUALLY start a scan (no toast fallback).
+  const refreshId = calls.findIndex(([m, v]) => m === "id" && v === "lp-empty-refresh");
+  assert.notEqual(refreshId, -1, "the empty-body Refresh button is drawn");
+  const clickRefresh = calls.slice(refreshId).find(([m]) => m === "on_click")[1];
+  assert.equal(typeof clickRefresh, "function", "the empty-body Refresh button is wired");
+  while (tasks.length) { await Promise.all(tasks.splice(0)); } // bootstrap scan fully done
+  assert.equal(inst.windowMode.scanning, false, "precondition: no scan is in flight");
+  herdr.calls.length = 0;
+  clickRefresh({}, cx);
+  assert.equal(inst.windowMode.scanning, true, "clicking Refresh really starts a scan");
+  assert.ok(!herdr.calls.some(([c]) => c === "notify"), "no toast: a real scan runs instead");
+  await Promise.all(tasks);
+  assert.ok(herdr.calls.some(([c]) => c === "hc"), "the click drove an actual hc scan");
+  assert.equal(inst.windowMode.gallery.length, 0, "the empty scan result leaves the gallery empty");
 });
 
 test("main.js: an empty floating window scans on open, shows the newest image and pages with ← / →", async () => {
@@ -687,7 +711,7 @@ async function makeWindowMode(herdr, store, { now = () => WINDOW_NOW, calls = []
   };
   const inst = new main.default();
   inst.init({}, cx);
-  return { inst, wm: inst.windowMode, tasks };
+  return { inst, wm: inst.windowMode, tasks, cx };
 }
 
 const windowWarnings = (herdr) => herdr.calls.filter(([c, n]) => c === "notify" && n.level === "warning").map(([, n]) => [n.title, n.body]);
@@ -848,10 +872,12 @@ test("main.js WindowMode: empty scan keeps the shown image; a late load never ov
 test("main.js WindowMode: refresh re-verifies a same-path overwrite of different length and keeps the zoom", async () => {
   const store = new Map();
   const calls = [];
-  // Complete PNGs: a black 3x5 (88 bytes) and a white 4x4 (94 bytes), so the
-  // overwrite changes the byte length like a real generator rewrite does.
+  // Complete, fully decodable PNGs (valid IHDR/IDAT/IEND + CRC32, verified
+  // with an independent decoder): a black 3x5 (88 bytes) and a white 4x4
+  // (72 bytes), so the overwrite changes the byte length like a real
+  // generator rewrite does.
   const first = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAMAAAAFCAAAAAClGgl+AAAAH0lEQVR4AQEUAOv/AAAAAAAAAAAAAAAAAAAAAAAAAAAAFAABDyMxogAAAABJRU5ErkJggg==", "base64"));
-  const replacement = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAAAAACMmsGiAAAAH0lEQVR4AQEUAOv/AP////8A/////wD/////AP////+fdA/x5x+XQQAAAD//wAA//8AAAD//wAA//8==", "base64"));
+  const replacement = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAD0lEQVR4nGP4jwQYiOMAANuQL9FuRbCyAAAAAElFTkSuQmCC", "base64"));
   assert.ok(replacement.length !== first.length, "the overwrite must change the byte length");
   let payload = first;
   const exec = windowExec(store);
@@ -949,6 +975,49 @@ test("main.js WindowMode: refresh keeps the shown image by machine+path identity
   assert.equal(wm.item.machine, remote, "the canvas kept the correct machine's cached image");
 });
 
+test("main.js WindowMode: Windows drive identity folds backslashes (C:/a.png matches C:\\a.png), zoom preserved", async () => {
+  // Terminal links carry forward slashes (C:/dir/a.png); a directory scan on
+  // the same machine reports backslashes (C:\dir\a.png). The identity must
+  // match them so a refresh keeps the shown image and its manual zoom, with no
+  // select(0) reset and no image swap.
+  const store = new Map();
+  const win = "C:\\dir\\a.png";
+  const exec = windowExec(store);
+  const herdr = herdrMock({
+    props: () => ({ mode: "window", overlay: "ov1", item: shownItem({ pathOrUrl: "C:/dir/a.png" }) }),
+    focused: windowFocus, spaces: () => [{ id: "s1", machine: null }],
+    hc: async () => stdout(win + "\n"),
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh" && args[3] === win) {
+        if (args[2] === "loupe-stat") return stdout("1700000000\t" + PNG.length + "\n");
+        if (args[2] === "loupe-copy") { store.set(args[4], PNG); return stdout(PNG.length + "\n"); }
+      }
+      if (cmd === "sh" && args[3] === "C:/dir/a.png") {
+        if (args[2] === "loupe-stat") return stdout("1700000000\t" + PNG.length + "\n");
+        if (args[2] === "loupe-copy") { store.set(args[4], PNG); return stdout(PNG.length + "\n"); }
+      }
+      return exec(cmd, args, opts);
+    },
+  }, store);
+  const { wm, tasks } = await makeWindowMode(herdr, store);
+  wm.gallery = [{ kind: "file", pathOrUrl: win, machine: null, source: "terminal" }];
+  wm.index = 0;
+  wm.zoomBy(1.25); // engage manual zoom from fit
+  const zoomBefore = [wm.mode, wm.scale];
+  assert.equal(wm.mode, "manual", "precondition: manual zoom engaged");
+  wm.refresh();
+  await tasks[0]; // refresh re-verification load for the matched entry
+  await Promise.all(tasks);
+  assert.equal(wm.index, 0, "the backslash scan entry matched the forward-slash canvas item");
+  assert.equal(wm.item.displayPath, "C:/dir/a.png",
+    "the SAME image stayed on the canvas (identity matched across separators, no swap, no select(0) reset)");
+  assert.deepEqual([wm.item.width, wm.item.height], [3, 5], "still the 3x5 image, not a different file");
+  assert.equal(wm.targetKey, wm.itemIdentity(wm.item));
+  assert.deepEqual([wm.mode, wm.scale], zoomBefore, "the manual zoom is preserved (no fit reset)");
+  assert.equal(wm.targetKey, wm.itemIdentity({ machine: null, displayPath: "C:/dir/a.png" }),
+    "the identity key itself is folded to forward slashes on both sides");
+});
+
 test("main.js WindowMode: paging to a failing image warns and rolls back (including the deadline)", async (t) => {
   await t.test("B is missing after refresh reorders the gallery", async () => {
     const store = new Map();
@@ -1030,33 +1099,67 @@ test("main.js WindowMode: paging to a failing image warns and rolls back (includ
   });
 });
 
-test("main.js WindowMode: narrow (420px) top bar keeps paging + Refresh + x and folds 1:1/copy", async () => {
-  const herdr = herdrMock({ props: () => ({ mode: "window", overlay: "ov1", item: shownItem() }) });
+test("main.js WindowMode: narrow (420px) top bar keeps EVERY control and folds only metadata", async () => {
+  const store = new Map();
+  const herdr = herdrMock({
+    props: () => ({ mode: "window", overlay: "ov1", item: shownItem() }),
+    focused: windowFocus, spaces: () => [{ id: "s1", machine: null }],
+    hc: async () => stdout("/tmp/a.png\n/tmp/b.png\n"),
+    exec: windowExec(store),
+  }, store);
   const calls = [];
-  const { inst, wm } = await makeWindowMode(herdr, new Map(), { calls });
+  const { inst, wm, tasks, cx } = await makeWindowMode(herdr, store, { calls });
   wm.gallery = [WINDOW_A, WINDOW_B];
   wm.index = 0;
   wm.winWidth = 420;
   inst.render();
   const ids = () => calls.filter(([m]) => m === "id").map(([, v]) => v);
-  const primary = ["lp-prev", "lp-page-index", "lp-next", "lp-refresh", "lp-minus", "lp-fit", "lp-close"];
-  const secondary = ["lp-one", "lp-plus", "lp-copy"];
-  assert.deepEqual(ids().filter((id) => id !== "lp-window-root"), primary, "paging, refresh, and close survive the narrow fold");
+  // No function is ever removed at 420px: only secondary INFORMATION folds.
+  const allControls = ["lp-prev", "lp-page-index", "lp-next", "lp-refresh", "lp-minus", "lp-fit", "lp-one", "lp-plus", "lp-copy", "lp-close"];
+  assert.deepEqual(ids().filter((id) => id !== "lp-window-root"), allControls, "every control survives the narrow fold");
   assert.ok(!calls.some(([m, v]) => (m === "w" && v === 44) || (m === "child" && v === "3x5")), "both metadata and the zoom readout fold too");
   const titleEnd = calls.findIndex(([m, v]) => m === "child" && v === "a.png");
   const title = calls.slice(calls.slice(0, titleEnd).findLastIndex(([m]) => m === "child") + 1, titleEnd);
   assert.ok(title.some(([m]) => m === "flex_1") && title.some(([m, v]) => m === "min_w" && v === 0) && title.some(([m]) => m === "overflow_hidden"), "the title, not the key controls, can collapse");
-  for (const id of ["lp-prev", "lp-next", "lp-refresh", "lp-close"]) {
+  // Every narrow button is actually WIRED and triggers when clicked.
+  const clickOf = (id) => {
     const button = calls.slice(calls.findIndex(([m, v]) => m === "id" && v === id));
-    const click = button.slice(0, button.findIndex(([m]) => m === "child")).find(([m]) => m === "on_click")?.[1];
-    assert.equal(typeof click, "function", id + " is wired");
-    if (id === "lp-close") click({}, {});
+    return button.slice(0, button.findIndex(([m]) => m === "child")).find(([m]) => m === "on_click")?.[1];
+  };
+  for (const id of allControls) {
+    if (id === "lp-page-index") continue; // not a button
+    assert.equal(typeof clickOf(id), "function", id + " is wired");
   }
+  const copySeen = [];
+  cx.write_to_clipboard = (text) => copySeen.push(text);
+  clickOf("lp-plus")({}, {});
+  assert.deepEqual([wm.mode, wm.scale], ["manual", 1.25], "+ engages manual zoom from fit");
+  clickOf("lp-one")({}, {});
+  assert.deepEqual([wm.mode, wm.scale], ["manual", 1], "1:1 pins scale to 1");
+  clickOf("lp-minus")({}, {});
+  assert.ok(Math.abs(wm.scale - 0.8) < 1e-9, "- zooms out");
+  clickOf("lp-fit")({}, {});
+  assert.equal(wm.mode, "fit", "Fit returns to fit mode");
+  clickOf("lp-copy")({}, {});
+  assert.deepEqual(copySeen, [WINDOW_A.pathOrUrl], "copy path puts the shown path on the clipboard");
+  clickOf("lp-next")({}, {});
+  await flushWindow();
+  assert.equal(wm.index, 1, "the next button pages");
+  await Promise.all(tasks); // let B's load land so prev can re-select A
+  clickOf("lp-prev")({}, {});
+  await flushWindow();
+  assert.equal(wm.index, 0, "the prev button pages back");
+  clickOf("lp-refresh")({}, {});
+  assert.ok(wm.scanning, "the top-bar Refresh actually starts a scan");
+  while (tasks.length || wm.loading) { await Promise.all(tasks.splice(0)); }
+  assert.equal(wm.scanning, false, "the scan completed");
+  assert.equal(wm.loading, false, "the re-verified image load completed");
+  clickOf("lp-close")({}, {});
   assert.deepEqual(herdr.calls.filter(([c]) => c === "closeOverlay"), [["closeOverlay", "ov1"]]);
 
   calls.length = 0;
   wm.winWidth = 900;
   inst.render();
-  assert.ok([...primary, ...secondary].every((id) => ids().includes(id)), "wide bar restores the secondary controls");
-  assert.ok(calls.some(([m, v]) => m === "w" && v === 44) && calls.some(([m, v]) => m === "child" && v === "3x5"));
+  assert.ok(allControls.every((id) => ids().includes(id)), "wide bar keeps every control");
+  assert.ok(calls.some(([m, v]) => m === "w" && v === 44) && calls.some(([m, v]) => m === "child" && v === "3x5"), "wide bar restores the folded metadata");
 });

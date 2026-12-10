@@ -455,6 +455,22 @@ except Exception as e:
     sys.exit(1)
 print("transaction complete: %d step(s)" % len(plan["publish"]))
 PY
+  # The transaction records WHICH config files it actually published. The
+  # planner only stages a file it rewrote, but a byte-identical live config is
+  # skipped at publish time (no journal step), so the staged file alone is NOT
+  # proof the config changed - two concurrent installs with the same plan would
+  # both believe the config was modified and fire a redundant layout.switch.
+  # The journal is the authority: a writeFile step reached phase "written".
+  CONFIG_WRITTEN=0
+  if [ -f "$stage/journal.json" ]; then
+    if python3 - "$stage/journal.json" <<'JEND'
+import json, sys
+j = json.load(open(sys.argv[1], encoding="utf-8"))
+sys.exit(0 if any(s.get("rel") in ("layouts/Magpie.json", "keys.json")
+                  and s.get("phase") == "written" for s in j) else 1)
+JEND
+    then CONFIG_WRITTEN=1; fi
+  fi
 }
 
 # --------------------------------------------------------------- uninstall --
@@ -624,14 +640,11 @@ PY
   tx_rc=0
   run_transaction || tx_rc=$?
   tx_status "$tx_rc" "uninstall transaction failed (rolled back or see message above)"
-  # The planner stages these two files exactly when it rewrote them, so this is
-  # the "config really changed" signal that justifies a layout reload.
-  config_updated=0
-  if [ -f "$stage/new/layouts/Magpie.json" ] || [ -f "$stage/new/keys.json" ]; then
-    config_updated=1
-  fi
+  # run_transaction set CONFIG_WRITTEN from the journal: a config file really
+  # reached the live tree, which is the signal that justifies a layout reload.
+  # A staged-but-byte-identical (unpublished) config does NOT trigger one.
   rm -rf -- "$stage"
-  if [ "$config_updated" = "1" ]; then reload_running_layout; fi
+  if [ "$CONFIG_WRITTEN" = "1" ]; then reload_running_layout; fi
   echo "Uninstall complete."
 }
 
@@ -870,11 +883,8 @@ PY
   tx_rc=0
   run_transaction || tx_rc=$?
   tx_status "$tx_rc" "install transaction failed (rolled back or see message above)"
-  # Same signal as uninstall: the planner only stages a config it rewrote.
-  config_updated=0
-  if [ -f "$stage/new/layouts/Magpie.json" ] || [ -f "$stage/new/keys.json" ]; then
-    config_updated=1
-  fi
+  # Same signal as uninstall: run_transaction set CONFIG_WRITTEN from the
+  # journal - only a config that was ACTUALLY published counts.
   if [ -s "$stage/missing" ]; then
     echo "warning: herdr-app has not written these files yet:"
     while IFS= read -r rel; do echo "  - $rel"; done < "$stage/missing"
@@ -886,7 +896,7 @@ PY
     rm -rf -- "$stage"
     echo "Install complete: $HERDR_HOME/mods/$MOD_NAME"
   fi
-  if [ "$config_updated" = "1" ]; then
+  if [ "$CONFIG_WRITTEN" = "1" ]; then
     reload_running_layout
     echo "If the Loupe panel or Ctrl+Shift+I does not show up yet, switch layouts or restart Herdr."
   fi

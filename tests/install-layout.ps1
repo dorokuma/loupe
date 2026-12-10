@@ -51,8 +51,8 @@ public static class HerdrAppStub
         {
             switch (c)
             {
-                case '"': sb.Append("\\""); break;
-                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append('\\'); sb.Append('"'); break;
+                case '\\': sb.Append('\\'); sb.Append('\\'); break;
                 case '\n': sb.Append("\\n"); break;
                 case '\r': sb.Append("\\r"); break;
                 case '\t': sb.Append("\\t"); break;
@@ -120,10 +120,21 @@ try {
       if (Test-Path -LiteralPath $doLog) { Remove-Item -LiteralPath $doLog -Force }
       $installArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $Installer)
       if ($action -eq 'uninstall') { $installArgs += '-Uninstall' }
-      $out = & $engine @installArgs
+      $outFile = Join-Path $root ('out-' + $case.name + '-' + $action + '.txt')
+      $errFile = Join-Path $root ('err-' + $case.name + '-' + $action + '.txt')
+      $ErrorActionPreference = 'Continue' # 5.1 raises NativeCommandError on redirected native stderr; the exit code below is the real signal.
+      $out = & $engine @installArgs > $outFile 2> $errFile
+      $ErrorActionPreference = 'Stop'
+      $errText = [IO.File]::ReadAllText($errFile)
       if ($LASTEXITCODE -ne 0) { throw ('{0}/{1}: install.ps1 exited {2}' -f $case.name, $action, $LASTEXITCODE) }
-      if ((@($out) -join "`n").Contains('LOUPE_STDERR_SENTINEL')) {
+      # Capture BOTH streams separately: the stub's stderr sentinel must never
+      # leak onto either the installer's stdout or its stderr.
+      $outText = [IO.File]::ReadAllText($outFile)
+      if ($outText.Contains('LOUPE_STDERR_SENTINEL')) {
         throw ('{0}/{1}: installer stdout leaked the stderr sentinel' -f $case.name, $action)
+      }
+      if ($errText.Contains('LOUPE_STDERR_SENTINEL')) {
+        throw ('{0}/{1}: installer stderr leaked the stderr sentinel' -f $case.name, $action)
       }
 
       $statusCount = 0

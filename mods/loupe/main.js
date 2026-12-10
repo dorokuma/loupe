@@ -181,10 +181,16 @@ class WindowMode {
 
   /** Identity of a gallery entry: machine + path, so the same path on a
    *  different machine never collides. Matches discovery entries (pathOrUrl)
-   *  and cached items (displayPath, machine). */
+   *  and cached items (displayPath, machine). On this machine only, Windows
+   *  drive paths are folded to forward slashes: a terminal link carries
+   *  `C:/foo/bar.png` while a directory scan reports `C:\foo\bar.png`, and
+   *  the raw strings would never match. Only the identity key is folded -
+   *  cache keys, signed URLs and remote paths stay untouched. */
   itemIdentity(it) {
     if (!it) return null;
-    return `${it.machine ?? ""}\u0000${it.displayPath || it.pathOrUrl || ""}`;
+    const raw = it.displayPath || it.pathOrUrl || "";
+    const p = !it.machine && /^[A-Za-z]:[\\/]/.test(raw) ? raw.replace(/\\/g, "/") : raw;
+    return `${it.machine ?? ""}\u0000${p}`;
   }
 
   /** Keep the displayed image aligned with the latest gallery on failure. */
@@ -334,11 +340,12 @@ class WindowMode {
    */
   topBar(t) {
     const canPage = this.gallery.length > 1;
-    // Narrow-window guard: a 420px-wide window must never push the × out. When
-    // the window is narrow (below 520 logical px at the current zoom) fold the
-    // secondary controls (1:1, copy, zoom readout) and keep paging + Refresh +
-    // × on the right. The measured width (winWidth) is used once reported;
-    // otherwise the overlay is opened at >= 420px, so assume the worst case.
+    // Narrow-window guard: a 420px-wide window must never push the × out, but
+    // no FUNCTION is ever removed - narrow only folds secondary INFORMATION
+    // (size readout, zoom % readout). Every control (×, Refresh, -, +, Fit,
+    // 1:1, copy, paging) stays reachable at any width; the title shrinks first
+    // so the fixed buttons always fit. The measured width (winWidth) is used
+    // once reported; otherwise assume the worst case (overlay opens >= 420px).
     const narrow = (this.winWidth > 0 ? this.winWidth / zoom() : 420) < 520;
     const bar = h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
       .border_b(1).border_color(t.border)
@@ -361,14 +368,14 @@ class WindowMode {
     bar.child(iconButton("lp-refresh", "refresh", "", (cx) => this.refresh(cx), t));
     if (this.item) {
       bar.child(barButton(t, "lp-minus", "-", () => this.zoomBy(1 / 1.25)))
-        .child(barButton(t, "lp-fit", "Fit", () => this.setFit()));
+        .child(barButton(t, "lp-fit", "Fit", () => this.setFit()))
+        .child(barButton(t, "lp-one", "1:1", () => this.setOneToOne()))
+        .child(barButton(t, "lp-plus", "+", () => this.zoomBy(1.25)))
+        .child(div().w(1).h(16).bg(t.border).flex_none())
+        .child(iconButton("lp-copy", "copy", "", () => this.copyPath(), t));
       if (!narrow) {
-        bar.child(barButton(t, "lp-one", "1:1", () => this.setOneToOne()))
-          .child(barButton(t, "lp-plus", "+", () => this.zoomBy(1.25)))
-          .child(div().w(1).h(16).bg(t.border).flex_none())
-          .child(iconButton("lp-copy", "copy", "", () => this.copyPath(), t))
-          .child(div().text_size(11).text_color(t.dim).w(44).flex_none()
-            .child(this.mode === "fit" ? "Fit" : `${Math.round(this.scale * 100)}%`));
+        bar.child(div().text_size(11).text_color(t.dim).w(44).flex_none()
+          .child(this.mode === "fit" ? "Fit" : `${Math.round(this.scale * 100)}%`));
       }
     }
     bar.child(iconButton("lp-close", "close", "", () => this.close(), t));
