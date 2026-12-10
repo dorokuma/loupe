@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-10
+
+### Added
+
+- **Floating-window zoom and pan**: Ctrl/Cmd + wheel zooms around the pointer, keeping the image point under it wherever the canvas edges allow. Drag an oversized image with the left mouse button or pan it with the plain wheel; Fit centers it again.
+- **Quick Look keyboard preview**: click a gallery row to focus the panel, then use Up/Down to select an image and Space or Enter to open it. Press Space or Escape to close the floating window.
+
+### Changed
+
+- **A1 Pure Iris artwork**: replaced the dark and light logos and hero banners with the new vector designs.
+
+### Fixed
+
+- **Floating-window wheel direction**: scrolling up zooms in, scrolling down zooms out, and a zero vertical delta leaves zoom unchanged.
+
 ## [0.1.1] - 2026-12-10
 
 ### Fixed

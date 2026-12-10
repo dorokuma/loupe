@@ -716,6 +716,168 @@ async function makeWindowMode(herdr, store, { now = () => WINDOW_NOW, calls = []
   return { inst, wm: inst.windowMode, tasks, cx };
 }
 
+function recordedHandler(calls, method) {
+  const handler = calls.find(([name]) => name === method)?.at(-1);
+  assert.equal(typeof handler, "function", `view registers ${method}`);
+  return handler;
+}
+
+async function canvasView(appZoom = 1) {
+  const item = { ...shownItem(), width: 800, height: 600 };
+  const herdr = herdrMock({
+    props: () => ({ mode: "window", overlay: "ov1", item }),
+    settings: () => ({ zoom: appZoom }),
+  });
+  const calls = [];
+  const { wm, inst } = await makeWindowMode(herdr, new Map(), { calls });
+  const cx = { notify() {}, stop_propagation() {} };
+  const render = () => { calls.length = 0; inst.render(); return calls; };
+  recordedHandler(render(), "on_size_change")({ width: 400 * appZoom, height: 300 * appZoom }, cx);
+  return { wm, cx, render, herdr };
+}
+
+test("main.js WindowMode: Ctrl/Cmd wheel zoom direction ignores zero vertical delta", async () => {
+  const { wm, cx, render } = await canvasView();
+  const wheel = recordedHandler(render(), "on_scroll_wheel");
+  for (const modifier of ["control", "platform"]) {
+    const scroll = (y) => wheel({ modifiers: { [modifier]: true }, delta: { x: 16, y } }, cx);
+    wm.setOneToOne();
+    scroll(1);
+    assert.equal(wm.scale, 1.1, `${modifier}: wheel up increases the scale`);
+    scroll(-1);
+    assert.ok(Math.abs(wm.scale - 1) < 1e-9, `${modifier}: wheel down decreases the scale`);
+    wm.setFit();
+    scroll(0);
+    assert.equal(wm.mode, "fit", `${modifier}: horizontal-only input does not switch zoom modes`);
+  }
+});
+
+test("main.js WindowMode: wheel zoom keeps the rendered image point under the cursor", async () => {
+  const zoom = 1.25;
+  const { wm, cx, render } = await canvasView(zoom);
+  const imageBox = () => {
+    const calls = render();
+    const i = calls.findIndex(([m]) => m === "absolute");
+    assert.ok(i >= 0, "canvas renders an absolutely positioned image");
+    const attrs = Object.fromEntries(calls.slice(i + 1, i + 5));
+    return attrs;
+  };
+  const wheel = recordedHandler(render(), "on_scroll_wheel");
+  const fit = imageBox();
+  wheel({ modifiers: { control: true }, delta: { y: -1 } }, cx);
+  assert.ok(imageBox().w < fit.w, "the first down detent shrinks the fitted image");
+  wm.setOneToOne();
+
+  const lx = 83, ly = 206;
+  const point = { x: lx * zoom, y: ly * zoom };
+  for (const location of [
+    { local_position: point },
+    { position: { x: point.x + 30, y: point.y + 170 }, bounds: { x: 30, y: 170 } },
+  ]) {
+    const before = imageBox();
+    wheel({ ...location, modifiers: { control: true }, delta: { y: 1 } }, cx);
+    const after = imageBox();
+    assert.ok(after.w > before.w && after.h > before.h, "the image grew");
+    const u0 = (lx - before.left) / before.w, v0 = (ly - before.top) / before.h;
+    const u1 = (lx - after.left) / after.w, v1 = (ly - after.top) / after.h;
+    assert.ok(Math.abs(u1 - u0) * after.w < 1, "horizontal cursor anchor drifts by less than 1px");
+    assert.ok(Math.abs(v1 - v0) * after.h < 1, "vertical cursor anchor drifts by less than 1px");
+  }
+});
+
+test("main.js WindowMode: left drag and plain wheel pan within the canvas edges, Fit resets them", async () => {
+  const { wm, cx, render } = await canvasView();
+  wm.setOneToOne();
+  wm.zoomBy(2);
+  const canvas = () => {
+    const calls = render();
+    const i = calls.findIndex(([m, id]) => m === "id" && id === "lp-canvas");
+    assert.ok(i >= 0, "canvas is present");
+    return calls.slice(i);
+  };
+  const handlers = canvas();
+  const down = recordedHandler(handlers, "on_mouse_down");
+  const move = recordedHandler(handlers, "on_mouse_move");
+  const up = recordedHandler(handlers, "on_mouse_up");
+  const wheel = recordedHandler(handlers, "on_scroll_wheel");
+  const press = { position: { x: 112, y: 176 } };
+  const pan = () => [wm.panX, wm.panY];
+  assert.equal(handlers.find(([m]) => m === "on_mouse_down")[1], "left");
+  assert.equal(handlers.find(([m]) => m === "on_mouse_up")[1], "left");
+  down(press, cx);
+  assert.equal(wm.dragging, true);
+  assert.ok(canvas().some(([m]) => m === "cursor_grabbing"));
+  move({ position: { x: 147, y: 136 }, pressed_button: "left" }, cx);
+  assert.deepEqual(pan(), [35, -40], "pan follows the pointer displacement");
+  move({ position: { x: 2000, y: -2000 }, pressed_button: "left" }, cx);
+  assert.deepEqual(pan(), [600, -450], "clamped to (1600-400)/2 and -(1200-300)/2");
+  up({}, cx);
+  assert.equal(wm.dragging, false);
+  assert.ok(canvas().some(([m]) => m === "cursor_grab"));
+
+  wheel({ delta: { x: -70, y: 60 } }, cx);
+  assert.deepEqual(pan(), [530, -390], "ordinary wheel pans rather than zooming");
+  assert.equal(wm.scale, 2);
+  recordedHandler(handlers, "on_size_change")({ width: 2000, height: 300 }, cx);
+  assert.deepEqual(pan(), [0, -390], "resizing centers just the newly fitting axis");
+  down(press, cx);
+  move({ position: { x: 140, y: 200 } }, cx);
+  assert.equal(wm.dragging, false, "movement without a held left button cancels a lost release");
+  assert.deepEqual(pan(), [0, -390]);
+  down(press, cx);
+  wm.setFit();
+  assert.deepEqual([...pan(), wm.dragging], [0, 0, false]);
+  assert.ok(!canvas().some(([m]) => m === "cursor_grab" || m === "cursor_grabbing"));
+});
+
+test("main.js: focused panel navigates and opens Quick Look; Space closes the window", async () => {
+  const { store, fs } = fsMock();
+  const herdr = herdrMock({ exec: execWithPng(store) }, store);
+  const calls = [], tasks = [];
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui(calls) }, { fresh: true })).namespace;
+  let focused = 0;
+  const handle = { focus() { focused++; } };
+  const cx = {
+    focus_handle: () => handle, notify() {}, timer: { every() {} }, stop_propagation() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  await Promise.all(tasks.splice(0));
+  assert.equal(focused, 0, "showing the panel must not steal the terminal's focus");
+  const pm = inst.panelMode;
+  pm.items = [WINDOW_A, WINDOW_B];
+  inst.render();
+  assert.ok(calls.some(([m, v]) => m === "track_focus" && v === handle));
+  const row = calls.findIndex(([m, id]) => m === "id" && id === "lp-row-0");
+  assert.ok(row >= 0);
+  recordedHandler(calls.slice(row), "on_mouse_down")({ click_count: 1 }, cx);
+  assert.equal(focused, 1, "clicking a gallery row gives the panel keyboard focus");
+  await Promise.all(tasks.splice(0));
+
+  const key = recordedHandler(calls, "on_key_down");
+  key({ key: "down" }, cx);
+  assert.equal(pm.selected, 1);
+  key({ key: "up" }, cx);
+  assert.equal(pm.selected, 0);
+  key({ key: "ArrowDown" }, cx);
+  await Promise.all(tasks.splice(0));
+  assert.equal(pm.preview?.displayPath, WINDOW_B.pathOrUrl, "arrow selection loads B's preview");
+  const opened = () => herdr.calls.filter(([m]) => m === "openOverlay").map(([, spec]) => spec.props.item.displayPath);
+  for (const mod of ["control", "alt", "platform"]) key({ key: "space", modifiers: { [mod]: true } }, cx);
+  assert.deepEqual(opened(), [], "chords with Space do not open Quick Look");
+  key({ key: "space" }, cx);
+  key({ key: "enter" }, cx);
+  assert.deepEqual(opened(), [WINDOW_B.pathOrUrl, WINDOW_B.pathOrUrl]);
+
+  const window = await canvasView();
+  const windowKey = recordedHandler(window.render(), "on_key_down");
+  windowKey({ key: "space", modifiers: { control: true } }, window.cx);
+  assert.ok(!window.herdr.calls.some(([m]) => m === "closeOverlay"));
+  windowKey({ key: "space" }, window.cx);
+  assert.deepEqual(window.herdr.calls.filter(([m]) => m === "closeOverlay"), [["closeOverlay", "ov1"]]);
+});
+
 const windowWarnings = (herdr) => herdr.calls.filter(([c, n]) => c === "notify" && n.level === "warning").map(([, n]) => [n.title, n.body]);
 
 test("main.js WindowMode: user pages to B during a refresh - the refresh does not discard B", async (t) => {

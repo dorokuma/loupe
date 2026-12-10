@@ -1,54 +1,159 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" fill="none">
   <defs>
-    <linearGradient id="bgD" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#0c0e12"/>
-      <stop offset="0.5" stop-color="#101319"/>
-      <stop offset="1" stop-color="#0a0c10"/>
+    <linearGradient id="h_bg" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0b0d12"/>
+      <stop offset="0.52" stop-color="#11151e"/>
+      <stop offset="1" stop-color="#090b10"/>
     </linearGradient>
-    <radialGradient id="glowD" cx="0.16" cy="0.5" r="0.55">
-      <stop offset="0" stop-color="#e8a94c" stop-opacity="0.20"/>
-      <stop offset="1" stop-color="#e8a94c" stop-opacity="0"/>
+    <radialGradient id="h_glow_warm" cx="0.14" cy="0.48" r="0.42">
+      <stop offset="0" stop-color="#f6cb70" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#f6cb70" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="ruleD" x1="0" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#e8a94c" stop-opacity="0"/>
-      <stop offset="0.15" stop-color="#e8a94c" stop-opacity="0.85"/>
-      <stop offset="0.85" stop-color="#7fb2e6" stop-opacity="0.75"/>
+    <radialGradient id="h_glow_cool" cx="0.88" cy="0.35" r="0.38">
+      <stop offset="0" stop-color="#7fb2e6" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#7fb2e6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="h_rule" x1="0" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f6cb70" stop-opacity="0"/>
+      <stop offset="0.16" stop-color="#f6cb70" stop-opacity="0.85"/>
+      <stop offset="0.84" stop-color="#7fb2e6" stop-opacity="0.72"/>
       <stop offset="1" stop-color="#7fb2e6" stop-opacity="0"/>
     </linearGradient>
-    <linearGradient id="wordD" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#f6f8fb"/>
+    <linearGradient id="h_gold" x1="12" y1="12" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f6cb70"/>
+      <stop offset="1" stop-color="#d17e27"/>
+    </linearGradient>
+    <radialGradient id="h_coat" cx="0.34" cy="0.28" r="0.72">
+      <stop offset="0" stop-color="#7dd3fc" stop-opacity="0.40"/>
+      <stop offset="0.55" stop-color="#f6cb70" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#12161f" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="h_word" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#f8fafd"/>
       <stop offset="1" stop-color="#c6cfdb"/>
     </linearGradient>
+    <clipPath id="h_iris_clip"><circle cx="56" cy="56" r="41.2"/></clipPath>
   </defs>
-  <rect width="1200" height="320" fill="url(#bgD)"/>
-  <rect width="1200" height="320" fill="url(#glowD)"/>
-  <!-- optical scale ruler -->
-  <g stroke="#2a3038" stroke-width="1">
-    <path d="M0 296 H1200"/>
+
+  <rect width="1200" height="320" fill="url(#h_bg)"/>
+  <rect width="1200" height="320" fill="url(#h_glow_warm)"/>
+  <rect width="1200" height="320" fill="url(#h_glow_cool)"/>
+
+  <!-- Subtle architectural concentric lens field on far right -->
+  <g stroke="#ffffff" stroke-opacity="0.045" fill="none">
+    <circle cx="1050" cy="148" r="148" stroke-width="1"/>
+    <circle cx="1050" cy="148" r="102" stroke-width="1" stroke-dasharray="4 6"/>
+    <circle cx="1050" cy="148" r="56" stroke-width="1"/>
   </g>
-  <g stroke="#3a424c" stroke-width="1">
-    <path d="M80 296 V306"/><path d="M240 296 V304"/><path d="M400 296 V306"/>
-    <path d="M560 296 V304"/><path d="M720 296 V306"/><path d="M880 296 V304"/>
-    <path d="M1040 296 V306"/><path d="M1120 296 V304"/>
-  </g>
-  <rect x="0" y="0" width="1200" height="3" fill="url(#ruleD)"/>
-  <!-- loupe glyph -->
-  <g transform="translate(96 92)">
-    <circle cx="42" cy="42" r="40" stroke="#e8a94c" stroke-width="3.4" stroke-opacity="0.9"/>
-    <circle cx="42" cy="42" r="30" stroke="#e8a94c" stroke-width="1.2" stroke-opacity="0.4"/>
-    <path d="M70 70 L104 104" stroke="#c6cfdb" stroke-width="6" stroke-linecap="round" stroke-opacity="0.85"/>
-    <g stroke="#e8a94c" stroke-width="1.6" stroke-linecap="round" stroke-opacity="0.75">
-      <path d="M42 24 V30"/><path d="M42 54 V60"/><path d="M24 42 H30"/><path d="M54 42 H60"/>
+
+  <!-- Top chromatic optical line -->
+  <rect x="0" y="0" width="1200" height="3" fill="url(#h_rule)"/>
+
+  <!-- A1 Pure Iris Emblem -->
+  <g transform="translate(84 94)">
+    <circle cx="56" cy="56" r="47.6" stroke="#e8edf5" stroke-width="4.0"/>
+    <circle cx="56" cy="56" r="41.2" fill="url(#h_coat)"/>
+    <g clip-path="url(#h_iris_clip)">
+      <line x1="73.97" y1="51.19" x2="83.48" y2="86.70" stroke="url(#h_gold)" stroke-width="3.8" stroke-linecap="round"/>
+      <line x1="69.15" y1="69.15" x2="43.16" y2="95.15" stroke="url(#h_gold)" stroke-width="3.8" stroke-linecap="round"/>
+      <line x1="51.19" y1="73.97" x2="15.68" y2="64.45" stroke="url(#h_gold)" stroke-width="3.8" stroke-linecap="round"/>
+      <line x1="38.03" y1="60.81" x2="28.52" y2="25.30" stroke="url(#h_gold)" stroke-width="3.8" stroke-linecap="round"/>
+      <line x1="42.85" y1="42.85" x2="68.84" y2="16.85" stroke="url(#h_gold)" stroke-width="3.8" stroke-linecap="round"/>
+      <line x1="60.81" y1="38.03" x2="96.32" y2="47.55" stroke="url(#h_gold)" stroke-width="3.8" stroke-linecap="round"/>
     </g>
-    <circle cx="42" cy="42" r="3" fill="#f5c66a"/>
+    <circle cx="56" cy="56" r="18.6" fill="#12161f" fill-opacity="0.58" stroke="url(#h_gold)" stroke-width="3.6"/>
+    <path d="M46.4 45.8 A13.1 13.1 0 0 1 60.9 43.4" stroke="#ffffff" stroke-width="2.7" stroke-linecap="round" stroke-opacity="0.82"/>
+    <circle cx="56" cy="56" r="4.2" fill="#f6cb70"/>
   </g>
-  <!-- wordmark -->
-  <text x="248" y="150" font-family="'Iowan Old Style','Palatino Linotype',Georgia,serif" font-size="86" letter-spacing="2" fill="url(#wordD)">Loupe</text>
-  <text x="252" y="196" font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif" font-size="20" letter-spacing="0.4" fill="#8b95a3">A native optical lightbox for agent-generated images in Herdr.</text>
-  <!-- right-side fine tick cluster -->
-  <g stroke="#7fb2e6" stroke-width="1" stroke-opacity="0.5">
-    <path d="M980 120 V132"/><path d="M1000 116 V136"/><path d="M1020 120 V132"/>
-    <path d="M1040 112 V140"/><path d="M1060 120 V132"/><path d="M1080 116 V136"/><path d="M1100 120 V132"/>
+
+  <!-- Wordmark & Tagline -->
+  <text x="236" y="158" font-family="'Iowan Old Style','Palatino Linotype',Georgia,serif" font-size="88" letter-spacing="2" fill="url(#h_word)">Loupe</text>
+  <text x="240" y="204" font-family="'SF Pro Text',-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif" font-size="20" letter-spacing="0.35" fill="#8d98a8">A native optical lightbox for agent-generated images in Herdr.</text>
+
+  <!-- Right-side optical exposure meter -->
+  <g stroke="#7fb2e6" stroke-width="1.2" stroke-opacity="0.62" stroke-linecap="round">
+    <line x1="976" y1="126" x2="976" y2="138"/>
+    <line x1="996" y1="122" x2="996" y2="142"/>
+    <line x1="1016" y1="126" x2="1016" y2="138"/>
+    <line x1="1036" y1="116" x2="1036" y2="148" stroke="#f6cb70" stroke-width="1.8" stroke-opacity="0.9"/>
+    <line x1="1056" y1="126" x2="1056" y2="138"/>
+    <line x1="1076" y1="122" x2="1076" y2="142"/>
+    <line x1="1096" y1="126" x2="1096" y2="138"/>
   </g>
-  <text x="978" y="164" font-family="'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" fill="#5c6674">f/1.4 · 1024×768 · 100%</text>
+  <text x="974" y="172" font-family="'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" fill="#637083">f/1.4 · GPUI · 1:1 · ESC</text>
+
+  <!-- Bottom optical scale ruler -->
+  <line x1="0" y1="292" x2="1200" y2="292" stroke="#232934" stroke-width="1"/>
+  <g stroke="#3a4352" stroke-width="1">
+    <line x1="48" y1="292" x2="48" y2="302"/>
+    <line x1="64" y1="292" x2="64" y2="297"/>
+    <line x1="80" y1="292" x2="80" y2="297"/>
+    <line x1="96" y1="292" x2="96" y2="297"/>
+    <line x1="112" y1="292" x2="112" y2="297"/>
+    <line x1="128" y1="292" x2="128" y2="302"/>
+    <line x1="144" y1="292" x2="144" y2="297"/>
+    <line x1="160" y1="292" x2="160" y2="297"/>
+    <line x1="176" y1="292" x2="176" y2="297"/>
+    <line x1="192" y1="292" x2="192" y2="297"/>
+    <line x1="208" y1="292" x2="208" y2="302"/>
+    <line x1="224" y1="292" x2="224" y2="297"/>
+    <line x1="240" y1="292" x2="240" y2="297"/>
+    <line x1="256" y1="292" x2="256" y2="297"/>
+    <line x1="272" y1="292" x2="272" y2="297"/>
+    <line x1="288" y1="292" x2="288" y2="302"/>
+    <line x1="304" y1="292" x2="304" y2="297"/>
+    <line x1="320" y1="292" x2="320" y2="297"/>
+    <line x1="336" y1="292" x2="336" y2="297"/>
+    <line x1="352" y1="292" x2="352" y2="297"/>
+    <line x1="368" y1="292" x2="368" y2="302"/>
+    <line x1="384" y1="292" x2="384" y2="297"/>
+    <line x1="400" y1="292" x2="400" y2="297"/>
+    <line x1="416" y1="292" x2="416" y2="297"/>
+    <line x1="432" y1="292" x2="432" y2="297"/>
+    <line x1="448" y1="292" x2="448" y2="302"/>
+    <line x1="464" y1="292" x2="464" y2="297"/>
+    <line x1="480" y1="292" x2="480" y2="297"/>
+    <line x1="496" y1="292" x2="496" y2="297"/>
+    <line x1="512" y1="292" x2="512" y2="297"/>
+    <line x1="528" y1="292" x2="528" y2="302"/>
+    <line x1="544" y1="292" x2="544" y2="297"/>
+    <line x1="560" y1="292" x2="560" y2="297"/>
+    <line x1="576" y1="292" x2="576" y2="297"/>
+    <line x1="592" y1="292" x2="592" y2="297"/>
+    <line x1="608" y1="292" x2="608" y2="302"/>
+    <line x1="624" y1="292" x2="624" y2="297"/>
+    <line x1="640" y1="292" x2="640" y2="297"/>
+    <line x1="656" y1="292" x2="656" y2="297"/>
+    <line x1="672" y1="292" x2="672" y2="297"/>
+    <line x1="688" y1="292" x2="688" y2="302"/>
+    <line x1="704" y1="292" x2="704" y2="297"/>
+    <line x1="720" y1="292" x2="720" y2="297"/>
+    <line x1="736" y1="292" x2="736" y2="297"/>
+    <line x1="752" y1="292" x2="752" y2="297"/>
+    <line x1="768" y1="292" x2="768" y2="302"/>
+    <line x1="784" y1="292" x2="784" y2="297"/>
+    <line x1="800" y1="292" x2="800" y2="297"/>
+    <line x1="816" y1="292" x2="816" y2="297"/>
+    <line x1="832" y1="292" x2="832" y2="297"/>
+    <line x1="848" y1="292" x2="848" y2="302"/>
+    <line x1="864" y1="292" x2="864" y2="297"/>
+    <line x1="880" y1="292" x2="880" y2="297"/>
+    <line x1="896" y1="292" x2="896" y2="297"/>
+    <line x1="912" y1="292" x2="912" y2="297"/>
+    <line x1="928" y1="292" x2="928" y2="302"/>
+    <line x1="944" y1="292" x2="944" y2="297"/>
+    <line x1="960" y1="292" x2="960" y2="297"/>
+    <line x1="976" y1="292" x2="976" y2="297"/>
+    <line x1="992" y1="292" x2="992" y2="297"/>
+    <line x1="1008" y1="292" x2="1008" y2="302"/>
+    <line x1="1024" y1="292" x2="1024" y2="297"/>
+    <line x1="1040" y1="292" x2="1040" y2="297"/>
+    <line x1="1056" y1="292" x2="1056" y2="297"/>
+    <line x1="1072" y1="292" x2="1072" y2="297"/>
+    <line x1="1088" y1="292" x2="1088" y2="302"/>
+    <line x1="1104" y1="292" x2="1104" y2="297"/>
+    <line x1="1120" y1="292" x2="1120" y2="297"/>
+    <line x1="1136" y1="292" x2="1136" y2="297"/>
+    <line x1="1152" y1="292" x2="1152" y2="297"/>
+  </g>
 </svg>

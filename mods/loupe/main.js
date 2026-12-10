@@ -95,10 +95,14 @@ function barButton(t, id, txt, act) {
     .on_click((_e, cx) => act(cx)).child(txt);
 }
 
-/** True for the Escape key, whatever spelling the host reports. */
-function isEscapeKey(e) {
-  const raw = String((e && (e.key || e.keystroke)) || "").toLowerCase();
-  return raw === "escape";
+function keyName(e) {
+  return String(e?.key || e?.keystroke || "").toLowerCase();
+}
+
+function isPlainSpace(e) {
+  const key = keyName(e);
+  const m = e?.modifiers;
+  return (key === "space" || key === " ") && !(m?.control || m?.alt || m?.platform);
 }
 
 /**
@@ -107,7 +111,7 @@ function isEscapeKey(e) {
  * names them differently cannot silently disable paging.
  */
 function arrowDir(e) {
-  const raw = String((e && (e.key || e.keystroke)) || "").toLowerCase().replace(/[^a-z]/g, "");
+  const raw = keyName(e).replace(/[^a-z]/g, "");
   if (raw === "left" || raw === "arrowleft") return -1;
   if (raw === "right" || raw === "arrowright") return 1;
   return 0;
@@ -154,6 +158,28 @@ async function popWindow(item) {
 /* ------------------------------------------------------------------ */
 /* Floating window mode                                                */
 /* ------------------------------------------------------------------ */
+/** Center any axis that fits; otherwise stop panning exactly at the edges. */
+function clampPan(panX, panY, drawW, drawH, vw, vh) {
+  const maxX = (drawW - vw) / 2;
+  const maxY = (drawH - vh) / 2;
+  return {
+    panX: maxX > 0 ? Math.max(-maxX, Math.min(maxX, panX)) : 0,
+    panY: maxY > 0 ? Math.max(-maxY, Math.min(maxY, panY)) : 0,
+  };
+}
+
+function hasPoint(p) {
+  return Number.isFinite(p?.x) && Number.isFinite(p?.y);
+}
+
+function wheelPoint(e) {
+  if (hasPoint(e.local_position)) return e.local_position;
+  if (hasPoint(e.position) && hasPoint(e.bounds)) {
+    return { x: e.position.x - e.bounds.x, y: e.position.y - e.bounds.y };
+  }
+  return null;
+}
+
 class WindowMode {
   constructor(host) {
     this.host = host;
@@ -161,6 +187,13 @@ class WindowMode {
     this.item = p.item || null;
     this.mode = "fit";
     this.scale = 1;
+    this.panX = 0;
+    this.panY = 0;
+    this.dragging = false;
+    this.dragStartX = 0;
+    this.dragStartY = 0;
+    this.dragOriginPanX = 0;
+    this.dragOriginPanY = 0;
     this.viewport = { width: 0, height: 0 };
     this.winWidth = 0;    // measured overlay width for the narrow-bar guard
     // Recent-image gallery this window discovers for itself: opened without an
@@ -214,7 +247,7 @@ class WindowMode {
     this.targetKey = this.itemIdentity(item);
     this.error = null;
     this.loading = true;
-    if (!opts?.preserveView || this.targetKey !== this.itemIdentity(this.item)) this.mode = "fit";
+    if (!opts?.preserveView || this.targetKey !== this.itemIdentity(this.item)) this.resetFit();
     this.host.cxNotify();
     const seq = ++this.loadSeq;
     const deadlineMs = Date.now() + PREVIEW_BUDGET_MS;
@@ -229,6 +262,7 @@ class WindowMode {
         if (seq !== this.loadSeq || this.host.closed) return; // a newer page won
         if (Date.now() >= deadlineMs) throw new Error(timeoutMessage);
         this.item = cached;
+        this.panTo(this.panX, this.panY);
       } catch (e) {
         if (seq !== this.loadSeq || this.host.closed) return;
         const message = Date.now() >= deadlineMs ? timeoutMessage : (e?.message || String(e));
@@ -320,13 +354,115 @@ class WindowMode {
     if (!started) this.scanning = false;
   }
 
-  zoomBy(factor) {
-    if (this.mode === "fit") { this.mode = "manual"; this.scale = 1; }
-    this.scale = Math.min(8, Math.max(0.1, this.scale * factor));
+  canvasBox() {
+    const z = zoom();
+    const vw = this.viewport.width / z, vh = this.viewport.height / z;
+    const natW = this.item?.width || 800, natH = this.item?.height || 600;
+    // Keep the Fit inset, but use the full canvas for centering and panning.
+    const scale = this.mode === "fit"
+      ? Math.min(8, Math.max(1, vw - 16) / natW, Math.max(1, vh - 16) / natH)
+      : this.scale;
+    const drawW = natW * scale, drawH = natH * scale;
+    const measured = vw > 0 && vh > 0;
+    return { vw, vh, drawW, drawH, scale, measured, canPan: measured && (drawW > vw || drawH > vh) };
+  }
+
+  imagePosition({ vw, vh, drawW, drawH }) {
+    const { panX, panY } = clampPan(this.panX, this.panY, drawW, drawH, vw, vh);
+    return {
+      imgLeft: Math.round((vw - drawW) / 2 + panX),
+      imgTop: Math.round((vh - drawH) / 2 + panY),
+    };
+  }
+
+  panTo(x, y, { vw, vh, drawW, drawH } = this.canvasBox()) {
+    const { panX, panY } = clampPan(x, y, drawW, drawH, vw, vh);
+    const changed = panX !== this.panX || panY !== this.panY;
+    this.panX = panX;
+    this.panY = panY;
+    return changed;
+  }
+
+  zoomBy(factor, focalX, focalY) {
+    const before = this.canvasBox();
+    const { vw, vh, drawW: w0, drawH: h0, measured } = before;
+    const baseScale = measured || this.mode === "manual" ? before.scale : 1;
+    const nextScale = Math.min(8, Math.max(0.1, baseScale * factor));
+    // Fit can be below the minimum manual scale; zooming out must not enlarge it.
+    if (nextScale === baseScale || (factor < 1 && nextScale > baseScale)) return;
+    const { imgLeft, imgTop } = this.imagePosition(before);
+    this.mode = "manual";
+    this.scale = nextScale;
+    if (measured) {
+      const x = focalX ?? vw / 2, y = focalY ?? vh / 2;
+      const u = (x - imgLeft) / w0, v = (y - imgTop) / h0;
+      const after = this.canvasBox();
+      const { drawW: w1, drawH: h1 } = after;
+      this.panTo(x - u * w1 - (vw - w1) / 2, y - v * h1 - (vh - h1) / 2, after);
+    }
     this.host.cxNotify();
   }
-  setFit() { this.mode = "fit"; this.host.cxNotify(); }
-  setOneToOne() { this.mode = "manual"; this.scale = 1; this.host.cxNotify(); }
+
+  resetFit() {
+    this.mode = "fit";
+    this.panX = 0;
+    this.panY = 0;
+    this.dragging = false;
+  }
+
+  setFit() { this.resetFit(); this.host.cxNotify(); }
+
+  setOneToOne() {
+    this.mode = "manual";
+    this.scale = 1;
+    this.panTo(this.panX, this.panY);
+    this.host.cxNotify();
+  }
+
+  scrollCanvas(e) {
+    const dy = e.delta?.y || 0;
+    // GPUI reports event geometry in window pixels, not zoomed style units.
+    const z = zoom();
+    if (e.modifiers?.control || e.modifiers?.platform) {
+      if (dy === 0) return;
+      const p = wheelPoint(e);
+      const factor = dy > 0 ? 1.1 : 1 / 1.1;
+      if (p) this.zoomBy(factor, p.x / z, p.y / z);
+      else this.zoomBy(factor);
+    } else if (this.panTo(this.panX + (e.delta?.x || 0) / z, this.panY + dy / z)) {
+      this.host.cxNotify();
+    }
+  }
+
+  startDrag(e) {
+    const box = this.canvasBox();
+    const p = e.position ?? e.local_position;
+    if (!box.canPan || !hasPoint(p)) return;
+    this.panTo(this.panX, this.panY, box);
+    this.dragging = true;
+    this.dragStartX = p.x;
+    this.dragStartY = p.y;
+    this.dragOriginPanX = this.panX;
+    this.dragOriginPanY = this.panY;
+    this.host.cxNotify();
+  }
+
+  moveDrag(e) {
+    if (!this.dragging) return;
+    if (e.pressed_button !== "left") { this.endDrag(); return; }
+    const p = e.position ?? e.local_position;
+    if (!hasPoint(p)) return;
+    const z = zoom();
+    const x = this.dragOriginPanX + (p.x - this.dragStartX) / z;
+    const y = this.dragOriginPanY + (p.y - this.dragStartY) / z;
+    if (this.panTo(x, y)) this.host.cxNotify();
+  }
+
+  endDrag() {
+    if (!this.dragging) return;
+    this.dragging = false;
+    this.host.cxNotify();
+  }
 
   copyPath() {
     try { this.host.cxWriteToClipboard(this.item?.displayPath || this.item?.pathOrUrl || ""); }
@@ -422,41 +558,40 @@ class WindowMode {
         .cursor_pointer().on_click((_e, cx) => { this.refresh(cx); }).child("Refresh"));
   }
 
+  canvas() {
+    const box = this.canvasBox();
+    const { imgLeft, imgTop } = this.imagePosition(box);
+    const canvas = div().id("lp-canvas").relative().flex_1().min_h(0).overflow_hidden()
+      .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.startDrag(e); })
+      .on_mouse_move((e) => this.moveDrag(e))
+      .on_mouse_up("left", () => this.endDrag())
+      .on_size_change((size, cx) => {
+        this.viewport = { width: size.width, height: size.height };
+        if (size.width > 0) this.winWidth = size.width;
+        this.panTo(this.panX, this.panY);
+        cx.notify();
+      })
+      .on_scroll_wheel((e) => this.scrollCanvas(e))
+      .on_pinch((e) => {
+        if (e.touch_phase === "moved" && Math.abs(e.delta) > 0.001) this.zoomBy(1 + e.delta);
+      });
+    if (box.canPan) {
+      if (this.dragging) canvas.cursor_grabbing();
+      else canvas.cursor_grab();
+    }
+    return canvas.child(image(this.item.relPath).absolute().left(imgLeft).top(imgTop).w(box.drawW).h(box.drawH));
+  }
+
   render(t) {
     const root = v_flex().id("lp-window-root").track_focus(this.host.handle).size_full().bg(t.popover)
       .on_key_down((e, cx) => {
-        if (isEscapeKey(e)) { this.close(); cx.stop_propagation(); return; }
+        if (keyName(e) === "escape" || isPlainSpace(e)) { this.close(); cx.stop_propagation(); return; }
         const dir = arrowDir(e);
         if (dir !== 0 && this.gallery.length > 1) { this.page(dir); cx.stop_propagation(); }
       })
       .child(this.topBar(t));
     if (!this.item) return root.child(this.emptyBody(t));
-
-    const z = zoom();
-    const availW = Math.max(40, this.viewport.width / z - 16);
-    const availH = Math.max(40, this.viewport.height / z - 16);
-    const { drawW, drawH } = computeFitBox({
-      width: this.item.width || 800, height: this.item.height || 600,
-      availW, availH, mode: this.mode, scale: this.scale,
-    });
-    return root
-      // Canvas: scrollable, wheel/pinch zoom, size tracking.
-      .child(div().relative().flex_1().min_h(0).overflow_scroll()
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_size_change((size, cx) => {
-          this.viewport = { width: size.width, height: size.height };
-          if (size && size.width > 0) this.winWidth = size.width;
-          cx.notify();
-        })
-        .on_scroll_wheel((e) => {
-          // Only Ctrl+wheel zoom; plain wheel must keep scrolling the canvas.
-          if (e.modifiers && e.modifiers.control) this.zoomBy((e.delta?.y || 0) > 0 ? 1 / 1.1 : 1.1);
-        })
-        .on_pinch((e) => {
-          if (e.touch_phase === "moved" && Math.abs(e.delta) > 0.001) this.zoomBy(1 + e.delta);
-        })
-        .child(div().w(drawW + 16).h(drawH + 16).flex().items_center().justify_center()
-          .child(image(this.item.relPath).w(drawW).h(drawH).flex_none())))
+    return root.child(this.canvas())
       // Bottom bar: full original path/URL + size.
       .child(h_flex().flex_none().h(28).px(12).items_center().border_t(1).border_color(t.border)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -597,6 +732,31 @@ class PanelMode {
     this.host.cxWriteToClipboard(item.pathOrUrl || "");
   }
 
+  select(i, cx) {
+    this.selected = i;
+    this.host.cxNotify();
+    this.ensurePreview(cx);
+  }
+
+  openSelected() {
+    const item = this.items[this.selected];
+    if (item) popWindow(this.preview || item);
+  }
+
+  onKeyDown(e, cx) {
+    if (!this.items.length) return;
+    const key = keyName(e);
+    let delta = 0;
+    if (key === "down" || key === "arrowdown") delta = 1;
+    else if (key === "up" || key === "arrowup") delta = -1;
+    if (delta) {
+      const i = Math.max(0, Math.min(this.items.length - 1, this.selected + delta));
+      if (i !== this.selected) this.select(i, cx);
+    } else if (key === "enter" || isPlainSpace(e)) this.openSelected();
+    else return;
+    cx.stop_propagation();
+  }
+
   badgeColor(source, t) {
     return source === "terminal" ? t.accent : t.muted;
   }
@@ -605,7 +765,8 @@ class PanelMode {
   }
 
   render(t) {
-    const body = v_flex().size_full().min_h(0);
+    const body = v_flex().id("lp-panel-root").track_focus(this.host.handle).size_full().min_h(0)
+      .on_key_down((e, cx) => this.onKeyDown(e, cx));
     if (!this.bare) body.bg(t.background).rounded(10).border_1().border_color(t.border);
 
     // Header
@@ -651,7 +812,7 @@ class PanelMode {
         .child(div().text_size(10).font_semibold().text_color(this.badgeColor(item.source, t))
           .child(this.badgeText(item.source)))
         .child(div().flex_1().truncate().text_size(11).text_color(t.foreground).child(baseName(item.pathOrUrl)))
-        .child(iconButton("lp-pv-open", "expand", "", () => popWindow(pv || item), t))
+        .child(iconButton("lp-pv-open", "expand", "", () => this.openSelected(), t))
         .child(iconButton("lp-pv-copy", "copy", "", (cx) => this.copyPath(cx), t))
         .child(iconButton("lp-pv-del", "trash", "", (cx) => this.deleteOne(cx), t)));
       card.child(div().text_size(10).text_color(t.dim).truncate()
@@ -665,10 +826,9 @@ class PanelMode {
       let row = h_flex().id(`lp-row-${i}`).px(10).py(6).gap(6).items_center()
         .cursor_pointer()
         .on_mouse_down("left", (e, cx) => {
-          this.selected = i;
-          if (e.click_count >= 2) popWindow(this.preview || item);
-          this.host.cxNotify();
-          this.ensurePreview(cx);
+          this.host.handle.focus();
+          this.select(i, cx);
+          if (e.click_count >= 2) this.openSelected();
           cx.stop_propagation();
         })
         .when(active, (el) => el.bg(t.hover))
@@ -709,7 +869,10 @@ export default class Loupe extends View {
     // No side effects during `herdr-app check`.
     if (checking?.()) return;
 
-    try { this.handle.focus(); } catch (_) { /* not focusable in overlay */ }
+    // Do not steal typing from the terminal when the side panel appears.
+    if (this.windowMode) {
+      try { this.handle.focus(); } catch (_) { /* not focusable in overlay */ }
+    }
     if (this.windowMode && !this.windowMode.item) {
       // Opened without an item (mod.open / command palette): discover the
       // recent images and show the newest, so an empty window is useful and
