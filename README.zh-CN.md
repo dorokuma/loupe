@@ -57,7 +57,7 @@ irm https://dorokuma.github.io/loupe.ps1 | iex
 
 ```bash
 # macOS / Linux
-curl -fsSL https://dorokuma.github.io/loupe | bash -s -- --uninstall
+curl -fsSL https://github.com/dorokuma/loupe/releases/latest/download/install.sh | bash -s -- --uninstall
 ```
 
 ```powershell

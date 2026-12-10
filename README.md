@@ -57,7 +57,7 @@ To remove Loupe and restore your layout and keybindings:
 
 ```bash
 # macOS / Linux
-curl -fsSL https://dorokuma.github.io/loupe | bash -s -- --uninstall
+curl -fsSL https://github.com/dorokuma/loupe/releases/latest/download/install.sh | bash -s -- --uninstall
 ```
 
 ```powershell
