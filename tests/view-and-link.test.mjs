@@ -716,6 +716,168 @@ async function makeWindowMode(herdr, store, { now = () => WINDOW_NOW, calls = []
   return { inst, wm: inst.windowMode, tasks, cx };
 }
 
+function recordedHandler(calls, method) {
+  const handler = calls.find(([name]) => name === method)?.at(-1);
+  assert.equal(typeof handler, "function", `view registers ${method}`);
+  return handler;
+}
+
+async function canvasView(appZoom = 1) {
+  const item = { ...shownItem(), width: 800, height: 600 };
+  const herdr = herdrMock({
+    props: () => ({ mode: "window", overlay: "ov1", item }),
+    settings: () => ({ zoom: appZoom }),
+  });
+  const calls = [];
+  const { wm, inst } = await makeWindowMode(herdr, new Map(), { calls });
+  const cx = { notify() {}, stop_propagation() {} };
+  const render = () => { calls.length = 0; inst.render(); return calls; };
+  recordedHandler(render(), "on_size_change")({ width: 400 * appZoom, height: 300 * appZoom }, cx);
+  return { wm, cx, render, herdr };
+}
+
+test("main.js WindowMode: Ctrl/Cmd wheel zoom direction ignores zero vertical delta", async () => {
+  const { wm, cx, render } = await canvasView();
+  const wheel = recordedHandler(render(), "on_scroll_wheel");
+  for (const modifier of ["control", "platform"]) {
+    const scroll = (y) => wheel({ modifiers: { [modifier]: true }, delta: { x: 16, y } }, cx);
+    wm.setOneToOne();
+    scroll(1);
+    assert.equal(wm.scale, 1.1, `${modifier}: wheel up increases the scale`);
+    scroll(-1);
+    assert.ok(Math.abs(wm.scale - 1) < 1e-9, `${modifier}: wheel down decreases the scale`);
+    wm.setFit();
+    scroll(0);
+    assert.equal(wm.mode, "fit", `${modifier}: horizontal-only input does not switch zoom modes`);
+  }
+});
+
+test("main.js WindowMode: wheel zoom keeps the rendered image point under the cursor", async () => {
+  const zoom = 1.25;
+  const { wm, cx, render } = await canvasView(zoom);
+  const imageBox = () => {
+    const calls = render();
+    const i = calls.findIndex(([m]) => m === "absolute");
+    assert.ok(i >= 0, "canvas renders an absolutely positioned image");
+    const attrs = Object.fromEntries(calls.slice(i + 1, i + 5));
+    return attrs;
+  };
+  const wheel = recordedHandler(render(), "on_scroll_wheel");
+  const fit = imageBox();
+  wheel({ modifiers: { control: true }, delta: { y: -1 } }, cx);
+  assert.ok(imageBox().w < fit.w, "the first down detent shrinks the fitted image");
+  wm.setOneToOne();
+
+  const lx = 83, ly = 206;
+  const point = { x: lx * zoom, y: ly * zoom };
+  for (const location of [
+    { local_position: point },
+    { position: { x: point.x + 30, y: point.y + 170 }, bounds: { x: 30, y: 170 } },
+  ]) {
+    const before = imageBox();
+    wheel({ ...location, modifiers: { control: true }, delta: { y: 1 } }, cx);
+    const after = imageBox();
+    assert.ok(after.w > before.w && after.h > before.h, "the image grew");
+    const u0 = (lx - before.left) / before.w, v0 = (ly - before.top) / before.h;
+    const u1 = (lx - after.left) / after.w, v1 = (ly - after.top) / after.h;
+    assert.ok(Math.abs(u1 - u0) * after.w < 1, "horizontal cursor anchor drifts by less than 1px");
+    assert.ok(Math.abs(v1 - v0) * after.h < 1, "vertical cursor anchor drifts by less than 1px");
+  }
+});
+
+test("main.js WindowMode: left drag and plain wheel pan within the canvas edges, Fit resets them", async () => {
+  const { wm, cx, render } = await canvasView();
+  wm.setOneToOne();
+  wm.zoomBy(2);
+  const canvas = () => {
+    const calls = render();
+    const i = calls.findIndex(([m, id]) => m === "id" && id === "lp-canvas");
+    assert.ok(i >= 0, "canvas is present");
+    return calls.slice(i);
+  };
+  const handlers = canvas();
+  const down = recordedHandler(handlers, "on_mouse_down");
+  const move = recordedHandler(handlers, "on_mouse_move");
+  const up = recordedHandler(handlers, "on_mouse_up");
+  const wheel = recordedHandler(handlers, "on_scroll_wheel");
+  const press = { position: { x: 112, y: 176 } };
+  const pan = () => [wm.panX, wm.panY];
+  assert.equal(handlers.find(([m]) => m === "on_mouse_down")[1], "left");
+  assert.equal(handlers.find(([m]) => m === "on_mouse_up")[1], "left");
+  down(press, cx);
+  assert.equal(wm.dragging, true);
+  assert.ok(canvas().some(([m]) => m === "cursor_grabbing"));
+  move({ position: { x: 147, y: 136 }, pressed_button: "left" }, cx);
+  assert.deepEqual(pan(), [35, -40], "pan follows the pointer displacement");
+  move({ position: { x: 2000, y: -2000 }, pressed_button: "left" }, cx);
+  assert.deepEqual(pan(), [600, -450], "clamped to (1600-400)/2 and -(1200-300)/2");
+  up({}, cx);
+  assert.equal(wm.dragging, false);
+  assert.ok(canvas().some(([m]) => m === "cursor_grab"));
+
+  wheel({ delta: { x: -70, y: 60 } }, cx);
+  assert.deepEqual(pan(), [530, -390], "ordinary wheel pans rather than zooming");
+  assert.equal(wm.scale, 2);
+  recordedHandler(handlers, "on_size_change")({ width: 2000, height: 300 }, cx);
+  assert.deepEqual(pan(), [0, -390], "resizing centers just the newly fitting axis");
+  down(press, cx);
+  move({ position: { x: 140, y: 200 } }, cx);
+  assert.equal(wm.dragging, false, "movement without a held left button cancels a lost release");
+  assert.deepEqual(pan(), [0, -390]);
+  down(press, cx);
+  wm.setFit();
+  assert.deepEqual([...pan(), wm.dragging], [0, 0, false]);
+  assert.ok(!canvas().some(([m]) => m === "cursor_grab" || m === "cursor_grabbing"));
+});
+
+test("main.js: focused panel navigates and opens Quick Look; Space closes the window", async () => {
+  const { store, fs } = fsMock();
+  const herdr = herdrMock({ exec: execWithPng(store) }, store);
+  const calls = [], tasks = [];
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui(calls) }, { fresh: true })).namespace;
+  let focused = 0;
+  const handle = { focus() { focused++; } };
+  const cx = {
+    focus_handle: () => handle, notify() {}, timer: { every() {} }, stop_propagation() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  await Promise.all(tasks.splice(0));
+  assert.equal(focused, 0, "showing the panel must not steal the terminal's focus");
+  const pm = inst.panelMode;
+  pm.items = [WINDOW_A, WINDOW_B];
+  inst.render();
+  assert.ok(calls.some(([m, v]) => m === "track_focus" && v === handle));
+  const row = calls.findIndex(([m, id]) => m === "id" && id === "lp-row-0");
+  assert.ok(row >= 0);
+  recordedHandler(calls.slice(row), "on_mouse_down")({ click_count: 1 }, cx);
+  assert.equal(focused, 1, "clicking a gallery row gives the panel keyboard focus");
+  await Promise.all(tasks.splice(0));
+
+  const key = recordedHandler(calls, "on_key_down");
+  key({ key: "down" }, cx);
+  assert.equal(pm.selected, 1);
+  key({ key: "up" }, cx);
+  assert.equal(pm.selected, 0);
+  key({ key: "ArrowDown" }, cx);
+  await Promise.all(tasks.splice(0));
+  assert.equal(pm.preview?.displayPath, WINDOW_B.pathOrUrl, "arrow selection loads B's preview");
+  const opened = () => herdr.calls.filter(([m]) => m === "openOverlay").map(([, spec]) => spec.props.item.displayPath);
+  for (const mod of ["control", "alt", "platform"]) key({ key: "space", modifiers: { [mod]: true } }, cx);
+  assert.deepEqual(opened(), [], "chords with Space do not open Quick Look");
+  key({ key: "space" }, cx);
+  key({ key: "enter" }, cx);
+  assert.deepEqual(opened(), [WINDOW_B.pathOrUrl, WINDOW_B.pathOrUrl]);
+
+  const window = await canvasView();
+  const windowKey = recordedHandler(window.render(), "on_key_down");
+  windowKey({ key: "space", modifiers: { control: true } }, window.cx);
+  assert.ok(!window.herdr.calls.some(([m]) => m === "closeOverlay"));
+  windowKey({ key: "space" }, window.cx);
+  assert.deepEqual(window.herdr.calls.filter(([m]) => m === "closeOverlay"), [["closeOverlay", "ov1"]]);
+});
+
 const windowWarnings = (herdr) => herdr.calls.filter(([c, n]) => c === "notify" && n.level === "warning").map(([, n]) => [n.title, n.body]);
 
 test("main.js WindowMode: user pages to B during a refresh - the refresh does not discard B", async (t) => {
@@ -875,11 +1037,12 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
   const store = new Map();
   const calls = [];
   // Complete, fully decodable PNGs (valid IHDR/IDAT/IEND + CRC32, verified
-  // with an independent decoder): a black 3x5 (88 bytes) and a white 4x4
-  // (72 bytes), so the overwrite changes the byte length like a real
-  // generator rewrite does.
-  const first = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAMAAAAFCAAAAAClGgl+AAAAH0lEQVR4AQEUAOv/AAAAAAAAAAAAAAAAAAAAAAAAAAAAFAABDyMxogAAAABJRU5ErkJggg==", "base64"));
-  const replacement = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAD0lEQVR4nGP4jwQYiOMAANuQL9FuRbCyAAAAAElFTkSuQmCC", "base64"));
+  // with an independent decoder): a black 40x50 (86 bytes) and a white 30x35
+  // (94 bytes), so the overwrite changes the byte length like a real
+  // generator rewrite does AND the refreshed image is smaller on BOTH axes
+  // (at 2x: an 80x100 draw shrinks to 60x70), which tightens every pan bound.
+  const first = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAACgAAAAyCAIAAACh0Q7HAAAAHUlEQVR42u3BMQEAAADCoPVPbQsvoAAAAAAAgL8BF6IAAd9J4t0AAAAASUVORK5CYII=", "base64"));
+  const replacement = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAB4AAAAjCAIAAAAMti2GAAAAJUlEQVR42u3MMQEAAAwCIPuX1hS7BgFIz0StVqvVarVarVY/rwcwJ0Jnh2oZlAAAAABJRU5ErkJggg==", "base64"));
   assert.ok(replacement.length !== first.length, "the overwrite must change the byte length");
   let payload = first;
   const exec = windowExec(store);
@@ -911,9 +1074,32 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
   await tasks[0];
   const firstRelPath = wm.item.relPath;
   assert.deepEqual(store.get(herdr.appHome() + "/" + firstRelPath), first);
-  assert.deepEqual([wm.item.width, wm.item.height], [3, 5]);
+  assert.deepEqual([wm.item.width, wm.item.height], [40, 50]);
+  // A MEASURED canvas on which this image fits at scale exactly 1 (56x66 >=
+  // 40+16 x 50+16), so zoomBy(2) lands on manual 2x - and at 2x the 80x100
+  // draw OVERFLOWS the canvas, so the real mouse handlers below can genuinely
+  // start a drag.
+  wm.viewport = { width: 56, height: 66 };
   wm.zoomBy(2);
+  assert.deepEqual([wm.mode, wm.scale], ["manual", 2], "the measured canvas fits at scale 1, so 2x is a real zoom-in");
   inst.render();
+  // The canvas is the ONLY element registering on_mouse_move, and its
+  // on_mouse_down sits immediately before it (the top bar's buttons register
+  // same-named handlers that only stop propagation).
+  const moveIdx = calls.findIndex(([m]) => m === "on_mouse_move");
+  assert.ok(moveIdx > 0, "the canvas registered on_mouse_move");
+  const downIdx = calls.slice(0, moveIdx).reduce((acc, c, i) => (c[0] === "on_mouse_down" ? i : acc), -1);
+  assert.ok(downIdx >= 0, "the canvas registered on_mouse_down");
+  const mouseDown = calls[downIdx].at(-1);
+  const mouseMove = calls[moveIdx].at(-1);
+  // A REAL drag through the registered handlers: press inside the canvas and
+  // move - the oversized image yields a legal non-zero pan (inside the 80x100
+  // draw's +/-12 x / +/-17 y bounds). The SMALLER refreshed image must clamp
+  // it tighter (+/-2) and end the drag.
+  mouseDown({ position: { x: 10, y: 10 } }, { stop_propagation() {} });
+  assert.equal(wm.dragging, true, "the real press starts the drag (the image overflows the canvas at 2x)");
+  mouseMove({ position: { x: 6, y: 3 }, pressed_button: "left" });
+  assert.deepEqual([wm.panX, wm.panY], [-4, -7], "the real drag pans within the bigger image's bounds");
   const refreshId = calls.findIndex(([m, v]) => m === "id" && v === "lp-refresh");
   assert.notEqual(refreshId, -1);
   const clickRefresh = calls.slice(refreshId).find(([m]) => m === "on_click")[1];
@@ -928,7 +1114,10 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
     dims: [wm.item.width, wm.item.height],
     page: wm.index,
     zoom: [wm.mode, wm.scale],
-  }, { newRelPath: true, dims: [4, 4], page: 1, zoom: ["manual", 2] });
+  }, { newRelPath: true, dims: [30, 35], page: 1, zoom: ["manual", 2] });
+  assert.equal(wm.dragging, false, "the same-item refresh ends the drag");
+  assert.deepEqual([wm.panX, wm.panY], [-2, -2],
+    "the smaller refreshed image clamps the real drag's pan (-4,-7) to its tighter new bounds (+/-2)");
   assert.deepEqual(store.get(herdr.appHome() + "/" + wm.item.relPath), replacement);
   assert.equal(wm.item.displayPath, WINDOW_A.pathOrUrl);
   assert.equal(wm.loading, false);
@@ -945,7 +1134,7 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
   wm.page(-1);
   await tasks[4];
   assert.equal(wm.item.displayPath, WINDOW_A.pathOrUrl);
-  assert.deepEqual([wm.item.width, wm.item.height], [4, 4], "paging back to A shows the refreshed image, not the stale base copy");
+  assert.deepEqual([wm.item.width, wm.item.height], [30, 35], "paging back to A shows the refreshed image, not the stale base copy");
   assert.notEqual(wm.item.relPath, firstRelPath, "the plain read served the refreshed copy, not the old stat file");
   assert.deepEqual(store.get(herdr.appHome() + "/" + wm.item.relPath), replacement);
   assert.equal(wm.loading, false);
@@ -1219,4 +1408,332 @@ test("main.js WindowMode: narrow top bar (420px / 336px) splits into two rows wi
     click("lp-close");
     assert.deepEqual(herdr.calls.filter(([c]) => c === "closeOverlay"), [["closeOverlay", "ov1"]], width + ": close targets this overlay");
   }
+});
+
+// ---------------------------------------------------------------------------
+// Reviewer must-fix regressions (v0.1.2 round 2) + persistent trigger button.
+// ---------------------------------------------------------------------------
+
+test("main.js WindowMode: switching images lands in Fit even when the old image was zoomed and dragged while the new one loads", async () => {
+  const store = new Map();
+  const copy = Promise.withResolvers();
+  const exec = windowExec(store);
+  let bStarted = false;
+  const herdr = herdrMock({
+    props: () => ({ mode: "window", overlay: "ov1", item: { ...shownItem(), width: 800, height: 600 } }),
+    focused: windowFocus,
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_B.pathOrUrl) {
+        bStarted = true;
+        await copy.promise;
+      }
+      return exec(cmd, args, opts);
+    },
+  }, store);
+  const { wm, tasks } = await makeWindowMode(herdr, store);
+  wm.viewport = { width: 400, height: 300 };
+  wm.gallery = [WINDOW_A, WINDOW_B];
+  wm.index = 0;
+  wm.select(1); // B's transfer is held inside its cache copy.
+  for (let i = 0; i < 5; i++) await flushWindow();
+  assert.ok(bStarted && wm.loading, "B is in flight while A stays on the canvas");
+
+  // The user zooms and drags the STILL-VISIBLE A while B loads.
+  wm.setOneToOne();
+  wm.zoomBy(2);
+  wm.startDrag({ position: { x: 100, y: 100 } });
+  wm.moveDrag({ position: { x: 160, y: 140 }, pressed_button: "left" });
+  assert.equal(wm.mode, "manual");
+  assert.equal(wm.dragging, true);
+  assert.notDeepEqual([wm.panX, wm.panY], [0, 0], "precondition: the drag moved A");
+
+  copy.resolve();
+  await tasks[0];
+  assert.equal(wm.item.displayPath, WINDOW_B.pathOrUrl, "B landed on the canvas");
+  assert.deepEqual([wm.mode, wm.scale, wm.panX, wm.panY, wm.dragging],
+    ["fit", 1, 0, 0, false], "the new image lands in Fit with a centered, drag-free view");
+});
+
+test("main.js PanelMode: a slow Quick Look request that lands after a newer open is dropped", async () => {
+  const store = new Map();
+  const exec = execWithPng(store);
+  const copyA = Promise.withResolvers();
+  let aStarted = false;
+  const herdr = herdrMock({
+    checking: () => false, props: () => ({}),
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "/work" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_A.pathOrUrl) {
+        aStarted = true;
+        await copyA.promise;
+      }
+      return exec(cmd, args, opts);
+    },
+  }, store);
+  const calls = [], tasks = [];
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock(store).fs, ...gpui(calls) }, { fresh: true })).namespace;
+  const cx = {
+    focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, stop_propagation() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  const pm = inst.panelMode;
+  pm.items = [WINDOW_A, WINDOW_B];
+  pm.selected = 0;
+  inst.render();
+  const key = recordedHandler(calls, "on_key_down");
+
+  key({ key: "space" }, cx); // Open slow image A: its cache copy is held.
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.ok(aStarted, "A's transfer is in flight");
+
+  pm.selected = 1;
+  key({ key: "enter" }, cx); // B opens immediately (its copy is NOT held).
+  for (let i = 0; i < 20; i++) await flushWindow();
+  const opened = () => herdr.calls.filter(([m]) => m === "openOverlay").map(([, spec]) => spec.props.item.displayPath);
+  assert.deepEqual(opened(), [WINDOW_B.pathOrUrl], "B's window opened first");
+
+  copyA.resolve(); // A's late result must NOT open a second window.
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(opened().length, 1, "the superseded A request did not open or re-open a window");
+});
+
+test("main.js PanelMode: a superseded Quick Look request that FAILS late stays silent", async () => {
+  const store = new Map();
+  const exec = execWithPng(store);
+  const copyA = Promise.withResolvers();
+  let aStarted = false;
+  const herdr = herdrMock({
+    checking: () => false, props: () => ({}),
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "/work" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_A.pathOrUrl) {
+        aStarted = true;
+        await copyA.promise;
+        return { code: 2, stdout: "", stderr: "no such file or directory" };
+      }
+      return exec(cmd, args, opts);
+    },
+  }, store);
+  const calls = [], tasks = [];
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock(store).fs, ...gpui(calls) }, { fresh: true })).namespace;
+  const cx = {
+    focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {},
+    timer: { every() {} },
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  const pm = inst.panelMode;
+  pm.items = [WINDOW_A, WINDOW_B];
+  pm.selected = 0;
+  inst.render();
+  const key = recordedHandler(calls, "on_key_down");
+
+  key({ key: "space" }, cx); // Open slow image A: its cache copy is held.
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.ok(aStarted, "A's transfer is in flight");
+
+  pm.selected = 1;
+  key({ key: "enter" }, cx); // B opens immediately (its copy is NOT held).
+  for (let i = 0; i < 20; i++) await flushWindow();
+  const opened = () => herdr.calls.filter(([m]) => m === "openOverlay").map(([, spec]) => spec.props.item.displayPath);
+  assert.deepEqual(opened(), [WINDOW_B.pathOrUrl], "B's window opened first");
+
+  copyA.resolve(); // A fails LATE: superseded, so the warning must stay silent.
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(opened().length, 1, "the superseded A request did not open a window");
+  assert.deepEqual(windowWarnings(herdr), [], "the stale failure never warns");
+});
+
+test("main.js PanelMode: a hidden gallery behind the visible trigger is invisible - no scans, late opens dropped", async () => {
+  const store = new Map();
+  const exec = execWithPng(store);
+  const copyA = Promise.withResolvers();
+  const copyB = Promise.withResolvers();
+  let aStarted = false, bStarted = false, findCalls = 0;
+  const row = (panel) => ({ id: "sheet", type: "container", children: [
+    { id: "sidebar-footer-row", type: "row", children: [
+      { id: "sidebar-footer", type: "block", content: { mod: "statusbar" } },
+      { id: "loupe-trigger", type: "block", content: { mod: "loupe", props: { mode: "trigger" } } },
+    ] },
+    panel,
+  ] });
+  const hidden = { id: "loupe", type: "block", hidden: true, content: { mod: "loupe" } };
+  const shown = { id: "loupe", type: "block", content: { mod: "loupe" } };
+  let panelLayout = row(hidden);
+  const herdr = herdrMock({
+    checking: () => false, props: () => ({}),
+    layout: () => panelLayout,
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "/work" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    exec: async (cmd, args, opts) => {
+      if (cmd === "find") findCalls++;
+      if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_A.pathOrUrl) {
+        aStarted = true;
+        await copyA.promise;
+      }
+      if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_B.pathOrUrl) {
+        bStarted = true;
+        await copyB.promise;
+      }
+      return exec(cmd, args, opts);
+    },
+  }, store);
+  const calls = [], tasks = [];
+  let timerCb = null;
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock(store).fs, ...gpui(calls) }, { fresh: true })).namespace;
+  const cx = {
+    focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {},
+    timer: { every(_ms, cb) { timerCb = cb; return {}; } },
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  await Promise.all(tasks); // bootstrap with the gallery hidden: nothing scans
+  assert.equal(findCalls, 0, "a hidden gallery never scans, even with a visible trigger");
+  assert.equal(inst.panelMode.scanGen, 0);
+
+  // Show the gallery and start a slow Quick Look open for image A.
+  panelLayout = row(shown);
+  inst.panelMode.items = [WINDOW_A, WINDOW_B];
+  inst.panelMode.selected = 0;
+  inst.panelMode.openSelected();
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.ok(aStarted, "A's transfer is in flight");
+
+  // Hide the gallery again (the trigger stays): the timer tick must notice,
+  // and A's late result must never pop.
+  panelLayout = row(hidden);
+  timerCb(cx);
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(findCalls, 0, "the hidden panel's timer tick starts no scan");
+  assert.equal(inst.panelMode.scanGen, 0);
+
+  // Re-show the panel BEFORE A lands: hiding must have invalidated A's open
+  // generation for good, so the late A never pops even while the panel is
+  // visible again (the trigger stays resident either way).
+  panelLayout = row(shown);
+
+  copyA.resolve();
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(herdr.calls.filter(([m]) => m === "openOverlay").length, 0,
+    "the in-flight open never pops, even after the panel hid and showed again");
+
+  // SECOND hide cycle with NO visible timer tick in between: re-show the
+  // panel, start slow request B, then hide AGAIN before any visible tick can
+  // re-register the tracker. The second hidden detection must still
+  // invalidate B - a boolean only refreshed by visible ticks must not gate
+  // the invalidation.
+  inst.panelMode.selected = 1;
+  inst.panelMode.openSelected();
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.ok(bStarted, "B's transfer is in flight");
+
+  panelLayout = row(hidden); // hide again BEFORE the next visible tick
+  timerCb(cx);
+  panelLayout = row(shown);  // re-show: B lands while the panel is visible
+
+  copyB.resolve();
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(herdr.calls.filter(([m]) => m === "openOverlay").length, 0,
+    "the second hide cycle also intercepts B - no late window after two hide/show rounds");
+});
+
+test("main.js: Shift chords and held repeats never open or close; bare keys still do", async () => {
+  const { store, fs } = fsMock();
+  const herdr = herdrMock({ exec: execWithPng(store) }, store);
+  const calls = [], tasks = [];
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui(calls) }, { fresh: true })).namespace;
+  const cx = {
+    focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, stop_propagation() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  await Promise.all(tasks.splice(0));
+  const pm = inst.panelMode;
+  pm.items = [WINDOW_A, WINDOW_B];
+  inst.render();
+  const key = recordedHandler(calls, "on_key_down");
+  const openedCount = () => herdr.calls.filter(([m]) => m === "openOverlay").length;
+
+  for (const mod of ["shift", "control", "alt", "platform", "function"]) {
+    key({ key: "space", modifiers: { [mod]: true } }, cx);
+    key({ key: "enter", modifiers: { [mod]: true } }, cx);
+    key({ key: "down", modifiers: { [mod]: true } }, cx);
+    key({ key: "up", modifiers: { [mod]: true } }, cx);
+  }
+  key({ key: "space", is_held: true }, cx);
+  key({ key: "enter", is_held: true }, cx);
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(openedCount(), 0, "modifier chords and held repeats never open Quick Look");
+  assert.equal(pm.selected, 0, "modified arrows do not page the panel");
+  key({ key: "enter" }, cx); // Positive control: a bare Enter does open.
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(openedCount(), 1, "a bare Enter still opens Quick Look (the filter is not a no-op)");
+
+  const window = await canvasView();
+  const windowKey = recordedHandler(window.render(), "on_key_down");
+  windowKey({ key: "escape", modifiers: { shift: true } }, window.cx);
+  windowKey({ key: "space", is_held: true }, window.cx);
+  windowKey({ key: "escape", is_held: true }, window.cx);
+  assert.ok(!window.herdr.calls.some(([m]) => m === "closeOverlay"), "Shift+Escape and held repeats never close the window");
+  windowKey({ key: "escape" }, window.cx);
+  assert.deepEqual(window.herdr.calls.filter(([m]) => m === "closeOverlay"), [["closeOverlay", "ov1"]], "a bare Escape still closes");
+});
+
+test("main.js WindowMode: leaving the canvas mid-drag ends the drag (no stale-anchor yank on re-entry)", async () => {
+  const { wm, cx, render } = await canvasView();
+  wm.setOneToOne();
+  wm.zoomBy(2);
+  const canvas = () => {
+    const calls = render();
+    const i = calls.findIndex(([m, id]) => m === "id" && id === "lp-canvas");
+    assert.ok(i >= 0, "canvas is present");
+    return calls.slice(i);
+  };
+  const handlers = canvas();
+  const down = recordedHandler(handlers, "on_mouse_down");
+  const move = recordedHandler(handlers, "on_mouse_move");
+  const hover = recordedHandler(handlers, "on_hover");
+  down({ position: { x: 112, y: 176 } }, cx);
+  assert.equal(wm.dragging, true, "the drag started inside the canvas");
+  hover(false); // GPUI stops delivering move/up once the pointer leaves.
+  assert.equal(wm.dragging, false, "hover-leave ends the drag");
+  const before = [wm.panX, wm.panY];
+  move({ position: { x: 300, y: 10 }, pressed_button: "left" }, cx);
+  assert.deepEqual([wm.panX, wm.panY], before, "re-entering with left held does not pull the image on the old anchor");
+});
+
+test("main.js: props.mode==='trigger' renders the lp-trigger button and toggles the layout with no scans", async () => {
+  const herdr = herdrMock({ checking: () => false, props: () => ({ mode: "trigger" }) });
+  const calls = [];
+  const ctx = makeContext();
+  const main = (await loadModule("main.js", ctx, { herdr, "fs/promises": fsMock().fs, ...gpui(calls) }, { fresh: true })).namespace;
+  let focusGrabs = 0;
+  const cx = {
+    focus_handle: () => ({ focus() { focusGrabs++; } }), notify() {},
+    timer: { every() { calls.push(["timer"]); } }, spawn() { calls.push(["spawn"]); },
+    write_to_clipboard() {},
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  assert.equal(inst.windowMode, null);
+  assert.equal(inst.panelMode, null);
+  assert.doesNotThrow(() => inst.render());
+  const ids = calls.filter(([m]) => m === "id").map(([, v]) => v);
+  assert.ok(ids.includes("lp-trigger-root") && ids.includes("lp-trigger"), "the footer wrapper and the trigger button are drawn");
+  const i = calls.findIndex(([m, v]) => m === "id" && v === "lp-trigger");
+  const click = calls.slice(i).find(([m]) => m === "on_click")[1];
+  assert.equal(typeof click, "function", "the trigger button is wired");
+  herdr.calls.length = 0;
+  click({}, { stop_propagation() {} });
+  assert.deepEqual(herdr.calls.filter(([c]) => c === "run"), [["run", "layout.toggle:loupe"]], "a click toggles the loupe layout");
+  assert.equal(focusGrabs, 0, "the trigger never steals focus");
+  assert.ok(!calls.some(([m]) => m === "timer" || m === "spawn" || m === "track_focus"), "no timers, tasks or focus tracking");
+  assert.ok(!herdr.calls.some(([c]) => ["exec", "hc", "notify", "openOverlay", "setShared"].includes(c)), "no scans or side effects");
 });

@@ -2,6 +2,22 @@ param([string]$Installer, [string]$InputCases)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+# StrictMode-safe property reads for the fixture's own assertions.
+function Get-PropSafe($Obj, $Name) {
+  if ($null -eq $Obj) { return $null }
+  if ($null -ne $Obj.PSObject.Properties[$Name]) { return $Obj.$Name }
+  return $null
+}
+function Get-PropPath($Obj, $Name, $Sub) {
+  $v = Get-PropSafe $Obj $Name
+  if ($null -eq $v) { return $null }
+  if ($null -ne $v.PSObject.Properties[$Sub]) { return $v.$Sub }
+  return $null
+}
+function Count-ById($Nodes, $Id) {
+  return @(@($Nodes) | Where-Object { $null -ne $_ -and (Get-PropSafe $_ 'id') -eq $Id }).Count
+}
+
 # Drive the REAL install.ps1 entry points (install, then -Uninstall over the
 # installed state) on this PowerShell engine. The stub herdr-app is a minimal
 # NATIVE console exe compiled once with Add-Type, so it undergoes the same
@@ -100,10 +116,10 @@ try {
     $testHome = Join-Path $root ('home-' + $case.name)
     $tmp = Join-Path $testHome 'tmp'
     New-Item -ItemType Directory -Force -Path $tmp, (Join-Path $testHome 'layouts') | Out-Null
-    # A real sheet container with a panel child: install inserts the managed
-    # block after the panel, uninstall removes it - so the uninstall really
-    # updates a config and must reload the running layout.
-    [IO.File]::WriteAllText((Join-Path $testHome 'layouts\Magpie.json'), '{"version":1,"root":{"id":"sheet","type":"container","children":[{"id":"panel","type":"block","children":[]}]}}')
+    # A real sheet container with a panel child AND a sidebar-footer: install
+    # inserts the managed block after the panel and wraps the footer into
+    # loupe-footer-row; uninstall removes the block and unwraps the row.
+    [IO.File]::WriteAllText((Join-Path $testHome 'layouts\Magpie.json'), '{"version":1,"root":{"id":"sheet","type":"container","children":[{"id":"panel","type":"block","children":[]},{"id":"sidebar-footer","type":"block","size":{"px":32},"content":{"mod":"statusbar"}}]}}')
     [IO.File]::WriteAllText((Join-Path $testHome 'keys.json'), '{"global":{}}')
 
     $env:HERDR_APP_HOME = $testHome
@@ -115,11 +131,23 @@ try {
     $statusLog = Join-Path $testHome 'status.log'
     $doLog = Join-Path $testHome 'do.log'
 
-    foreach ($action in @('install', 'uninstall')) {
+    # install -> reinstall -> uninstall over the installed state. The status
+    # probe count differs per step: install/uninstall rewrite configs (1 probe
+    # + possibly layout.switch), the idempotent reinstall rewrites NOTHING.
+    $layoutPath = Join-Path $testHome 'layouts\Magpie.json'
+    $manifestPath = Join-Path $testHome 'data\loupe\install-manifest.json'
+    $afterInstallText = $null
+    $steps = @(
+      @{ name = 'install';   uninstall = $false; statusCalls = 1 },
+      @{ name = 'reinstall'; uninstall = $false; statusCalls = 0 },
+      @{ name = 'uninstall'; uninstall = $true;  statusCalls = 1 }
+    )
+    foreach ($step in $steps) {
+      $action = $step.name
       if (Test-Path -LiteralPath $statusLog) { Remove-Item -LiteralPath $statusLog -Force }
       if (Test-Path -LiteralPath $doLog) { Remove-Item -LiteralPath $doLog -Force }
       $installArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $Installer)
-      if ($action -eq 'uninstall') { $installArgs += '-Uninstall' }
+      if ($step.uninstall) { $installArgs += '-Uninstall' }
       $outFile = Join-Path $root ('out-' + $case.name + '-' + $action + '.txt')
       $errFile = Join-Path $root ('err-' + $case.name + '-' + $action + '.txt')
       $ErrorActionPreference = 'Continue' # 5.1 raises NativeCommandError on redirected native stderr; the exit code below is the real signal.
@@ -141,15 +169,16 @@ try {
       if (Test-Path -LiteralPath $statusLog) {
         $statusCount = @([IO.File]::ReadAllLines($statusLog)) | Where-Object { $_.Trim() -eq 'status' } | Measure-Object | Select-Object -ExpandProperty Count
       }
-      if ($statusCount -ne 1) {
-        throw ('{0}/{1}: expected exactly 1 status call, saw {2}' -f $case.name, $action, $statusCount)
+      if ($statusCount -ne $step.statusCalls) {
+        throw ('{0}/{1}: expected {2} status call(s), saw {3}' -f $case.name, $action, $step.statusCalls, $statusCount)
       }
 
       $switches = @()
       if (Test-Path -LiteralPath $doLog) {
         $switches = @([IO.File]::ReadAllLines($doLog) | Where-Object { $_.Trim() } | ForEach-Object { ConvertFrom-Json $_ })
       }
-      $wantSwitch = [bool]$case.shouldSwitch
+      # The idempotent reinstall changes no config, so it never probes nor switches.
+      $wantSwitch = [bool]$case.shouldSwitch -and ($action -ne 'reinstall')
       if ($wantSwitch -and $switches.Count -ne 1) {
         throw ('{0}/{1}: expected exactly 1 layout.switch, saw {2}' -f $case.name, $action, $switches.Count)
       }
@@ -169,6 +198,52 @@ try {
       $leftovers = @(Get-ChildItem -LiteralPath $tmp -Filter 'loupe-status-*' -Force -ErrorAction SilentlyContinue)
       if ($leftovers.Count -ne 0) {
         throw ('{0}/{1}: status temp file survived: {2}' -f $case.name, $action, ($leftovers.Name -join ', '))
+      }
+
+      # ---- persistent footer ownership assertions ----
+      $layout = [IO.File]::ReadAllText($layoutPath) | ConvertFrom-Json
+      $rootKids = @($layout.root.children)
+      if ($action -eq 'install') {
+        $rows = @($rootKids | Where-Object { $null -ne $_ -and (Get-PropSafe $_ 'id') -eq 'loupe-footer-row' })
+        if ($rows.Count -ne 1) { throw ('{0}/install: expected exactly 1 loupe-footer-row, saw {1}' -f $case.name, $rows.Count) }
+        $rk = @($rows[0].children)
+        if ($rk.Count -ne 2) { throw ('{0}/install: row must hold footer + trigger, saw {1} children' -f $case.name, $rk.Count) }
+        if ((Get-PropSafe $rk[0] 'id') -ne 'sidebar-footer') { throw ('{0}/install: first child is not sidebar-footer' -f $case.name) }
+        if ((Get-PropPath $rk[0] 'size' 'weight') -ne 1) { throw ('{0}/install: wrapped footer must flex to weight 1' -f $case.name) }
+        if ((Get-PropSafe $rk[1] 'id') -ne 'loupe-trigger') { throw ('{0}/install: second child is not loupe-trigger' -f $case.name) }
+        if ((Get-PropPath $rk[1] 'content' 'mod') -ne 'loupe') { throw ('{0}/install: trigger mod wrong' -f $case.name) }
+        if (-not (Test-Path -LiteralPath $manifestPath)) { throw ('{0}/install: manifest missing' -f $case.name) }
+        $mf = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+        $fo = Get-PropSafe $mf 'footer'
+        if ((Get-PropSafe $fo 'rowId') -ne 'loupe-footer-row' -or (Get-PropSafe $fo 'triggerId') -ne 'loupe-trigger' -or (Get-PropSafe $fo 'wrappedId') -ne 'sidebar-footer') {
+          throw ('{0}/install: manifest footer ownership not recorded' -f $case.name)
+        }
+        if ((Get-PropPath $fo 'origSize' 'px') -ne 32) { throw ('{0}/install: manifest lost the pre-install footer size' -f $case.name) }
+        $afterInstallText = [IO.File]::ReadAllText($layoutPath)
+      }
+      elseif ($action -eq 'reinstall') {
+        if ([IO.File]::ReadAllText($layoutPath) -ne $afterInstallText) { throw ('{0}/reinstall: layout was rewritten' -f $case.name) }
+        if ((Count-ById $rootKids 'loupe-footer-row') -ne 1) { throw ('{0}/reinstall: rows duplicated or lost' -f $case.name) }
+        $rows = @($rootKids | Where-Object { $null -ne $_ -and (Get-PropSafe $_ 'id') -eq 'loupe-footer-row' })
+        $rk = @($rows[0].children)
+        if ($rk.Count -ne 2 -or (Count-ById $rk 'loupe-trigger') -ne 1) { throw ('{0}/reinstall: trigger nested or duplicated' -f $case.name) }
+        if ((Get-PropSafe $rk[0] 'id') -ne 'sidebar-footer') { throw ('{0}/reinstall: sidebar-footer lost from the row' -f $case.name) }
+        # The reinstall must CARRY the proven footer ownership into the new
+        # manifest: losing it would orphan the trigger on a later uninstall.
+        if (-not (Test-Path -LiteralPath $manifestPath)) { throw ('{0}/reinstall: manifest missing' -f $case.name) }
+        $mf2 = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+        $fo2 = Get-PropSafe $mf2 'footer'
+        if ((Get-PropSafe $fo2 'rowId') -ne 'loupe-footer-row' -or (Get-PropSafe $fo2 'triggerId') -ne 'loupe-trigger' -or (Get-PropSafe $fo2 'wrappedId') -ne 'sidebar-footer') {
+          throw ('{0}/reinstall: manifest lost footer ownership' -f $case.name)
+        }
+        if ((Get-PropPath $fo2 'origSize' 'px') -ne 32) { throw ('{0}/reinstall: manifest lost the pre-install footer size' -f $case.name) }
+      }
+      else {
+        if ((Count-ById $rootKids 'loupe-footer-row') -ne 0) { throw ('{0}/uninstall: loupe-footer-row survived' -f $case.name) }
+        if ((Count-ById $rootKids 'loupe-trigger') -ne 0) { throw ('{0}/uninstall: loupe-trigger survived' -f $case.name) }
+        $footers = @($rootKids | Where-Object { $null -ne $_ -and (Get-PropSafe $_ 'id') -eq 'sidebar-footer' })
+        if ($footers.Count -ne 1) { throw ('{0}/uninstall: sidebar-footer not restored, saw {1}' -f $case.name, $footers.Count) }
+        if ((Get-PropPath $footers[0] 'size' 'px') -ne 32) { throw ('{0}/uninstall: restored footer lost its original size' -f $case.name) }
       }
     }
   }

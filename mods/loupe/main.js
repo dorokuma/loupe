@@ -55,7 +55,9 @@ function isVisibleInLayout(root, modName) {
   const walk = (node, vis) => {
     if (!node || typeof node !== "object") return;
     const v = vis && node.hidden !== true;
-    if (node.content && node.content.mod === modName) { found = true; if (v) visible = true; }
+    // The persistent sidebar trigger carries the SAME mod name; only the
+    // gallery panel node decides visibility, never the always-on trigger.
+    if (node.content && node.content.mod === modName && !(node.content.props && node.content.props.mode === "trigger")) { found = true; if (v) visible = true; }
     if (Array.isArray(node.children)) {
       const active = node.type === "stack" && typeof node.active === "string" ? node.active : "";
       for (const c of node.children) walk(c, active ? (v && c && c.id === active) : v);
@@ -95,10 +97,21 @@ function barButton(t, id, txt, act) {
     .on_click((_e, cx) => act(cx)).child(txt);
 }
 
-/** True for the Escape key, whatever spelling the host reports. */
-function isEscapeKey(e) {
-  const raw = String((e && (e.key || e.keystroke)) || "").toLowerCase();
-  return raw === "escape";
+function keyName(e) {
+  return String(e?.key || e?.keystroke || "").toLowerCase();
+}
+
+/** A BARE action key carries NO modifier at all. The host's `key` string
+ *  never includes modifiers, so Shift+Space / Ctrl+Enter chords arrive with
+ *  the same key name - only the full modifier fields can tell them apart. */
+function isBare(e) {
+  const m = e?.modifiers || {};
+  return !(m.control || m.alt || m.platform || m.shift || m.function);
+}
+
+function isPlainSpace(e) {
+  const key = keyName(e);
+  return (key === "space" || key === " ") && isBare(e);
 }
 
 /**
@@ -107,7 +120,7 @@ function isEscapeKey(e) {
  * names them differently cannot silently disable paging.
  */
 function arrowDir(e) {
-  const raw = String((e && (e.key || e.keystroke)) || "").toLowerCase().replace(/[^a-z]/g, "");
+  const raw = keyName(e).replace(/[^a-z]/g, "");
   if (raw === "left" || raw === "arrowleft") return -1;
   if (raw === "right" || raw === "arrowright") return 1;
   return 0;
@@ -124,7 +137,7 @@ function iconButton(id, iconName, tip, onClick, t) {
 }
 
 /** Open an item in a floating window (shared by panel and link handler). */
-async function popWindow(item) {
+async function popWindow(item, isStale = null) {
   if (!item) return;
   const popDeadline = Date.now() + PREVIEW_BUDGET_MS;
   try {
@@ -135,6 +148,10 @@ async function popWindow(item) {
         { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
         Date.now() + PREVIEW_BUDGET_MS,
       );
+      // A newer open request superseded this one (or the panel closed): drop
+      // the late result instead of replacing a newer window or re-popping a
+      // closed one under the same key.
+      if (isStale && isStale()) return;
       if (Date.now() >= popDeadline) return; // drop popup at/past the shared budget
     }
     const budgetW = 960, budgetH = 740 - 68;
@@ -147,6 +164,9 @@ async function popWindow(item) {
       props: { mode: "window", item: full },
     });
   } catch (e) {
+    // A superseded request must not warn either: when a newer open already
+    // landed (or the panel closed / hid), the stale failure stays silent.
+    if (isStale && isStale()) return;
     notify({ title: "Loupe", body: e && e.message ? e.message : String(e), level: "warning" });
   }
 }
@@ -154,6 +174,28 @@ async function popWindow(item) {
 /* ------------------------------------------------------------------ */
 /* Floating window mode                                                */
 /* ------------------------------------------------------------------ */
+/** Center any axis that fits; otherwise stop panning exactly at the edges. */
+function clampPan(panX, panY, drawW, drawH, vw, vh) {
+  const maxX = (drawW - vw) / 2;
+  const maxY = (drawH - vh) / 2;
+  return {
+    panX: maxX > 0 ? Math.max(-maxX, Math.min(maxX, panX)) : 0,
+    panY: maxY > 0 ? Math.max(-maxY, Math.min(maxY, panY)) : 0,
+  };
+}
+
+function hasPoint(p) {
+  return Number.isFinite(p?.x) && Number.isFinite(p?.y);
+}
+
+function wheelPoint(e) {
+  if (hasPoint(e.local_position)) return e.local_position;
+  if (hasPoint(e.position) && hasPoint(e.bounds)) {
+    return { x: e.position.x - e.bounds.x, y: e.position.y - e.bounds.y };
+  }
+  return null;
+}
+
 class WindowMode {
   constructor(host) {
     this.host = host;
@@ -161,6 +203,13 @@ class WindowMode {
     this.item = p.item || null;
     this.mode = "fit";
     this.scale = 1;
+    this.panX = 0;
+    this.panY = 0;
+    this.dragging = false;
+    this.dragStartX = 0;
+    this.dragStartY = 0;
+    this.dragOriginPanX = 0;
+    this.dragOriginPanY = 0;
     this.viewport = { width: 0, height: 0 };
     this.winWidth = 0;    // measured overlay width for the narrow-bar guard
     // Recent-image gallery this window discovers for itself: opened without an
@@ -214,7 +263,11 @@ class WindowMode {
     this.targetKey = this.itemIdentity(item);
     this.error = null;
     this.loading = true;
-    if (!opts?.preserveView || this.targetKey !== this.itemIdentity(this.item)) this.mode = "fit";
+    // Whether the view survives this switch is decided NOW (against the item
+    // still on the canvas) but APPLIED only when the image lands: resetting at
+    // request time would let zooms/drags made on the still-visible old image
+    // during the wait be inherited by the new one.
+    const keepView = opts?.preserveView === true && this.targetKey === this.itemIdentity(this.item);
     this.host.cxNotify();
     const seq = ++this.loadSeq;
     const deadlineMs = Date.now() + PREVIEW_BUDGET_MS;
@@ -228,7 +281,22 @@ class WindowMode {
         );
         if (seq !== this.loadSeq || this.host.closed) return; // a newer page won
         if (Date.now() >= deadlineMs) throw new Error(timeoutMessage);
+        if (keepView) {
+          // Same image re-verified (e.g. Refresh): end any stale drag, then
+          // clampPan tightens the pan to the NEW image's dimensions.
+          this.dragging = false;
+        } else {
+          // Switching images: land in Fit, centered, with no drag, so a zoom
+          // or drag made on the old image while this one loaded cannot carry
+          // over into the new view.
+          this.mode = "fit";
+          this.scale = 1;
+          this.panX = 0;
+          this.panY = 0;
+          this.dragging = false;
+        }
         this.item = cached;
+        this.panTo(this.panX, this.panY);
       } catch (e) {
         if (seq !== this.loadSeq || this.host.closed) return;
         const message = Date.now() >= deadlineMs ? timeoutMessage : (e?.message || String(e));
@@ -320,13 +388,115 @@ class WindowMode {
     if (!started) this.scanning = false;
   }
 
-  zoomBy(factor) {
-    if (this.mode === "fit") { this.mode = "manual"; this.scale = 1; }
-    this.scale = Math.min(8, Math.max(0.1, this.scale * factor));
+  canvasBox() {
+    const z = zoom();
+    const vw = this.viewport.width / z, vh = this.viewport.height / z;
+    const natW = this.item?.width || 800, natH = this.item?.height || 600;
+    // Keep the Fit inset, but use the full canvas for centering and panning.
+    const scale = this.mode === "fit"
+      ? Math.min(8, Math.max(1, vw - 16) / natW, Math.max(1, vh - 16) / natH)
+      : this.scale;
+    const drawW = natW * scale, drawH = natH * scale;
+    const measured = vw > 0 && vh > 0;
+    return { vw, vh, drawW, drawH, scale, measured, canPan: measured && (drawW > vw || drawH > vh) };
+  }
+
+  imagePosition({ vw, vh, drawW, drawH }) {
+    const { panX, panY } = clampPan(this.panX, this.panY, drawW, drawH, vw, vh);
+    return {
+      imgLeft: Math.round((vw - drawW) / 2 + panX),
+      imgTop: Math.round((vh - drawH) / 2 + panY),
+    };
+  }
+
+  panTo(x, y, { vw, vh, drawW, drawH } = this.canvasBox()) {
+    const { panX, panY } = clampPan(x, y, drawW, drawH, vw, vh);
+    const changed = panX !== this.panX || panY !== this.panY;
+    this.panX = panX;
+    this.panY = panY;
+    return changed;
+  }
+
+  zoomBy(factor, focalX, focalY) {
+    const before = this.canvasBox();
+    const { vw, vh, drawW: w0, drawH: h0, measured } = before;
+    const baseScale = measured || this.mode === "manual" ? before.scale : 1;
+    const nextScale = Math.min(8, Math.max(0.1, baseScale * factor));
+    // Fit can be below the minimum manual scale; zooming out must not enlarge it.
+    if (nextScale === baseScale || (factor < 1 && nextScale > baseScale)) return;
+    const { imgLeft, imgTop } = this.imagePosition(before);
+    this.mode = "manual";
+    this.scale = nextScale;
+    if (measured) {
+      const x = focalX ?? vw / 2, y = focalY ?? vh / 2;
+      const u = (x - imgLeft) / w0, v = (y - imgTop) / h0;
+      const after = this.canvasBox();
+      const { drawW: w1, drawH: h1 } = after;
+      this.panTo(x - u * w1 - (vw - w1) / 2, y - v * h1 - (vh - h1) / 2, after);
+    }
     this.host.cxNotify();
   }
-  setFit() { this.mode = "fit"; this.host.cxNotify(); }
-  setOneToOne() { this.mode = "manual"; this.scale = 1; this.host.cxNotify(); }
+
+  resetFit() {
+    this.mode = "fit";
+    this.panX = 0;
+    this.panY = 0;
+    this.dragging = false;
+  }
+
+  setFit() { this.resetFit(); this.host.cxNotify(); }
+
+  setOneToOne() {
+    this.mode = "manual";
+    this.scale = 1;
+    this.panTo(this.panX, this.panY);
+    this.host.cxNotify();
+  }
+
+  scrollCanvas(e) {
+    const dy = e.delta?.y || 0;
+    // GPUI reports event geometry in window pixels, not zoomed style units.
+    const z = zoom();
+    if (e.modifiers?.control || e.modifiers?.platform) {
+      if (dy === 0) return;
+      const p = wheelPoint(e);
+      const factor = dy > 0 ? 1.1 : 1 / 1.1;
+      if (p) this.zoomBy(factor, p.x / z, p.y / z);
+      else this.zoomBy(factor);
+    } else if (this.panTo(this.panX + (e.delta?.x || 0) / z, this.panY + dy / z)) {
+      this.host.cxNotify();
+    }
+  }
+
+  startDrag(e) {
+    const box = this.canvasBox();
+    const p = e.position ?? e.local_position;
+    if (!box.canPan || !hasPoint(p)) return;
+    this.panTo(this.panX, this.panY, box);
+    this.dragging = true;
+    this.dragStartX = p.x;
+    this.dragStartY = p.y;
+    this.dragOriginPanX = this.panX;
+    this.dragOriginPanY = this.panY;
+    this.host.cxNotify();
+  }
+
+  moveDrag(e) {
+    if (!this.dragging) return;
+    if (e.pressed_button !== "left") { this.endDrag(); return; }
+    const p = e.position ?? e.local_position;
+    if (!hasPoint(p)) return;
+    const z = zoom();
+    const x = this.dragOriginPanX + (p.x - this.dragStartX) / z;
+    const y = this.dragOriginPanY + (p.y - this.dragStartY) / z;
+    if (this.panTo(x, y)) this.host.cxNotify();
+  }
+
+  endDrag() {
+    if (!this.dragging) return;
+    this.dragging = false;
+    this.host.cxNotify();
+  }
 
   copyPath() {
     try { this.host.cxWriteToClipboard(this.item?.displayPath || this.item?.pathOrUrl || ""); }
@@ -422,41 +592,48 @@ class WindowMode {
         .cursor_pointer().on_click((_e, cx) => { this.refresh(cx); }).child("Refresh"));
   }
 
+  canvas() {
+    const box = this.canvasBox();
+    const { imgLeft, imgTop } = this.imagePosition(box);
+    const canvas = div().id("lp-canvas").relative().flex_1().min_h(0).overflow_hidden()
+      .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.startDrag(e); })
+      .on_mouse_move((e) => this.moveDrag(e))
+      .on_mouse_up("left", () => this.endDrag())
+      // Element-level move/up only arrive while hovering THIS element: a drag
+      // released outside the canvas (e.g. on the status bar) would otherwise
+      // leave the old anchor armed, and re-entering with left held would yank
+      // the image. Ending the drag on hover-leave covers that boundary.
+      .on_hover((hovered) => { if (!hovered && this.dragging) this.endDrag(); })
+      .on_size_change((size, cx) => {
+        this.viewport = { width: size.width, height: size.height };
+        if (size.width > 0) this.winWidth = size.width;
+        this.panTo(this.panX, this.panY);
+        cx.notify();
+      })
+      .on_scroll_wheel((e) => this.scrollCanvas(e))
+      .on_pinch((e) => {
+        if (e.touch_phase === "moved" && Math.abs(e.delta) > 0.001) this.zoomBy(1 + e.delta);
+      });
+    if (box.canPan) {
+      if (this.dragging) canvas.cursor_grabbing();
+      else canvas.cursor_grab();
+    }
+    return canvas.child(image(this.item.relPath).absolute().left(imgLeft).top(imgTop).w(box.drawW).h(box.drawH));
+  }
+
   render(t) {
     const root = v_flex().id("lp-window-root").track_focus(this.host.handle).size_full().bg(t.popover)
       .on_key_down((e, cx) => {
-        if (isEscapeKey(e)) { this.close(); cx.stop_propagation(); return; }
-        const dir = arrowDir(e);
+        // Open/close keys reject held repeats (a long-pressed Space must not
+        // let the repeat key immediately close the window it just opened) and
+        // any modifier chord; arrows page only as bare keys.
+        if (!e.is_held && isBare(e) && (keyName(e) === "escape" || isPlainSpace(e))) { this.close(); cx.stop_propagation(); return; }
+        const dir = isBare(e) ? arrowDir(e) : 0;
         if (dir !== 0 && this.gallery.length > 1) { this.page(dir); cx.stop_propagation(); }
       })
       .child(this.topBar(t));
     if (!this.item) return root.child(this.emptyBody(t));
-
-    const z = zoom();
-    const availW = Math.max(40, this.viewport.width / z - 16);
-    const availH = Math.max(40, this.viewport.height / z - 16);
-    const { drawW, drawH } = computeFitBox({
-      width: this.item.width || 800, height: this.item.height || 600,
-      availW, availH, mode: this.mode, scale: this.scale,
-    });
-    return root
-      // Canvas: scrollable, wheel/pinch zoom, size tracking.
-      .child(div().relative().flex_1().min_h(0).overflow_scroll()
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_size_change((size, cx) => {
-          this.viewport = { width: size.width, height: size.height };
-          if (size && size.width > 0) this.winWidth = size.width;
-          cx.notify();
-        })
-        .on_scroll_wheel((e) => {
-          // Only Ctrl+wheel zoom; plain wheel must keep scrolling the canvas.
-          if (e.modifiers && e.modifiers.control) this.zoomBy((e.delta?.y || 0) > 0 ? 1 / 1.1 : 1.1);
-        })
-        .on_pinch((e) => {
-          if (e.touch_phase === "moved" && Math.abs(e.delta) > 0.001) this.zoomBy(1 + e.delta);
-        })
-        .child(div().w(drawW + 16).h(drawH + 16).flex().items_center().justify_center()
-          .child(image(this.item.relPath).w(drawW).h(drawH).flex_none())))
+    return root.child(this.canvas())
       // Bottom bar: full original path/URL + size.
       .child(h_flex().flex_none().h(28).px(12).items_center().border_t(1).border_color(t.border)
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -484,6 +661,7 @@ class PanelMode {
     this.scanGen = 0;       // monotonically increasing focus generation
     this.scanInFlight = 0;  // merge overlapping scans
     this.previewSeq = 0;    // monotonically increasing preview request id
+    this.openSeq = 0;       // monotonically increasing Quick Look open request id
     this.panelWidth = 320;  // overridden by measured width via on_size_change
   }
 
@@ -511,7 +689,8 @@ class PanelMode {
       try {
         const items = await discoverRecentImages(ctx);
         // Drop stale results from an older focus and from a hidden/closed panel.
-        if (gen !== this.scanGen || this.host.closed || !panelVisible()) return;
+        if (gen !== this.scanGen || this.host.closed) return;
+        if (!panelVisible()) { this.host.notePanelHidden(); return; }
         this.items = items;
         if (this.selected >= this.items.length) this.selected = 0;
         this.error = null;
@@ -597,6 +776,43 @@ class PanelMode {
     this.host.cxWriteToClipboard(item.pathOrUrl || "");
   }
 
+  select(i, cx) {
+    this.selected = i;
+    this.host.cxNotify();
+    this.ensurePreview(cx);
+  }
+
+  openSelected() {
+    const item = this.items[this.selected];
+    if (!item) return;
+    // Request generation: only the LATEST open request may pop. A slow image
+    // (e.g. a remote pull) that lands after a newer open must not replace the
+    // newer window, nor re-open one the user already closed, under the shared
+    // key "loupe".
+    const seq = ++this.openSeq;
+    popWindow(this.preview || item, () => seq !== this.openSeq || this.host.closed || !panelVisible());
+  }
+
+  /** Bump the open generation so EVERY in-flight Quick Look request turns
+   * stale: the host calls this when the gallery hides, and a request that
+   * lands after the panel hid (or after it hid and showed again) can never
+   * pop a window. */
+  invalidateOpen() { this.openSeq++; }
+
+  onKeyDown(e, cx) {
+    if (!this.items.length) return;
+    const key = keyName(e);
+    let delta = 0;
+    if (key === "down" || key === "arrowdown") delta = isBare(e) ? 1 : 0;
+    else if (key === "up" || key === "arrowup") delta = isBare(e) ? -1 : 0;
+    if (delta) {
+      const i = Math.max(0, Math.min(this.items.length - 1, this.selected + delta));
+      if (i !== this.selected) this.select(i, cx);
+    } else if (!e.is_held && isBare(e) && (key === "enter" || isPlainSpace(e))) this.openSelected();
+    else return;
+    cx.stop_propagation();
+  }
+
   badgeColor(source, t) {
     return source === "terminal" ? t.accent : t.muted;
   }
@@ -605,7 +821,8 @@ class PanelMode {
   }
 
   render(t) {
-    const body = v_flex().size_full().min_h(0);
+    const body = v_flex().id("lp-panel-root").track_focus(this.host.handle).size_full().min_h(0)
+      .on_key_down((e, cx) => this.onKeyDown(e, cx));
     if (!this.bare) body.bg(t.background).rounded(10).border_1().border_color(t.border);
 
     // Header
@@ -651,7 +868,7 @@ class PanelMode {
         .child(div().text_size(10).font_semibold().text_color(this.badgeColor(item.source, t))
           .child(this.badgeText(item.source)))
         .child(div().flex_1().truncate().text_size(11).text_color(t.foreground).child(baseName(item.pathOrUrl)))
-        .child(iconButton("lp-pv-open", "expand", "", () => popWindow(pv || item), t))
+        .child(iconButton("lp-pv-open", "expand", "", () => this.openSelected(), t))
         .child(iconButton("lp-pv-copy", "copy", "", (cx) => this.copyPath(cx), t))
         .child(iconButton("lp-pv-del", "trash", "", (cx) => this.deleteOne(cx), t)));
       card.child(div().text_size(10).text_color(t.dim).truncate()
@@ -665,10 +882,9 @@ class PanelMode {
       let row = h_flex().id(`lp-row-${i}`).px(10).py(6).gap(6).items_center()
         .cursor_pointer()
         .on_mouse_down("left", (e, cx) => {
-          this.selected = i;
-          if (e.click_count >= 2) popWindow(this.preview || item);
-          this.host.cxNotify();
-          this.ensurePreview(cx);
+          this.host.handle.focus();
+          this.select(i, cx);
+          if (e.click_count >= 2) this.openSelected();
           cx.stop_propagation();
         })
         .when(active, (el) => el.bg(t.hover))
@@ -690,26 +906,54 @@ class PanelMode {
 }
 
 /* ------------------------------------------------------------------ */
+/* Persistent trigger button (sidebar footer, props.mode === "trigger") */
+/* ------------------------------------------------------------------ */
+class TriggerMode {
+  constructor(host) { this.host = host; }
+
+  /**
+   * A bare toggle button for the layout's sidebar footer: no focus grab, no
+   * scan, no timer - the footer must never steal the terminal's keyboard nor
+   * start work on its own. Clicking toggles the right-side gallery.
+   */
+  render(t) {
+    return h_flex().id("lp-trigger-root").w_full().h_full().items_center().justify_center().px(4)
+      .child(div().id("lp-trigger").flex_none().h(24).px(8).rounded(6)
+        .flex().items_center().justify_center().gap(6).text_size(12).text_color(t.foreground)
+        .cursor_pointer().hover((s) => s.bg(t.hover))
+        .on_click((_e, _cx) => run("layout.toggle:loupe"))
+        .child(svg(ICON("loupe")).size(14).text_color(t.accent))
+        .child("Loupe"));
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* View host                                                          */
 /* ------------------------------------------------------------------ */
 export default class Loupe extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
     this.closed = false;
+    this.panelWasVisible = true; // panel-visibility transition tracker
     this.cxRef = cx;
     this.panelWidth = 320;
     this.windowMode = null;
     this.panelMode = null;
+    this.triggerMode = null;
     this.timer = null;
     const p = props() || {};
     const isWindow = p.mode === "window" || Boolean(p.overlay);
     if (isWindow) this.windowMode = new WindowMode(this);
+    else if (p.mode === "trigger") this.triggerMode = new TriggerMode(this);
     else this.panelMode = new PanelMode(this);
 
     // No side effects during `herdr-app check`.
     if (checking?.()) return;
 
-    try { this.handle.focus(); } catch (_) { /* not focusable in overlay */ }
+    // Do not steal typing from the terminal when the side panel appears.
+    if (this.windowMode) {
+      try { this.handle.focus(); } catch (_) { /* not focusable in overlay */ }
+    }
     if (this.windowMode && !this.windowMode.item) {
       // Opened without an item (mod.open / command palette): discover the
       // recent images and show the newest, so an empty window is useful and
@@ -726,7 +970,9 @@ export default class Loupe extends View {
     if (this.panelMode) {
       try {
         this.timer = cx.timer.every(PANEL_REFRESH_MS, (cx2) => {
-          if (this.closed || !panelVisible()) return;
+          if (this.closed) return;
+          if (!panelVisible()) { this.notePanelHidden(); return; }
+          this.panelWasVisible = true;
           // Periodic refresh is unconditional: new output must appear even
           // when a previous scan already produced results. refresh() merges
           // in-flight tasks and applies generation guards.
@@ -746,6 +992,21 @@ export default class Loupe extends View {
   }
 
   cxNotify() { try { this.cxRef?.notify?.(); } catch (_) { /* stale cx */ } }
+  /**
+   * The gallery panel just went hidden (the trigger stays visible): bump the
+   * open generation so any in-flight Quick Look request turns stale and can
+   * never pop a window after the panel is gone.
+   */
+  notePanelHidden() {
+    // Invalidate the SAME generation openSelected() reads (PanelMode.openSeq),
+    // not a field on the host: otherwise a request that lands after the panel
+    // hid - or after it hid and showed again - would still pop. EVERY hidden
+    // detection invalidates unconditionally: gating on panelWasVisible would
+    // miss a hide that happens before any visible timer tick re-registers the
+    // panel (hide -> show -> slow open -> hide again before the next tick).
+    this.panelWasVisible = false;
+    this.panelMode?.invalidateOpen?.();
+  }
   cxWriteToClipboard(text) { try { this.cxRef?.write_to_clipboard?.(text); } catch (_) { /* unavailable */ } }
   /** @returns {boolean} true only if cx.spawn actually scheduled the task. */
   spawn(fn) {
@@ -765,6 +1026,7 @@ export default class Loupe extends View {
   render(cx) {
     const t = theme();
     if (this.windowMode) return this.windowMode.render(t);
+    if (this.triggerMode) return this.triggerMode.render(t);
     if (this.panelMode) {
       this.panelMode.host = this;
       return this.panelMode.render(t);

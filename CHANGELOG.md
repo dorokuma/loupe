@@ -6,6 +6,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-10
+
+### Added
+
+- **Floating-window zoom and pan**: Ctrl/Cmd + wheel zooms around the pointer, keeping the image point under it wherever the canvas edges allow. Drag an oversized image with the left mouse button or pan it with the plain wheel; Fit centers it again.
+- **Quick Look keyboard preview**: click a gallery row to focus the panel, then use Up/Down to select an image and Space or Enter to open it. Press Space or Escape to close the floating window.
+- **Persistent sidebar trigger button (Option 2)**: the installers now embed a compact always-visible `Loupe` button into the layout's `sidebar-footer` — the footer is wrapped in place into a 32px `loupe-footer-row` holding the original footer at weight 1 plus a 78px `loupe-trigger` block that toggles the gallery with one click. Layouts without a `sidebar-footer` are skipped silently, reinstalling is idempotent (no extra layout reload, and same-row controls you added survive), and `--uninstall` / `-Uninstall` removes the Loupe panel node, shortcut and trigger it added. After removing its own `loupe-trigger`, uninstall unwraps and restores the original `sidebar-footer` in place only if it is the sole remaining child, its `size` is still `{ weight: 1 }`, and the wrapping row's attributes and `{ px: 32 }` size are unchanged. Non-conflicting content edits stay with the restored footer. Otherwise, the wrapping row and its remaining children are left unchanged.
+
+### Changed
+
+- **A1 Pure Iris artwork**: replaced the dark and light logos and hero banners with the new vector designs.
+
+### Fixed
+
+- **Floating-window wheel direction**: scrolling up zooms in, scrolling down zooms out, and a zero vertical delta leaves zoom unchanged.
+
 ## [0.1.1] - 2026-12-10
 
 ### Fixed
