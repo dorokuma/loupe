@@ -55,7 +55,9 @@ function isVisibleInLayout(root, modName) {
   const walk = (node, vis) => {
     if (!node || typeof node !== "object") return;
     const v = vis && node.hidden !== true;
-    if (node.content && node.content.mod === modName) { found = true; if (v) visible = true; }
+    // The persistent sidebar trigger carries the SAME mod name; only the
+    // gallery panel node decides visibility, never the always-on trigger.
+    if (node.content && node.content.mod === modName && !(node.content.props && node.content.props.mode === "trigger")) { found = true; if (v) visible = true; }
     if (Array.isArray(node.children)) {
       const active = node.type === "stack" && typeof node.active === "string" ? node.active : "";
       for (const c of node.children) walk(c, active ? (v && c && c.id === active) : v);
@@ -162,6 +164,9 @@ async function popWindow(item, isStale = null) {
       props: { mode: "window", item: full },
     });
   } catch (e) {
+    // A superseded request must not warn either: when a newer open already
+    // landed (or the panel closed / hid), the stale failure stays silent.
+    if (isStale && isStale()) return;
     notify({ title: "Loupe", body: e && e.message ? e.message : String(e), level: "warning" });
   }
 }
@@ -684,7 +689,8 @@ class PanelMode {
       try {
         const items = await discoverRecentImages(ctx);
         // Drop stale results from an older focus and from a hidden/closed panel.
-        if (gen !== this.scanGen || this.host.closed || !panelVisible()) return;
+        if (gen !== this.scanGen || this.host.closed) return;
+        if (!panelVisible()) { this.host.notePanelHidden(); return; }
         this.items = items;
         if (this.selected >= this.items.length) this.selected = 0;
         this.error = null;
@@ -784,7 +790,7 @@ class PanelMode {
     // newer window, nor re-open one the user already closed, under the shared
     // key "loupe".
     const seq = ++this.openSeq;
-    popWindow(this.preview || item, () => seq !== this.openSeq || this.host.closed);
+    popWindow(this.preview || item, () => seq !== this.openSeq || this.host.closed || !panelVisible());
   }
 
   onKeyDown(e, cx) {
@@ -922,6 +928,7 @@ export default class Loupe extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
     this.closed = false;
+    this.panelWasVisible = true; // panel-visibility transition tracker
     this.cxRef = cx;
     this.panelWidth = 320;
     this.windowMode = null;
@@ -957,7 +964,9 @@ export default class Loupe extends View {
     if (this.panelMode) {
       try {
         this.timer = cx.timer.every(PANEL_REFRESH_MS, (cx2) => {
-          if (this.closed || !panelVisible()) return;
+          if (this.closed) return;
+          if (!panelVisible()) { this.notePanelHidden(); return; }
+          this.panelWasVisible = true;
           // Periodic refresh is unconditional: new output must appear even
           // when a previous scan already produced results. refresh() merges
           // in-flight tasks and applies generation guards.
@@ -977,6 +986,14 @@ export default class Loupe extends View {
   }
 
   cxNotify() { try { this.cxRef?.notify?.(); } catch (_) { /* stale cx */ } }
+  /**
+   * The gallery panel just went hidden (the trigger stays visible): bump the
+   * open generation so any in-flight Quick Look request turns stale and can
+   * never pop a window after the panel is gone.
+   */
+  notePanelHidden() {
+    if (this.panelWasVisible !== false) { this.panelWasVisible = false; this.openSeq++; }
+  }
   cxWriteToClipboard(text) { try { this.cxRef?.write_to_clipboard?.(text); } catch (_) { /* unavailable */ } }
   /** @returns {boolean} true only if cx.spawn actually scheduled the task. */
   spawn(fn) {

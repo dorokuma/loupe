@@ -118,9 +118,19 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     const bin = join(dir, "bin");
     mkdirSync(bin);
     writeFileSync(join(bin, "herdr-app"), fakeHerdr, { mode: 0o700 });
-    const home = join(dir, "home");
+    const mkHome = (name) => {
+      const h = join(dir, name);
+      mkdirSync(join(h, "layouts"), { recursive: true });
+      return h;
+    };
+    const makeEnv = (home) => ({
+      ...process.env, HERDR_APP_HOME: home, HOME: home, TMPDIR: dir,
+      PATH: bin + delimiter + process.env.PATH, LOUPE_TEST_CALLS: join(home, "calls"),
+      LOUPE_TEST_RAW_NUL: "0", LOUPE_TEST_STATUS: '{"layout":"Magpie"}',
+      LOUPE_TEST_STATUS_RC: "0", LOUPE_TEST_FAIL_STEP: "", LOUPE_TEST_ROLLBACK_FAIL: "",
+    });
+    const home = mkHome("home");
     const layouts = join(home, "layouts");
-    mkdirSync(layouts, { recursive: true });
     // Baseline WITHOUT link_handlers on purpose: the installer adds them and
     // the uninstaller must remove them again for a byte-identical restore.
     const baseline = {
@@ -136,12 +146,7 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     writeFileSync(join(layouts, "Magpie.json"), baselineText);
     writeFileSync(join(home, "keys.json"), '{\n  "global": {}\n}\n');
     const log = join(home, "calls");
-    const env = {
-      ...process.env, HERDR_APP_HOME: home, HOME: home, TMPDIR: dir,
-      PATH: bin + delimiter + process.env.PATH, LOUPE_TEST_CALLS: log,
-      LOUPE_TEST_RAW_NUL: "0", LOUPE_TEST_STATUS: '{"layout":"Magpie"}',
-      LOUPE_TEST_STATUS_RC: "0", LOUPE_TEST_FAIL_STEP: "", LOUPE_TEST_ROLLBACK_FAIL: "",
-    };
+    const env = makeEnv(home);
     const sha256 = (s) => createHash("sha256").update(s).digest("hex");
 
     // 1) install: sidebar-footer is wrapped in place into loupe-footer-row.
@@ -158,7 +163,10 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
       content: { mod: "loupe", props: { mode: "trigger" } },
     });
     const manifest = JSON.parse(readFileSync(join(home, "data/loupe/install-manifest.json"), "utf8"));
-    assert.deepEqual(manifest.footer.node.size, { px: 32 }, "the manifest kept the pre-install footer size");
+    assert.deepEqual(manifest.footer, {
+      rowId: "loupe-footer-row", triggerId: "loupe-trigger",
+      wrappedId: "sidebar-footer", origSize: { px: 32 },
+    }, "the manifest records STRUCTURED footer ownership with the pre-install size");
     assert.ok(installed.root.children.some((c) => c.id === "loupe"), "the panel block was still added");
 
     // 2) idempotent reinstall: identical bytes and ZERO layout reloads.
@@ -175,6 +183,47 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     const restored = readFileSync(join(layouts, "Magpie.json"), "utf8");
     assert.equal(restored, baselineText, "uninstall restores the baseline bytes exactly");
     assert.equal(sha256(restored), sha256(baselineText), "the restored Magpie.json sha256 matches the pre-install baseline");
+
+    // 4) user-modified scenario: after install the user edits the footer and
+    // adds a same-row widget. Reinstall must keep BOTH; uninstall must drop
+    // only loupe-trigger and preserve everything the user owns.
+    const home2 = mkHome("home-edited");
+    const layouts2 = join(home2, "layouts");
+    writeFileSync(join(layouts2, "Magpie.json"), baselineText);
+    writeFileSync(join(home2, "keys.json"), '{\n  "global": {}\n}\n');
+    const env2 = makeEnv(home2);
+    const log2 = join(home2, "calls");
+    writeFileSync(log2, "");
+    run("bash", [rootPath("../install.sh")], env2, "footer install (edited)");
+    const installed2 = JSON.parse(readFileSync(join(layouts2, "Magpie.json"), "utf8"));
+    const row2 = installed2.root.children.find((c) => c.id === "loupe-footer-row");
+    assert.ok(row2, "the edited home also got its footer wrapped");
+    // Simulate the user: edit the wrapped footer and add a same-row widget.
+    row2.children[0].content.extra = "user-edit";
+    row2.children.push({ id: "my-widget", type: "block", size: { px: 50 } });
+    const editedText = JSON.stringify(installed2, null, 2) + "\n";
+    writeFileSync(join(layouts2, "Magpie.json"), editedText);
+
+    // Reinstall: the trigger is already there, ownership is recorded - the
+    // user's row is never rewritten.
+    writeFileSync(log2, "");
+    run("bash", [rootPath("../install.sh")], env2, "footer reinstall (edited)");
+    assert.equal(readFileSync(join(layouts2, "Magpie.json"), "utf8"), editedText,
+      "reinstall rewrites nothing when the row already holds trigger + user controls");
+    assert.equal(readFileSync(log2, "utf8").trim(), "", "reinstall makes no layout calls at all");
+
+    // Uninstall: only loupe-trigger goes; the row, the edited footer and the
+    // user's widget all survive.
+    writeFileSync(log2, "");
+    run("bash", [rootPath("../install.sh"), "--uninstall"], env2, "footer uninstall (edited)");
+    const afterUn = JSON.parse(readFileSync(join(layouts2, "Magpie.json"), "utf8"));
+    const rowAfter = afterUn.root.children.find((c) => c.id === "loupe-footer-row");
+    assert.ok(rowAfter, "the row survives because the user added a same-row widget");
+    assert.equal(rowAfter.children.length, 2, "only loupe-trigger was removed");
+    assert.deepEqual(rowAfter.children.map((c) => c.id), ["sidebar-footer", "my-widget"]);
+    assert.equal(rowAfter.children[0].content.extra, "user-edit", "the user's footer edit is preserved");
+    assert.ok(!JSON.stringify(afterUn).includes("loupe-trigger"), "no trigger survives anywhere");
+    assert.ok(!afterUn.root.children.some((c) => c.id === "loupe"), "the panel block was removed");
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }

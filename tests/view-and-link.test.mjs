@@ -1075,6 +1075,11 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
   assert.deepEqual(store.get(herdr.appHome() + "/" + firstRelPath), first);
   assert.deepEqual([wm.item.width, wm.item.height], [3, 5]);
   wm.zoomBy(2);
+  // Measured canvas + a live drag + a pan only a BIGGER image could justify:
+  // the SMALLER refreshed image must clamp it and end the drag.
+  wm.viewport = { width: 400, height: 300 };
+  wm.panX = 120; wm.panY = -80;
+  wm.dragging = true;
   inst.render();
   const refreshId = calls.findIndex(([m, v]) => m === "id" && v === "lp-refresh");
   assert.notEqual(refreshId, -1);
@@ -1091,6 +1096,8 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
     page: wm.index,
     zoom: [wm.mode, wm.scale],
   }, { newRelPath: true, dims: [4, 4], page: 1, zoom: ["manual", 2] });
+  assert.equal(wm.dragging, false, "the same-item refresh ends the stale drag");
+  assert.deepEqual([wm.panX, wm.panY], [0, 0], "the smaller refreshed image clamps the pan to its new bounds");
   assert.deepEqual(store.get(herdr.appHome() + "/" + wm.item.relPath), replacement);
   assert.equal(wm.item.displayPath, WINDOW_A.pathOrUrl);
   assert.equal(wm.loading, false);
@@ -1471,6 +1478,119 @@ test("main.js PanelMode: a slow Quick Look request that lands after a newer open
   copyA.resolve(); // A's late result must NOT open a second window.
   for (let i = 0; i < 20; i++) await flushWindow();
   assert.equal(opened().length, 1, "the superseded A request did not open or re-open a window");
+});
+
+test("main.js PanelMode: a superseded Quick Look request that FAILS late stays silent", async () => {
+  const store = new Map();
+  const exec = execWithPng(store);
+  const copyA = Promise.withResolvers();
+  let aStarted = false;
+  const herdr = herdrMock({
+    checking: () => false, props: () => ({}),
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "/work" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_A.pathOrUrl) {
+        aStarted = true;
+        await copyA.promise;
+        return { code: 2, stdout: "", stderr: "no such file or directory" };
+      }
+      return exec(cmd, args, opts);
+    },
+  }, store);
+  const calls = [], tasks = [];
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock(store).fs, ...gpui(calls) }, { fresh: true })).namespace;
+  const cx = {
+    focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {},
+    timer: { every() {} },
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  const pm = inst.panelMode;
+  pm.items = [WINDOW_A, WINDOW_B];
+  pm.selected = 0;
+  inst.render();
+  const key = recordedHandler(calls, "on_key_down");
+
+  key({ key: "space" }, cx); // Open slow image A: its cache copy is held.
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.ok(aStarted, "A's transfer is in flight");
+
+  pm.selected = 1;
+  key({ key: "enter" }, cx); // B opens immediately (its copy is NOT held).
+  for (let i = 0; i < 20; i++) await flushWindow();
+  const opened = () => herdr.calls.filter(([m]) => m === "openOverlay").map(([, spec]) => spec.props.item.displayPath);
+  assert.deepEqual(opened(), [WINDOW_B.pathOrUrl], "B's window opened first");
+
+  copyA.resolve(); // A fails LATE: superseded, so the warning must stay silent.
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(opened().length, 1, "the superseded A request did not open a window");
+  assert.deepEqual(windowWarnings(herdr), [], "the stale failure never warns");
+});
+
+test("main.js PanelMode: a hidden gallery behind the visible trigger is invisible - no scans, late opens dropped", async () => {
+  const store = new Map();
+  const exec = execWithPng(store);
+  const copyA = Promise.withResolvers();
+  let aStarted = false, findCalls = 0;
+  const row = (panel) => ({ id: "sheet", type: "container", children: [
+    { id: "sidebar-footer-row", type: "row", children: [
+      { id: "sidebar-footer", type: "block", content: { mod: "statusbar" } },
+      { id: "loupe-trigger", type: "block", content: { mod: "loupe", props: { mode: "trigger" } } },
+    ] },
+    panel,
+  ] });
+  const hidden = { id: "loupe", type: "block", hidden: true, content: { mod: "loupe" } };
+  const shown = { id: "loupe", type: "block", content: { mod: "loupe" } };
+  let panelLayout = row(hidden);
+  const herdr = herdrMock({
+    checking: () => false, props: () => ({}),
+    layout: () => panelLayout,
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "/work" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    exec: async (cmd, args, opts) => {
+      if (cmd === "find") findCalls++;
+      if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_A.pathOrUrl) {
+        aStarted = true;
+        await copyA.promise;
+      }
+      return exec(cmd, args, opts);
+    },
+  }, store);
+  const calls = [], tasks = [];
+  let timerCb = null;
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock(store).fs, ...gpui(calls) }, { fresh: true })).namespace;
+  const cx = {
+    focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {},
+    timer: { every(_ms, cb) { timerCb = cb; return {}; } },
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  await Promise.all(tasks); // bootstrap with the gallery hidden: nothing scans
+  assert.equal(findCalls, 0, "a hidden gallery never scans, even with a visible trigger");
+  assert.equal(inst.panelMode.scanGen, 0);
+
+  // Show the gallery and start a slow Quick Look open for image A.
+  panelLayout = row(shown);
+  inst.panelMode.items = [WINDOW_A, WINDOW_B];
+  inst.panelMode.selected = 0;
+  inst.panelMode.openSelected();
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.ok(aStarted, "A's transfer is in flight");
+
+  // Hide the gallery again (the trigger stays): the timer tick must notice,
+  // and A's late result must never pop.
+  panelLayout = row(hidden);
+  timerCb(cx);
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(findCalls, 0, "the hidden panel's timer tick starts no scan");
+  assert.equal(inst.panelMode.scanGen, 0);
+  copyA.resolve();
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(herdr.calls.filter(([m]) => m === "openOverlay").length, 0,
+    "the in-flight open never pops after the panel hid");
 });
 
 test("main.js: Shift chords and held repeats never open or close; bare keys still do", async () => {

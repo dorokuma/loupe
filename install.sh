@@ -586,39 +586,44 @@ def is_canonical_node(node, container_id):
 # ---- persistent Loupe trigger (sidebar-footer embedding) ----
 FOOTER_ID = "sidebar-footer"
 ROW_ID = "loupe-footer-row"
-TRIGGER_ID = "loupe-trigger"
 
-def find_in_lists(obj, node_id):
-    """First node with the given id sitting directly in some children list.
-    Returns (list, index, node) or None."""
+def find_child_by_id(obj, node_id):
+    """First node with the given id sitting directly in some layout node's
+    `children` array. MATCHING happens ONLY inside `children` arrays; a dict
+    without children is descended into via its values (never lists), exactly
+    like the container search, so the root wrapper is reachable but unrelated
+    data never matches. Returns (children_list, index, node) or None."""
     found = [None]
     def walk(n):
         if found[0] is not None:
             return
-        if isinstance(n, dict):
-            for v in n.values():
-                walk(v)
-        elif isinstance(n, list):
-            for i, c in enumerate(n):
+        if not isinstance(n, dict):
+            return
+        kids = n.get("children")
+        if isinstance(kids, list):
+            for i, c in enumerate(kids):
                 if isinstance(c, dict) and c.get("id") == node_id:
-                    found[0] = (n, i, c)
+                    found[0] = (kids, i, c)
                     return
                 walk(c)
+        else:
+            for v in n.values():
+                if isinstance(v, dict):
+                    walk(v)
     walk(obj)
     return found[0]
 
-def make_trigger_block():
-    return {"id": TRIGGER_ID, "type": "block", "size": {"px": 78},
-            "content": {"mod": ID, "props": {"mode": "trigger"}}}
+def is_loupe_row(node):
+    """The trigger row we wrap the footer into: a `row` with children."""
+    return isinstance(node, dict) and node.get("type") == "row" and isinstance(node.get("children"), list)
 
-def footer_child(original):
-    f = json.loads(json.dumps(original))
-    f["size"] = {"weight": 1}
-    return f
-
-def make_footer_row(original):
-    return {"id": ROW_ID, "type": "row", "size": {"px": 32},
-            "children": [footer_child(original), make_trigger_block()]}
+def owned_footer(footer):
+    """True only when the manifest explicitly records our structured footer
+    ownership (rowId + triggerId). Without that record we never touch any
+    node: user content is left exactly as it is."""
+    return (isinstance(footer, dict)
+            and footer.get("rowId") == ROW_ID
+            and isinstance(footer.get("triggerId"), str) and bool(footer.get("triggerId")))
 
 def migrate(raw):
     m = raw if isinstance(raw, dict) else {}
@@ -662,23 +667,33 @@ if layout:
             container = find_container(layout, b["containerId"])
             if container:
                 del container["children"][b["index"]]
-    # Unwrap the persistent trigger row back to the ORIGINAL sidebar-footer.
-    # The manifest carries the pre-install block (its original size included),
-    # so the restored layout matches the pre-install baseline byte for byte;
-    # without a saved node the row's first non-trigger child is the fallback.
-    row_ref = find_in_lists(layout, ROW_ID)
-    if row_ref is not None:
-        saved = manifest.get("footer") if isinstance(manifest.get("footer"), dict) else {}
-        target = saved.get("node") if isinstance(saved.get("node"), dict) else None
-        if target is None:
-            kids = row_ref[2].get("children")
-            if isinstance(kids, list):
-                for k in kids:
-                    if isinstance(k, dict) and k.get("id") != TRIGGER_ID:
-                        target = k
-                        break
-        if isinstance(target, dict):
-            row_ref[0][row_ref[1]] = json.loads(json.dumps(target))
+    # Unwrap the persistent trigger row using the manifest's STRUCTURED
+    # ownership (rowId/triggerId/wrappedId/origSize). Without that record we
+    # never touch the row. We remove only our own trigger node; when exactly
+    # the wrapped footer is left we restore it in place with its recorded
+    # original size (keeping any user edits to its other properties); when the
+    # user added same-row controls we keep the row and everything in it.
+    footer = manifest.get("footer") if isinstance(manifest.get("footer"), dict) else {}
+    row_ref = find_child_by_id(layout, ROW_ID)
+    if owned_footer(footer) and row_ref is not None and is_loupe_row(row_ref[2]):
+        parent_kids, row_idx, row = row_ref
+        kids = row["children"]
+        trigger_id = footer["triggerId"]
+        wrapped_id = footer.get("wrappedId") if isinstance(footer.get("wrappedId"), str) and footer.get("wrappedId") else FOOTER_ID
+        remaining = [k for k in kids
+                     if not (isinstance(k, dict) and k.get("id") == trigger_id
+                             and isinstance(k.get("content"), dict) and k["content"].get("mod") == ID)]
+        if len(remaining) != len(kids):
+            if len(remaining) == 1 and isinstance(remaining[0], dict) and remaining[0].get("id") == wrapped_id:
+                node = json.loads(json.dumps(remaining[0]))
+                orig_size = footer.get("origSize")
+                if orig_size is not None:
+                    node["size"] = orig_size
+                elif "size" in node:
+                    del node["size"]
+                parent_kids[row_idx] = node
+            else:
+                kids[:] = remaining
     if json.dumps(layout, sort_keys=True) != before:
         out = os.path.join(stage, "new", LAYOUT)
         os.makedirs(os.path.dirname(out), exist_ok=True)
@@ -815,24 +830,42 @@ FOOTER_ID = "sidebar-footer"
 ROW_ID = "loupe-footer-row"
 TRIGGER_ID = "loupe-trigger"
 
-def find_in_lists(obj, node_id):
-    """First node with the given id sitting directly in some children list.
-    Returns (list, index, node) or None."""
+def find_child_by_id(obj, node_id):
+    """First node with the given id sitting directly in some layout node's
+    `children` array. MATCHING happens ONLY inside `children` arrays; a dict
+    without children is descended into via its values (never lists), exactly
+    like the container search, so the root wrapper is reachable but unrelated
+    data never matches. Returns (children_list, index, node) or None."""
     found = [None]
     def walk(n):
         if found[0] is not None:
             return
-        if isinstance(n, dict):
-            for v in n.values():
-                walk(v)
-        elif isinstance(n, list):
-            for i, c in enumerate(n):
+        if not isinstance(n, dict):
+            return
+        kids = n.get("children")
+        if isinstance(kids, list):
+            for i, c in enumerate(kids):
                 if isinstance(c, dict) and c.get("id") == node_id:
-                    found[0] = (n, i, c)
+                    found[0] = (kids, i, c)
                     return
                 walk(c)
+        else:
+            for v in n.values():
+                if isinstance(v, dict):
+                    walk(v)
     walk(obj)
     return found[0]
+
+def is_loupe_row(node):
+    """The trigger row we wrap the footer into: a `row` with children."""
+    return isinstance(node, dict) and node.get("type") == "row" and isinstance(node.get("children"), list)
+
+def owned_footer(footer):
+    """True only when the manifest explicitly records our structured footer
+    ownership (rowId + triggerId)."""
+    return (isinstance(footer, dict)
+            and footer.get("rowId") == ROW_ID
+            and isinstance(footer.get("triggerId"), str) and bool(footer.get("triggerId")))
 
 def make_trigger_block():
     return {"id": TRIGGER_ID, "type": "block", "size": {"px": 78},
@@ -932,29 +965,38 @@ if layout:
     manifest["blocks"] = managed
     # ---- persistent Loupe trigger: wrap sidebar-footer into a 32px row ----
     # Done BEFORE the panel-block insert so the recorded block index stays
-    # valid. Re-wrapping an existing row refreshes its children in place with
-    # identical bytes, so an idempotent reinstall publishes nothing.
-    footer_ref = find_in_lists(layout, FOOTER_ID)
-    row_ref = find_in_lists(layout, ROW_ID)
-    saved = manifest.get("footer") if isinstance(manifest.get("footer"), dict) else {}
-    saved_node = saved.get("node") if isinstance(saved.get("node"), dict) else None
-    if row_ref is not None:
-        parent, idx, row = row_ref
-        kids = row.get("children") if isinstance(row.get("children"), list) else []
-        if saved_node is None:
-            for k in kids:
-                if isinstance(k, dict) and k.get("id") != TRIGGER_ID:
-                    saved_node = k
-                    break
-        if isinstance(saved_node, dict):
-            manifest["footer"] = {"node": json.loads(json.dumps(saved_node))}
-            row["children"] = [footer_child(saved_node), make_trigger_block()]
-    elif footer_ref is not None:
-        parent, idx, node = footer_ref
-        if saved_node is None:
-            saved_node = node
-        manifest["footer"] = {"node": json.loads(json.dumps(saved_node))}
-        parent[idx] = make_footer_row(saved_node)
+    # valid. Only nodes found directly in a layout `children` array count and
+    # both shapes must match (footer = block, row = row with children). The
+    # manifest records STRUCTURED ownership (rowId/triggerId/wrappedId/
+    # origSize): an idempotent reinstall only re-adds a MISSING trigger and
+    # never rewrites the row's other children, so user edits to the footer or
+    # same-row controls survive every reinstall.
+    footer_ref = find_child_by_id(layout, FOOTER_ID)
+    row_ref = find_child_by_id(layout, ROW_ID)
+    old_footer = manifest.get("footer") if isinstance(manifest.get("footer"), dict) else {}
+    if row_ref is not None and is_loupe_row(row_ref[2]):
+        kids = row_ref[2]["children"]
+        if not any(isinstance(k, dict) and k.get("id") == TRIGGER_ID for k in kids):
+            kids.append(make_trigger_block())
+        if not owned_footer(old_footer):
+            # (Re)record ownership from what is actually in the row. A legacy
+            # manifest's saved node supplies the true pre-wrap size when present.
+            wrapped = next((k for k in kids
+                            if isinstance(k, dict) and k.get("id") == FOOTER_ID and k.get("type") == "block"), None)
+            legacy = old_footer.get("node") if isinstance(old_footer.get("node"), dict) else None
+            size_src = legacy if legacy is not None else wrapped
+            if size_src is not None:
+                manifest["footer"] = {
+                    "rowId": ROW_ID, "triggerId": TRIGGER_ID, "wrappedId": FOOTER_ID,
+                    "origSize": json.loads(json.dumps(size_src["size"])) if "size" in size_src else None,
+                }
+    elif footer_ref is not None and footer_ref[2].get("type") == "block":
+        node = footer_ref[2]
+        manifest["footer"] = {
+            "rowId": ROW_ID, "triggerId": TRIGGER_ID, "wrappedId": FOOTER_ID,
+            "origSize": json.loads(json.dumps(node["size"])) if "size" in node else None,
+        }
+        footer_ref[0][footer_ref[1]] = make_footer_row(node)
     container, container_id, bare = find_first_container(layout)
     if container and not managed and not cands:
         block = make_block(bare)
