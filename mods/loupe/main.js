@@ -277,23 +277,34 @@ class WindowMode {
         if (gen !== this.scanGen || this.host.closed) return; // stale scan
         this.gallery = items;
         if (!items.length) {
-          // Withdraw pending loads so a late result cannot refill an empty gallery.
+          // Withdraw pending loads so a late result cannot refill or overwrite,
+          // but keep the already-shown image on the canvas: opening a cached
+          // image, then Refreshing in a terminal with no recent images, must
+          // not blank the window.
           this.loadSeq++;
           this.loading = false;
-          this.item = null;
+          this.gallery = [];
           this.index = -1;
           this.targetKey = null;
           return;
         }
         // A live load (even if it predates this scan) or a newer user choice
         // owns the selection. Otherwise use the image already on the canvas.
-        const key = this.loading || this.userSelectSeq !== selectSeqAtStart
-          ? this.targetKey : this.itemIdentity(this.item);
+        const loadingNow = this.loading || this.userSelectSeq !== selectSeqAtStart;
+        const key = loadingNow ? this.targetKey : this.itemIdentity(this.item);
         const idx = items.findIndex((entry) => this.itemIdentity(entry) === key);
         if (idx < 0) this.select(0); // Target gone; invalidate its load and pick the newest.
-        else {
+        else if (loadingNow) {
+          // Re-selecting would interrupt an in-flight load or override the user's
+          // new choice; only keep the mapping fresh.
           this.index = idx;
           this.targetKey = key;
+        } else {
+          // Nothing owns the selection: re-verify the cache for the same entry so
+          // a same-path overwrite refreshes the canvas. Unchanged bytes hit the
+          // cache with no side effect; the machine+path identity and stale-load
+          // guards stay in force inside select().
+          this.select(idx);
         }
       } catch (e) {
         if (gen !== this.scanGen || this.host.closed) return;

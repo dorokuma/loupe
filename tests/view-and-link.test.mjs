@@ -800,6 +800,107 @@ test("main.js WindowMode: empty scan result withdraws in-flight loads (late imag
   assert.deepEqual(empty, [0, -1, false], "the scan reset the gallery, index and pending load before the copy returned");
 });
 
+test("main.js WindowMode: empty scan keeps the shown image; a late load never overwrites it", async () => {
+  const store = new Map();
+  const scan = Promise.withResolvers();
+  const copy = Promise.withResolvers();
+  const a = shownItem(); // A is already displayed (e.g. opened via a link cache).
+  const exec = windowExec(store);
+  let scanStarted = false, bStarted = false;
+  const herdr = herdrMock({
+    props: () => ({ mode: "window", overlay: "ov1", item: a }),
+    focused: windowFocus,
+    hc: async () => { scanStarted = true; await scan.promise; return stdout(); },
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_B.pathOrUrl) {
+        bStarted = true;
+        await copy.promise;
+      }
+      return exec(cmd, args, opts);
+    },
+  }, store);
+  const { wm, tasks } = await makeWindowMode(herdr, store);
+  wm.item = a;
+  wm.gallery = [WINDOW_A, WINDOW_B];
+  wm.index = 0;
+  assert.equal(tasks.length, 0, "no initialization scan can race the test");
+  wm.refresh();
+  const scanTask = tasks[0];
+  wm.select(1); // Start loading B; held inside its cache transfer.
+  await flushWindow();
+  assert.ok(scanStarted && wm.scanning && bStarted && wm.loading);
+  assert.equal(wm.item, a, "the canvas still shows A while B loads");
+
+  scan.resolve(stdout());
+  await scanTask;
+  assert.equal(wm.gallery.length, 0, "the empty scan cleared the gallery");
+  assert.equal(wm.index, -1, "the page index reset");
+  assert.equal(wm.targetKey, null);
+  assert.equal(wm.loading, false, "the in-flight B load was withdrawn");
+  assert.equal(wm.item, a, "the already-shown A stays on the canvas");
+
+  copy.resolve();
+  await Promise.all(tasks);
+  assert.equal(wm.item, a, "B resolved late and did NOT overwrite the canvas");
+  assert.equal(wm.index, -1);
+});
+
+test("main.js WindowMode: refresh re-verifies the cache for a same-path overwrite", async () => {
+  const store = new Map();
+  // A is displayed under the ORIGINAL stat; the source is then overwritten with
+  // DIFFERENT bytes, so the cache filename (mtime:size versioned) changes.
+  // The transfer markers echo whatever payload the mock currently serves, so
+  // the first (unchanged) pass is a cache hit and the second refresh re-stages.
+  const payload = { size: PNG.length, bytes: PNG };
+  const exec = async (cmd, args, opts) => {
+    if (cmd === "sh" && args[2] === "loupe-stat" && args[3] === WINDOW_A.pathOrUrl) {
+      return stdout(String(1700000000) + "\t" + payload.size + "\n");
+    }
+    if (cmd === "sh" && args[2] === "loupe-copy") {
+      store.set(args[4], payload.bytes);
+      return stdout(String(payload.bytes.length) + "\n");
+    }
+    return windowExec(store)(cmd, args, opts);
+  };
+  const herdr = herdrMock({
+    // Opening WITH an item does not schedule the empty-window bootstrap scan.
+    props: () => ({ mode: "window", overlay: "ov1", item: shownItem() }),
+    focused: windowFocus,
+    hc: async () => stdout(WINDOW_A.pathOrUrl + "\n"),
+    exec,
+  }, store);
+  const { wm, tasks } = await makeWindowMode(herdr, store);
+  assert.equal(tasks.length, 0, "no bootstrap scan can race the test");
+  wm.gallery = [WINDOW_A];
+  wm.select(0); // A lands on the canvas through the real cache pipeline.
+  await tasks[0];
+  await Promise.all(tasks);
+  assert.equal(wm.index, 0);
+  assert.ok(wm.item && wm.item.relPath, "A was cached and shown");
+  const firstRelPath = wm.item.relPath;
+
+  // Overwrite the source with DIFFERENT bytes (new size and mtime), so the
+  // versioned cache filename changes.
+  const overwritten = new Uint8Array([...PNG_B, 0x01]);
+  payload.bytes = overwritten;
+  payload.size = overwritten.length;
+  wm.refresh();
+  const scanTask = tasks[1];
+  await flushWindow();
+  await scanTask; // The refresh re-selects the matched entry, re-verifying the cache.
+  const loadTask = tasks[2];
+  assert.ok(loadTask, "refresh re-triggered the load for the matched entry");
+  assert.equal(wm.index, 0, "the current page index is kept");
+  await loadTask;
+  await Promise.all(tasks);
+  assert.notEqual(wm.item.relPath, firstRelPath, "the canvas shows the NEW cache file, not the stale relPath");
+  assert.equal(wm.item.bytes, overwritten.length, "the refreshed copy holds the new bytes");
+  assert.equal(wm.item.displayPath, WINDOW_A.pathOrUrl);
+  assert.equal(wm.index, 0, "the page index survived the re-verification");
+  assert.equal(wm.loading, false);
+  assert.equal(windowWarnings(herdr).length, 0, "the overwrite refreshed cleanly");
+});
+
 test("main.js WindowMode: refresh keeps the shown image by machine+path identity (remote focus, non-first index)", async () => {
   const store = new Map();
   const brain = "/mock-home/.gemini/antigravity-cli/brain";
@@ -817,11 +918,12 @@ test("main.js WindowMode: refresh keeps the shown image by machine+path identity
   }, store);
   const { wm, tasks } = await makeWindowMode(herdr, store);
   wm.refresh();
-  await tasks[0];
+  await tasks[0]; // The re-verification load for the matched remote entry.
   await Promise.all(tasks);
   assert.deepEqual(Array.from(wm.gallery, ({ machine, pathOrUrl }) => [machine, pathOrUrl]), [[null, same], [remote, same]]);
   assert.equal(wm.index, 1, "refresh retained the non-first entry from the correct machine");
-  assert.equal(wm.item, shown);
+  assert.equal(wm.item.displayPath, shown.displayPath);
+  assert.equal(wm.item.machine, remote, "the canvas kept the correct machine's cached image");
 });
 
 test("main.js WindowMode: paging to a failing image warns and rolls back (including the deadline)", async (t) => {
