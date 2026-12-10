@@ -200,7 +200,7 @@ class WindowMode {
    * Show the gallery entry at `idx`; the previous image stays until it lands.
    * A user action raises the generation so an in-flight scan respects it.
    */
-  select(idx, fromUser = false) {
+  select(idx, fromUser = false, opts = null) {
     const item = this.gallery[idx];
     if (!item) return;
     if (fromUser) this.userSelectSeq++;
@@ -208,7 +208,7 @@ class WindowMode {
     this.targetKey = this.itemIdentity(item);
     this.error = null;
     this.loading = true;
-    this.mode = "fit";
+    if (!opts?.preserveView || this.targetKey !== this.itemIdentity(this.item)) this.mode = "fit";
     this.host.cxNotify();
     const seq = ++this.loadSeq;
     const deadlineMs = Date.now() + PREVIEW_BUDGET_MS;
@@ -219,6 +219,7 @@ class WindowMode {
           { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source },
           { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
           deadlineMs,
+          opts,
         );
         if (seq !== this.loadSeq || this.host.closed) return; // a newer page won
         if (Date.now() >= deadlineMs) throw new Error(timeoutMessage);
@@ -300,11 +301,9 @@ class WindowMode {
           this.index = idx;
           this.targetKey = key;
         } else {
-          // Nothing owns the selection: re-verify the cache for the same entry so
-          // a same-path overwrite refreshes the canvas. Unchanged bytes hit the
-          // cache with no side effect; the machine+path identity and stale-load
-          // guards stay in force inside select().
-          this.select(idx);
+          // Re-read the same source even if mtime and size match, without
+          // resetting the view. The usual stale-load guards still apply.
+          this.select(idx, false, { preserveView: true, bypassCache: true });
         }
       } catch (e) {
         if (gen !== this.scanGen || this.host.closed) return;

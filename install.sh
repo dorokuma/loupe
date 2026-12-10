@@ -175,18 +175,13 @@ fail() { echo "install.sh: $*" >&2; exit 1; }
 # just mean "nothing to do".
 reload_running_layout() {
   [ -n "${HERDR_APP_BIN:-}" ] || return 0
-  # Capture stdout ONLY (stderr never mixes into the JSON) and keep the real
-  # exit code: a failing status means there is nothing to reload.
-  local status_out
-  status_out="$("$HERDR_APP_BIN" status 2>/dev/null)" || return 0
-  # Real JSON ("layout": "Magpie") is parsed strictly: no window, non-JSON,
-  # or any layout that is not EXACTLY "Magpie" (e.g. "My Magpie") all return
-  # silently; never a fuzzy word-boundary match.
-  if ! printf '%s' "$status_out" | python3 -c 'import json,sys
+  # Stream stdout unchanged: command substitution would strip NUL bytes.
+  # With pipefail, either a failed status or a rejected parse is non-fatal.
+  if ! "$HERDR_APP_BIN" status 2>/dev/null | python3 -c 'import json,sys
 def reject(name):
     raise ValueError("non-standard constant: " + name)
 try:
-    d = json.loads(sys.stdin.read(), parse_constant=reject)
+    d = json.loads(sys.stdin.buffer.read().decode("utf-8", "strict"), parse_constant=reject)
 except ValueError:
     sys.exit(1)
 sys.exit(0 if isinstance(d, dict) and d.get("layout") == "Magpie" else 1)' >/dev/null 2>&1; then

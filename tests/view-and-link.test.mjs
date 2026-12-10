@@ -845,60 +845,63 @@ test("main.js WindowMode: empty scan keeps the shown image; a late load never ov
   assert.equal(wm.index, -1);
 });
 
-test("main.js WindowMode: refresh re-verifies the cache for a same-path overwrite", async () => {
+test("main.js WindowMode: refresh re-verifies an equal-length same-second overwrite and keeps the zoom", async () => {
   const store = new Map();
-  // A is displayed under the ORIGINAL stat; the source is then overwritten with
-  // DIFFERENT bytes, so the cache filename (mtime:size versioned) changes.
-  // The transfer markers echo whatever payload the mock currently serves, so
-  // the first (unchanged) pass is a cache hit and the second refresh re-stages.
-  const payload = { size: PNG.length, bytes: PNG };
-  const exec = async (cmd, args, opts) => {
-    if (cmd === "sh" && args[2] === "loupe-stat" && args[3] === WINDOW_A.pathOrUrl) {
-      return stdout(String(1700000000) + "\t" + payload.size + "\n");
-    }
-    if (cmd === "sh" && args[2] === "loupe-copy") {
-      store.set(args[4], payload.bytes);
-      return stdout(String(payload.bytes.length) + "\n");
-    }
-    return windowExec(store)(cmd, args, opts);
-  };
+  const calls = [];
+  // Complete PNGs: a black 3x5 and a white 4x4, both 88 bytes.
+  const first = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAMAAAAFCAAAAAClGgl+AAAAH0lEQVR4AQEUAOv/AAAAAAAAAAAAAAAAAAAAAAAAAAAAFAABDyMxogAAAABJRU5ErkJggg==", "base64"));
+  const replacement = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAAAAACMmsGiAAAAH0lEQVR4AQEUAOv/AP////8A/////wD/////AP////+fdA/x5x+XQQAAAABJRU5ErkJggg==", "base64"));
+  assert.equal(replacement.length, first.length);
+  let payload = first;
+  const exec = windowExec(store);
   const herdr = herdrMock({
-    // Opening WITH an item does not schedule the empty-window bootstrap scan.
     props: () => ({ mode: "window", overlay: "ov1", item: shownItem() }),
     focused: windowFocus,
-    hc: async () => stdout(WINDOW_A.pathOrUrl + "\n"),
-    exec,
+    hc: async () => stdout(WINDOW_A.pathOrUrl + "\n" + WINDOW_B.pathOrUrl + "\n"),
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh" && args[3] === WINDOW_A.pathOrUrl) {
+        if (args[2] === "loupe-stat") return stdout("1700000000\t" + payload.length + "\n");
+        if (args[2] === "loupe-copy") {
+          store.set(args[4], payload);
+          return stdout(payload.length + "\n");
+        }
+      }
+      return exec(cmd, args, opts);
+    },
   }, store);
-  const { wm, tasks } = await makeWindowMode(herdr, store);
-  assert.equal(tasks.length, 0, "no bootstrap scan can race the test");
-  wm.gallery = [WINDOW_A];
-  wm.select(0); // A lands on the canvas through the real cache pipeline.
+  const { inst, wm, tasks } = await makeWindowMode(herdr, store, { calls });
+  wm.gallery = [WINDOW_B, WINDOW_A];
+  wm.select(1);
   await tasks[0];
-  await Promise.all(tasks);
-  assert.equal(wm.index, 0);
-  assert.ok(wm.item && wm.item.relPath, "A was cached and shown");
   const firstRelPath = wm.item.relPath;
+  assert.deepEqual(store.get(herdr.appHome() + "/" + firstRelPath), first);
+  assert.deepEqual([wm.item.width, wm.item.height], [3, 5]);
+  wm.zoomBy(2);
+  inst.render();
+  const refreshId = calls.findIndex(([m, v]) => m === "id" && v === "lp-refresh");
+  assert.notEqual(refreshId, -1);
+  const clickRefresh = calls.slice(refreshId).find(([m]) => m === "on_click")[1];
 
-  // Overwrite the source with DIFFERENT bytes (new size and mtime), so the
-  // versioned cache filename changes.
-  const overwritten = new Uint8Array([...PNG_B, 0x01]);
-  payload.bytes = overwritten;
-  payload.size = overwritten.length;
-  wm.refresh();
-  const scanTask = tasks[1];
-  await flushWindow();
-  await scanTask; // The refresh re-selects the matched entry, re-verifying the cache.
-  const loadTask = tasks[2];
-  assert.ok(loadTask, "refresh re-triggered the load for the matched entry");
-  assert.equal(wm.index, 0, "the current page index is kept");
-  await loadTask;
-  await Promise.all(tasks);
-  assert.notEqual(wm.item.relPath, firstRelPath, "the canvas shows the NEW cache file, not the stale relPath");
-  assert.equal(wm.item.bytes, overwritten.length, "the refreshed copy holds the new bytes");
+  payload = replacement; // Both the mtime and size reported by loupe-stat stay unchanged.
+  clickRefresh({}, {});
+  await tasks[1]; // The scan spawns the image load.
+  assert.ok(tasks[2], "refresh re-triggered the load for the matched entry");
+  await tasks[2];
+  assert.deepEqual({
+    newRelPath: wm.item.relPath !== firstRelPath,
+    dims: [wm.item.width, wm.item.height],
+    page: wm.index,
+    zoom: [wm.mode, wm.scale],
+  }, { newRelPath: true, dims: [4, 4], page: 1, zoom: ["manual", 2] });
+  assert.deepEqual(store.get(herdr.appHome() + "/" + wm.item.relPath), replacement);
   assert.equal(wm.item.displayPath, WINDOW_A.pathOrUrl);
-  assert.equal(wm.index, 0, "the page index survived the re-verification");
   assert.equal(wm.loading, false);
-  assert.equal(windowWarnings(herdr).length, 0, "the overwrite refreshed cleanly");
+  assert.deepEqual(windowWarnings(herdr), []);
+
+  wm.page(1);
+  await tasks[3];
+  assert.equal(wm.item.displayPath, WINDOW_B.pathOrUrl);
+  assert.equal(wm.mode, "fit", "changing pages still resets the view");
 });
 
 test("main.js WindowMode: refresh keeps the shown image by machine+path identity (remote focus, non-first index)", async () => {

@@ -333,6 +333,40 @@ async function evictLocked(fs, ctx, index, protect, expected, mustFinish = false
   return snapshot;
 }
 
+/** Read an existing cache copy without treating I/O errors as corruption. */
+async function readCommitCopy(fs, dest) {
+  try { return await fs.readFile(dest); }
+  catch (e) {
+    if (!isMissingPathError(e)) throw new Error("cache read failed: " + errText(e));
+    // The presence snapshot disagrees with the read. Abort rather than
+    // rebuilding a copy whose ownership this transaction cannot prove (#2).
+    const vanished = new Error("cache file vanished during commit");
+    vanished.code = "CONCURRENT_CHANGE";
+    throw vanished;
+  }
+}
+
+/** Choose a refresh destination inside the same queue as the publish. */
+async function findRefreshCopy(fs, ctx, staged, target) {
+  const bytes = staged.bytes ?? await fs.readFile(staged.tmp);
+  // Try the stat key for byte-identical reuse, but never overwrite a
+  // different image at that path (or at a colliding content key).
+  for (let slot = -1; slot < 8; slot++) {
+    if (ctx.spent()) throw new Error("image transfer budget exhausted");
+    const name = slot < 0 ? staged.cacheFile : makeCacheFileName({
+      kind: "file", machine: target.machine, pathOrUrl: target.pathOrUrl,
+      contentVersion: `bytes:${staged.contentVersion}:${slot}`,
+    });
+    const dest = `${ctx.dir}/${name}`;
+    if (await fs.exists(dest)) {
+      if (sameBytes(await readCommitCopy(fs, dest), bytes)) return { name, destExisted: true, bytes };
+    } else if (slot >= 0) {
+      return { name, destExisted: false, bytes };
+    }
+  }
+  throw new Error("could not allocate a distinct refreshed cache filename");
+}
+
 /**
  * Commit a staged copy: move (or drop) the private tmp into its final name,
  * then merge the record into index.json, then LRU-evict. The whole thing runs
@@ -343,9 +377,8 @@ async function evictLocked(fs, ctx, index, protect, expected, mustFinish = false
 async function commitIndex(deps, staged, target, deadlineMs) {
   const { fs } = deps;
   const meta = staged.meta;
-  const name = staged.cacheFile;
   const rec = {
-    cacheFile: name,
+    cacheFile: staged.cacheFile,
     bytes: meta.bytes || 0,
     format: meta.format || "png",
     width: meta.width || 0,
@@ -358,11 +391,11 @@ async function commitIndex(deps, staged, target, deadlineMs) {
   return await serialTx(deps, async (fs2, ctx) => {
     if (ctx.spent()) throw new Error("image transfer budget exhausted");
     const dir = ctx.dir;
+    const refresh = staged.contentVersion == null ? null : await findRefreshCopy(fs2, ctx, staged, target);
+    const name = refresh?.name ?? staged.cacheFile;
+    rec.cacheFile = name;
     const dest = `${dir}/${name}`;
-    // A SNAPSHOT only, never re-derived: a readFile ENOENT below proves the
-    // copy is GONE, and this transaction then aborts instead of rebuilding a
-    // same-name copy whose ownership it cannot prove (#2).
-    const destExisted = await fs2.exists(dest);
+    const destExisted = refresh?.destExisted ?? await fs2.exists(dest);
 
     // Read index FIRST so the budget re-check at the publish boundary can
     // abort before writing either the formal copy or index.json (#8): if the
@@ -382,29 +415,10 @@ async function commitIndex(deps, staged, target, deadlineMs) {
       // its 24-byte signature + IHDR still parses (width and height live
       // there), so trusting it would hand the caller a broken file while the
       // index recorded the full size. A mismatching copy is repaired (#4).
-      let reusable = false;
-      let pending = null;
-      if (destExisted) {
-        // A READ failure is not a CONTENT failure: an EIO/EPERM while reading
-        // the existing copy must be reported as-is, never mistaken for
-        // corruption and overwritten (#4). Only a copy that vanished between
-        // `exists` and `readFile` counts as "needs writing".
-        let existing = null;
-        try { existing = await fs2.readFile(dest); }
-        catch (e) {
-          if (!isMissingPathError(e)) throw new Error("cache read failed: " + errText(e));
-          // `exists` said PRESENT and the read says GONE: the two disagree, so
-          // this stale snapshot cannot prove the name is still ours to rebuild.
-          // Another host may hit — or already be serving — the very copy we
-          // would write under that name, record the same key, and then our
-          // stale-snapshot save would delete a copy the winner is using. Abort
-          // BEFORE any side effect: no write, no unlink, old index intact; the
-          // caller re-stages against a fresh index (#2). A read failure that is
-          // NOT a missing path keeps its as-is EIO/EPERM diagnostic above (#4).
-          const vanished = new Error("cache file vanished during commit");
-          vanished.code = "CONCURRENT_CHANGE";
-          throw vanished;
-        }
+      let reusable = refresh?.destExisted ?? false;
+      let pending = refresh?.bytes ?? null;
+      if (destExisted && !refresh) {
+        const existing = await readCommitCopy(fs2, dest);
         if (existing && parseImageMeta(existing)) {
           if (staged.bytes) {
             reusable = sameBytes(existing, staged.bytes);
@@ -553,10 +567,10 @@ const REMOTE_PROBE_SMALL =
  * queue only covers index mutations). Every step is inside try/finally so the
  * private tmp never survives a failure.
  */
-async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
+async function stageLocal(target, deps, cacheDir, deadlineMs, platform, bypassCache) {
   const { exec, fs } = deps;
   const src = target.pathOrUrl;
-  if (platform === "windows") return stageLocalWindows(target, deps, cacheDir, deadlineMs);
+  if (platform === "windows") return stageLocalWindows(target, deps, cacheDir, deadlineMs, bypassCache);
   const probe = await exec("sh", ["-c", STAT_SCRIPT, "loupe-stat", src, String(MAX_LOCAL_BYTES)],
     { timeout: timeoutFor(deadlineMs, 15000) });
   if (probe.code !== 0) {
@@ -567,7 +581,7 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
   if (!info) throw new Error("could not stat local image");
   const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
   const dest = `${cacheDir}/${cacheFile}`;
-  if (await fs.exists(dest)) {
+  if (!bypassCache && await fs.exists(dest)) {
     // A hit must be as LARGE as the source, not merely parseable: a PNG
     // truncated to its 24-byte signature + IHDR still parses (width and height
     // live there), so a header-only check returned a broken copy and recorded
@@ -588,9 +602,9 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
     if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > MAX_LOCAL_BYTES) {
       throw new Error("local image exceeds 25 MiB limit");
     }
-    const meta = await validateImage(fs, tmp);
+    const meta = await validateImage(fs, tmp, bypassCache);
     if (meta.bytes !== stagedSize) throw new Error("local copy length mismatch");
-    return { cacheFile, info, meta, tmp };
+    return { cacheFile, info, meta, tmp, contentVersion: meta.hash };
   } catch (e) {
     await exec("rm", ["-f", "--", tmp], { timeout: 5000 }).catch(() => {});
     throw e;
@@ -656,7 +670,7 @@ function buildWindowsAllocTmpCommand(tmpName, cacheDir) {
   ].join("\n");
 }
 
-async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
+async function stageLocalWindows(target, deps, cacheDir, deadlineMs, bypassCache) {
   const { exec, fs } = deps;
   const src = target.pathOrUrl;
   // One PowerShell round-trip: stat, limit check and bounded copy together,
@@ -688,11 +702,10 @@ async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
     if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > MAX_LOCAL_BYTES) {
       throw new Error("local image exceeds 25 MiB limit");
     }
-    const meta = await validateImage(fs, tmpPath);
+    const meta = await validateImage(fs, tmpPath, bypassCache);
     if (meta.bytes !== stagedSize) throw new Error("local copy length mismatch");
-    // Cache key uses the SOURCE version (mtime:size), so an unchanged local
-    // image keeps the same cache key across installs (#3).
-    return { cacheFile: makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: Number.isFinite(mtimeSec) ? mtimeSec : 0, size: stagedSize }), info: { mtimeSec, size: stagedSize }, meta, tmp: tmpPath };
+    const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: Number.isFinite(mtimeSec) ? mtimeSec : 0, size: stagedSize });
+    return { cacheFile, info: { mtimeSec, size: stagedSize }, meta, tmp: tmpPath, contentVersion: meta.hash };
   } catch (e) {
     try { await fs.unlink(tmpPath); } catch (_) { /* best effort */ }
     throw e;
@@ -730,9 +743,9 @@ function utf8ToBase64(str) {
 /**
  * Stage a remote file (always POSIX, routed via `on: machine`). Small files
  * come back in one base64 probe; files in 4..20 MiB are read in bounded 4 MiB
- * dd chunks. Bytes land in a private tmp written with fs.writeFile.
+ * dd chunks. The validated bytes are held in memory until publish.
  */
-async function stageRemote(target, deps, cacheDir, deadlineMs) {
+async function stageRemote(target, deps, cacheDir, deadlineMs, bypassCache) {
   const { exec, fs } = deps;
   const machine = target.machine;
   const src = target.pathOrUrl;
@@ -746,7 +759,7 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
     if (!info || info.size > MAX_REMOTE_BYTES) throw new Error("remote image exceeds 20 MiB limit");
     const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
     const dest = `${cacheDir}/${cacheFile}`;
-    if (await fs.exists(dest)) {
+    if (!bypassCache && await fs.exists(dest)) {
       // Same FULL-size rule as the local hit: a truncated copy parses but is
       // not the source, so the chunks must be re-read and the copy repaired (#1).
       try {
@@ -771,7 +784,8 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
     if (off !== info.size) throw new Error("remote size mismatch");
     const bigMeta = parseImageMeta(total);
     if (!bigMeta) throw new Error("not a supported image (invalid header)");
-    return { cacheFile, info, meta: { ...bigMeta, bytes: total.length }, bytes: total };
+    const contentVersion = bypassCache ? fnv1a64Bytes(total) : null;
+    return { cacheFile, info, meta: { ...bigMeta, bytes: total.length }, bytes: total, contentVersion };
   }
   if (probe.code !== 0) throw new Error("remote image not found or unreadable");
   const head = probe.stdout.split("\n")[0];
@@ -783,7 +797,8 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
   const meta = parseImageMeta(bytes);
   if (!meta) throw new Error("not a supported image (invalid header)");
   const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
-  return { cacheFile, info, meta: { ...meta, bytes: bytes.length }, bytes };
+  const contentVersion = bypassCache ? fnv1a64Bytes(bytes) : null;
+  return { cacheFile, info, meta: { ...meta, bytes: bytes.length }, bytes, contentVersion };
 }
 
 // Cached absolute path to the Windows system curl.exe (resolved once per realm).
@@ -909,12 +924,14 @@ export async function reapStaleTmp(deps, deadlineMs = null) {
  * Cache an image source. `target`: { kind: "file"|"url", pathOrUrl, machine, label? }.
  * `deps`: { exec, fs, appHomeDir, platform? } (`platform`: "linux" default |
  * "macos" | "windows"; only affects LOCAL transfers). `deadlineMs`: shared
- * absolute transfer budget.
+ * absolute transfer budget. `opts.bypassCache` re-reads file bytes, reusing
+ * a published path only if its bytes are identical. URLs already do this.
  */
-export function cacheImageSource(target, deps, deadlineMs = null) {
+export function cacheImageSource(target, deps, deadlineMs = null, opts = null) {
   if (!target || !deps || !deps.appHomeDir) return Promise.reject(new Error("cacheImageSource: missing target/deps"));
   const deadline = deadlineMs == null ? defaultDeadline() : deadlineMs;
   const platform = deps.platform === "windows" ? "windows" : (deps.platform === "macos" ? "macos" : "linux");
+  const bypassCache = opts?.bypassCache === true;
   return (async () => {
     await ensureCacheDir(deps.fs, deps.appHomeDir);
     await reapStaleTmp(deps, deadline);
@@ -923,8 +940,8 @@ export function cacheImageSource(target, deps, deadlineMs = null) {
         if (target.kind === "url" || /^https?:\/\//i.test(target.pathOrUrl || "")) {
           return stageUrl(target, deps, cacheDir, deadline, platform);
         }
-        if (target.machine) return stageRemote(target, deps, cacheDir, deadline);
-        return stageLocal(target, deps, cacheDir, deadline, platform);
+        if (target.machine) return stageRemote(target, deps, cacheDir, deadline, bypassCache);
+        return stageLocal(target, deps, cacheDir, deadline, platform, bypassCache);
       };
       let staged = await stage();
       let result;

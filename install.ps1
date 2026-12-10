@@ -214,6 +214,75 @@
     if ($proc.ExitCode -ne 0) { throw "herdr-app check failed for $ModDir (exit $($proc.ExitCode))" }
   }
 
+  # PS 5.1's ConvertFrom-Json accepts single quotes. Instead, lex RFC 8259
+  # tokens strictly at the current offset and parse the container grammar.
+  # Decode only top-level keys and the selected string; nested values must
+  # still parse completely. Like JsonDocument, the last exact key wins.
+  function Read-StrictStatusLayout([string]$Text) {
+    $lex = [regex]'\G[ \t\r\n]*(?<token>"(?>[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|true|false|null|[{}\[\]:,])'
+    $endOfText = [regex]'\G[ \t\r\n]*\z'
+    $state = @{ Offset = 0; Token = ''; Layout = $null }
+
+    function Read-StatusToken {
+      $match = $lex.Match($Text, $state.Offset)
+      if (-not $match.Success) { throw 'Invalid status JSON.' }
+      $state.Offset += $match.Length
+      $state.Token = $match.Groups['token'].Value
+    }
+
+    function Decode-StatusString([string]$Literal) {
+      $inner = $Literal.Substring(1, $Literal.Length - 2)
+      return [regex]::Replace($inner, '\\(?:u[0-9a-fA-F]{4}|.)', [Text.RegularExpressions.MatchEvaluator]{
+        param($match)
+        switch -CaseSensitive ($match.Value[1]) {
+          'u' { return [string][char]([Convert]::ToInt32($match.Value.Substring(2), 16)) }
+          'b' { return [string][char]8 }
+          'f' { return [string][char]12 }
+          'n' { return [string][char]10 }
+          'r' { return [string][char]13 }
+          't' { return [string][char]9 }
+          default { return [string]$match.Value[1] }
+        }
+      })
+    }
+
+    function Read-StatusValue([int]$Depth) {
+      $kind = $state.Token[0]
+      if ($kind -ne '{' -and $kind -ne '[') {
+        if ('}]:,'.Contains([string]$kind)) { throw 'Invalid status JSON value.' }
+        return
+      }
+      if ($Depth -gt 64) { throw 'Status JSON nesting limit exceeded.' }
+      $isObject = $kind -eq '{'
+      $end = if ($isObject) { '}' } else { ']' }
+      Read-StatusToken
+      if ($state.Token[0] -eq $end) { return }
+      while ($true) {
+        if ($isObject) {
+          if ($state.Token[0] -ne '"') { throw 'Invalid status JSON key.' }
+          $isLayout = $Depth -eq 1 -and [string]::Equals((Decode-StatusString $state.Token), 'layout', [StringComparison]::Ordinal)
+          Read-StatusToken
+          if ($state.Token[0] -ne ':') { throw 'Missing colon in status JSON.' }
+          Read-StatusToken
+          if ($isLayout) {
+            $state.Layout = if ($state.Token[0] -eq '"') { Decode-StatusString $state.Token } else { $null }
+          }
+        }
+        Read-StatusValue ($Depth + 1)
+        Read-StatusToken
+        if ($state.Token[0] -eq $end) { return }
+        if ($state.Token[0] -ne ',') { throw 'Missing separator in status JSON.' }
+        Read-StatusToken
+      }
+    }
+
+    Read-StatusToken
+    if ($state.Token[0] -ne '{') { return }
+    Read-StatusValue 1
+    if (-not $endOfText.IsMatch($Text, $state.Offset)) { throw 'Trailing characters in status JSON.' }
+    return $state.Layout
+  }
+
   # A running herdr-app keeps the layout it loaded: writing layouts\Magpie.json
   # alone leaves the person pressing Ctrl+Shift+I against the OLD tree ("no node
   # loupe in the shown layout", terminal links stay plain) until they switch or
@@ -231,42 +300,26 @@
       # A non-zero status (no window, older herdr-app) means nothing to reload;
       # stderr is redirected away so the JSON stays clean.
       if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $out)) { return }
-      # Real JSON ("layout": "Magpie") parsed STRICTLY on both 5.1 and 7.x.
-      # On PS 7+ / .NET Core+, System.Text.Json rejects comments, trailing
-      # commas and non-standard constants (NaN/Infinity), and TryGetProperty
-      # is natively case-sensitive. The type literal is resolved with -as [type]
-      # so PS 5.1 (.NET Framework, no System.Text.Json) gets $null instead of
-      # a throwing "Unable to find type" — all type literals below go through
-      # -as [type] or string comparisons, never a bare [System.Text.Json.*].
-      # On PS 5.1, ConvertFrom-Json runs on JavaScriptSerializer, which itself
-      # rejects // and /* comments and NaN/Infinity, so no crude substring
-      # pre-filter is needed (one would false-positive on URLs like
-      # "https://..." inside legitimate string values); the key is matched with
-      # -ceq so {"Layout":"Magpie"} never triggers a switch.
-      $raw = [IO.File]::ReadAllText($out)
-      $layout = $null
+      # Resolve the type safely on 5.1, where System.Text.Json is absent.
       try {
+        $raw = [Text.UTF8Encoding]::new($false, $true).GetString([IO.File]::ReadAllBytes($out))
         $JsonType = 'System.Text.Json.JsonDocument' -as [type]
         if ($null -ne $JsonType) {
           $doc = $JsonType::Parse($raw)
           try {
-            if ($doc.RootElement.ValueKind.ToString() -cne 'Object') { return }
+            if (-not [string]::Equals($doc.RootElement.ValueKind.ToString(), 'Object', [StringComparison]::Ordinal)) { return }
             $prop = $null
             if (-not $doc.RootElement.TryGetProperty('layout', [ref]$prop)) { return }
-            if ($prop.ValueKind.ToString() -cne 'String') { return }
+            if (-not [string]::Equals($prop.ValueKind.ToString(), 'String', [StringComparison]::Ordinal)) { return }
             $layout = $prop.GetString()
           } finally {
             $doc.Dispose()
           }
         } else {
-          $status = $raw | ConvertFrom-Json
-          if ($null -eq $status -or -not ($status -is [PSCustomObject])) { return }
-          $prop = $status.PSObject.Properties | Where-Object { $_.Name -ceq 'layout' } | Select-Object -First 1
-          if ($null -eq $prop) { return }
-          $layout = $prop.Value
+          $layout = Read-StrictStatusLayout $raw
         }
       } catch { return }
-      if ($layout -isnot [string] -or $layout -cne 'Magpie') { return }
+      if (-not [string]::Equals($layout, 'Magpie', [StringComparison]::Ordinal)) { return }
       # Start-Process -ArgumentList joins the array into a command line and is
       # NOT controlled by $PSNativeCommandArgumentPassing. Windows command-line
       # escaping (\" keeps the quotes through both 5.1's and 7.3+ native argv)

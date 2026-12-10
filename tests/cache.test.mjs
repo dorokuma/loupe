@@ -142,7 +142,7 @@ test("remote cache: <=4MiB one-shot base64; >4MiB 4MiB dd chunks reassembled (ex
   assert.equal(small.bytes, PNG.length);
 
   const { fs: fs2, store: store2 } = memFs();
-  const big = new Uint8Array(CHUNK_BYTES + 500); big.set(PNG, 0);
+  let big = new Uint8Array(CHUNK_BYTES + 500); big.set(PNG, 0);
   const calls = [];
   const bigExec = execStub(fs2, async (cmd, args, opts) => {
     calls.push(args[2]);
@@ -155,10 +155,20 @@ test("remote cache: <=4MiB one-shot base64; >4MiB 4MiB dd chunks reassembled (ex
     }
     throw new Error("unexpected " + args[2]);
   });
-  const large = await cacheImageSource({ kind: "file", pathOrUrl: "/remote/big.png", machine: "vps/t7" }, { exec: bigExec, fs: fs2, appHomeDir: APP, writeTextFile: fs2.writeTextFile });
+  const target = { kind: "file", pathOrUrl: "/remote/big.png", machine: "vps/t7" };
+  const deps = { exec: bigExec, fs: fs2, appHomeDir: APP, writeTextFile: fs2.writeTextFile };
+  const large = await cacheImageSource(target, deps);
   assert.equal(large.bytes, big.length);
   assert.equal(calls.filter((x) => x === "loupe-dd").length, 2);
   assert.equal(store2.get(`${APP}/data/loupe/${large.cacheFile}`).length, big.length);
+
+  big = big.slice();
+  big[19] = 9; // New IHDR width, with the same stat and chunk lengths.
+  const refreshed = await cacheImageSource(target, deps, null, { bypassCache: true });
+  assert.equal(calls.filter((x) => x === "loupe-dd").length, 4, "refresh re-reads both chunks");
+  assert.notEqual(refreshed.relPath, large.relPath);
+  assert.equal(refreshed.width, 9);
+  assert.deepEqual(store2.get(`${APP}/${refreshed.relPath}`), big);
 });
 
 test("URL cache: curl args restrict protocols/size; HTML 404 rejected", async () => {
@@ -196,6 +206,7 @@ test("Windows platform: local copy and curl both go through powershell.exe/Syste
   const { cacheImageSource } = await loadCache();
   const { fs, store } = memFs();
   let stageDest = null;
+  let payload = PNG;
   const exec = execStub(fs, async (cmd, args) => {
     if (cmd === "powershell.exe") {
       const text = String(args[3]);
@@ -207,8 +218,8 @@ test("Windows platform: local copy and curl both go through powershell.exe/Syste
         if (!src.includes("plot.png")) throw new Error("unexpected source " + src);
         assert.ok(dest.startsWith(`${APP}/data/loupe/`), "Windows copy uses the ABSOLUTE cache path, not a bare basename");
         stageDest = dest;
-        store.set(dest, PNG);
-        return { code: 0, stdout: `1000\t${PNG.length}\n` };
+        store.set(dest, payload);
+        return { code: 0, stdout: `1000\t${payload.length}\n` };
       }
       // Alloc command: tmpName plain, dir Base64.
       if (text.includes("[IO.File]::Open")) {
@@ -220,13 +231,25 @@ test("Windows platform: local copy and curl both go through powershell.exe/Syste
     }
     throw new Error("unexpected " + cmd);
   });
-  const local = await cacheImageSource({ kind: "file", pathOrUrl: "C:/pics/plot.png", machine: null }, { exec, fs, appHomeDir: APP, platform: "windows", writeTextFile: fs.writeTextFile });
+  const target = { kind: "file", pathOrUrl: "C:/pics/plot.png", machine: null };
+  const deps = { exec, fs, appHomeDir: APP, platform: "windows", writeTextFile: fs.writeTextFile };
+  const local = await cacheImageSource(target, deps);
   assert.equal(local.width, 3);
   assert.equal(local.mtimeSec, 1000, "cache key uses SOURCE mtime, not Date.now() (#3)");
   assert.ok(stageDest && stageDest.startsWith(`${APP}/data/loupe/`), "Windows copy targeted the absolute cache path (not a bare basename)");
   assert.ok(exec.calls.filter((c) => c.cmd === "powershell.exe").length >= 2, "both alloc and stage used PowerShell with the absolute path");
   assert.ok(exec.calls.some((c) => c.cmd === "powershell.exe" && c.args[1] === "-NonInteractive"), "PowerShell used for local Windows copy");
   assert.ok(!exec.calls.some((c) => c.cmd === "sh"), "POSIX sh never used on the Windows client");
+  const reload = { bypassCache: true };
+  const identical = await cacheImageSource(target, deps, null, reload);
+  assert.equal(identical.relPath, local.relPath, "the byte-identical stat copy is reused");
+  payload = PNG.slice();
+  payload[19] = 9; // Same mtime and length as the first Windows copy.
+  const refreshed = await cacheImageSource(target, deps, null, reload);
+  assert.notEqual(refreshed.relPath, local.relPath, "changed Windows bytes need a fresh render path");
+  assert.equal(refreshed.width, 9);
+  assert.deepEqual(store.get(`${APP}/${local.relPath}`), PNG, "the shown cache copy was not rewritten");
+  assert.deepEqual(store.get(`${APP}/${refreshed.relPath}`), payload);
   // URL download on Windows: curl.exe is RESOLVED from $env:SystemRoot (#9),
   // not hardcoded to C:\Windows (the system drive can differ).
   const { fs: fs2, store: store2 } = memFs();
