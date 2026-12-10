@@ -265,7 +265,7 @@
 
   function New-TriggerBlockNode {
     $b = [ordered]@{
-      id = 'loupe-trigger'; type = 'block'; size = [ordered]@{ px = 34 }
+      id = 'loupe-trigger'; type = 'block'; size = [ordered]@{ px = 58 }
       content = [ordered]@{ mod = $ModName; props = [ordered]@{ mode = 'trigger' } }
     }
     return ($b | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
@@ -392,7 +392,12 @@
           $doc = $JsonType::Parse($raw)
           try {
             if (-not [string]::Equals($doc.RootElement.ValueKind.ToString(), 'Object', [StringComparison]::Ordinal)) { return }
-            $prop = $null
+            # JsonElement is a STRUCT: PowerShell 7 cannot bind $null to an
+            # [ref] out parameter of a value type, so TryGetProperty would
+            # throw a method-binding exception that the catch below swallows.
+            # Pre-create an instance for the out ref instead.
+            $JsonElemType = 'System.Text.Json.JsonElement' -as [type]
+            $prop = [Activator]::CreateInstance($JsonElemType)
             if (-not $doc.RootElement.TryGetProperty('layout', [ref]$prop)) { return }
             if (-not [string]::Equals($prop.ValueKind.ToString(), 'String', [StringComparison]::Ordinal)) { return }
             $layout = $prop.GetString()
@@ -744,7 +749,8 @@
       # and both shapes must match (footer = block, row = row with children). The
       # manifest records STRUCTURED ownership (rowId/triggerId/wrappedId/
       # origSize): an idempotent reinstall only re-adds a MISSING trigger or
-      # narrows a legacy 78px own trigger to 34px IN PLACE without rewriting
+      # updates a legacy 78px/34px own trigger to the current 58px spec IN
+      # PLACE without rewriting
       # its other fields or the row's other children.
       $footerRef = Find-ChildNodeInLayout $layout 'sidebar-footer'
       $rowRef = Find-ChildNodeInLayout $layout 'loupe-footer-row'
@@ -773,7 +779,7 @@
                 ($k.id -is [string]) -and $k.id -eq $triggerId) { $hasTrigger = $true; break }
           }
           # Only an EXACT match (ordinal id, ordinal mod 'loupe', legacy size
-          # { px = 78 }) is authorized for in-place migration to 34px.
+          # { px = 78 } or { px = 34 }) is authorized for in-place migration to 58px.
           $exactTrig = $null
           foreach ($k in $kids) {
             if ($k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and
@@ -789,7 +795,7 @@
               if (($m -is [string]) -and [string]::Equals($m, 'loupe', [StringComparison]::Ordinal) -and
                   $sizeProps.Count -eq 1 -and [string]::Equals($sizeProps[0].Name, 'px', [StringComparison]::Ordinal)) {
                 $px = $sizeProps[0].Value
-                if (($px -is [int] -or $px -is [long]) -and $px -eq 78) { $kt.size.px = 34 }
+                if (($px -is [int] -or $px -is [long]) -and ($px -eq 78 -or $px -eq 34)) { $kt.size.px = 58 }
               }
             }
           }

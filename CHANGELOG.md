@@ -6,6 +6,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-10
+
+### Changed
+
+- **Equidistant symmetric 58px trigger slot (`mods/loupe/main.js`, `install.sh`, `install.ps1`)**: measured against real screenshots, the persistent `loupe-trigger` slot is now 58px wide with no side padding - the 1px divider hugs the left edge and the 24px gallery icon is centered in the flex-1 area to its right, so the gear→divider, divider→icon and icon→right-border gaps read as one visually even rhythm. Reinstalling over a v0.1.2/v0.1.3/v0.1.4 install updates the owned trigger node in place from `{ "px": 78 }` or `{ "px": 34 }` to `{ "px": 58 }`, keeping every other field on the node (a same-id node owned by another mod, a case-variant id, or a custom width such as 52px is never touched).
+
+### Fixed
+
+- **PowerShell 7 layout hot-reload (`install.ps1`)**: `Update-RunningLayout` called `JsonDocument.RootElement.TryGetProperty('layout', [ref]$prop)` with `$prop = $null`. `System.Text.Json.JsonElement` is a value type (struct), and PowerShell 7 cannot bind `$null` to an `[ref]` out parameter of a struct, so the call threw a method-binding exception that the local `catch` swallowed - `layout.switch` never fired under `pwsh.exe`. The out parameter is now pre-created with `[Activator]::CreateInstance('System.Text.Json.JsonElement' -as [type])`, restoring the Magpie reload on Windows PowerShell 7.
+- **Windows CI layout-gate timeout (`tests/install-layout.test.mjs`)**: relaxed the dual-engine `spawnSync` timeout from 180s to 300s so slow Windows runners no longer trip `ETIMEDOUT`.
+
 ## [0.1.4] - 2026-12-10
 
 ### Added
