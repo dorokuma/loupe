@@ -890,7 +890,7 @@ def owned_footer(footer):
             and isinstance(footer.get("triggerId"), str) and bool(footer.get("triggerId")))
 
 def make_trigger_block():
-    return {"id": TRIGGER_ID, "type": "block", "size": {"px": 58},
+    return {"id": TRIGGER_ID, "type": "block", "size": {"px": 43},
             "content": {"mod": ID, "props": {"mode": "trigger"}}}
 
 def footer_child(original):
@@ -993,7 +993,7 @@ if layout:
     # and both shapes must match (footer = block, row = row with children). The
     # manifest records STRUCTURED ownership (rowId/triggerId/wrappedId/
     # origSize): an idempotent reinstall only re-adds a MISSING trigger or
-    # updates a legacy 78px/34px own trigger to the current 58px spec IN
+    # updates a legacy 78px/34px/58px own trigger to the current 43px spec IN
     # PLACE without rewriting its other fields or the row's other children.
     footer_ref = find_child_by_id(layout, FOOTER_ID)
     row_ref = find_child_by_id(layout, ROW_ID)
@@ -1017,8 +1017,10 @@ if layout:
             else:
                 k = kids[idx]
                 if (isinstance(k.get("content"), dict) and k["content"].get("mod") == ID
-                        and (deep_equal(k.get("size"), {"px": 78}) or deep_equal(k.get("size"), {"px": 34}))):
-                    k["size"]["px"] = 58
+                        and (deep_equal(k.get("size"), {"px": 78})
+                             or deep_equal(k.get("size"), {"px": 34})
+                             or deep_equal(k.get("size"), {"px": 58}))):
+                    k["size"]["px"] = 43
             if not owned:
                 # Legacy migration: record the proven old ownership as the
                 # structured record. The saved node supplies the true pre-wrap

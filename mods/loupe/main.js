@@ -917,25 +917,26 @@ class TriggerMode {
    * start work on its own. Clicking toggles the right-side gallery.
    */
   render(t) {
-    // Open state: the right-side gallery is currently expanded. The button is
-    // a pure 24px icon centered in the remaining area of its 58px slot: the
-    // 1px divider hugs the left edge and the icon is centered in the flex-1
-    // area to its right, so the gear->divider, divider->icon and
-    // icon->right-border gaps read as one visually even rhythm. Same-family
-    // grey palette as the native gear button, never a bright accent.
+    // Open state: the right-side gallery is currently expanded. The button
+    // matches the native sidebar settings button (26x26, rounded(7), 15px
+    // icon) inside a 43px slot: the 1px divider hugs the left edge and the
+    // button is centered in the remaining 42px (8px left, 26px button, 8px
+    // right), matching sidebar-footer's px(8) so gear->divider, divider->icon
+    // and icon->right-border are strictly equidistant (8px box / 13.5px glyph).
+    // Same-family grey palette as the native gear button, never a bright accent.
     // Unlike panel callers, the trigger only lights up for a known visible panel.
     const open = panelVisible(false);
     return h_flex().id("lp-trigger-root").w_full().h_full().items_center().border_t(1).border_color(t.border)
       .child(div().w(1).h(14).bg(t.border).flex_none())
       .child(h_flex().flex_1().h_full().items_center().justify_center()
-        .child(div().id("lp-trigger").flex_none().w(24).h(24).rounded(6)
+        .child(div().id("lp-trigger").flex_none().w(26).h(26).rounded(7)
           .flex().items_center().justify_center()
           .text_color(t.dim).cursor_pointer()
           .tooltip("Loupe (Ctrl+Shift+I)")
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .when(open, (el) => el.bg(t.hover).text_color(t.foreground))
           .on_click((_e, _cx) => run("layout.toggle:loupe"))
-          .child(svg(ICON("gallery")).size(16))));
+          .child(svg(ICON("gallery")).size(15))));
   }
 }
 

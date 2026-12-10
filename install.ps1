@@ -265,7 +265,7 @@
 
   function New-TriggerBlockNode {
     $b = [ordered]@{
-      id = 'loupe-trigger'; type = 'block'; size = [ordered]@{ px = 58 }
+      id = 'loupe-trigger'; type = 'block'; size = [ordered]@{ px = 43 }
       content = [ordered]@{ mod = $ModName; props = [ordered]@{ mode = 'trigger' } }
     }
     return ($b | ConvertTo-Json -Depth 20 | ConvertFrom-Json)
@@ -749,7 +749,7 @@
       # and both shapes must match (footer = block, row = row with children). The
       # manifest records STRUCTURED ownership (rowId/triggerId/wrappedId/
       # origSize): an idempotent reinstall only re-adds a MISSING trigger or
-      # updates a legacy 78px/34px own trigger to the current 58px spec IN
+      # updates a legacy 78px/34px/58px own trigger to the current 43px spec IN
       # PLACE without rewriting
       # its other fields or the row's other children.
       $footerRef = Find-ChildNodeInLayout $layout 'sidebar-footer'
@@ -779,7 +779,7 @@
                 ($k.id -is [string]) -and $k.id -eq $triggerId) { $hasTrigger = $true; break }
           }
           # Only an EXACT match (ordinal id, ordinal mod 'loupe', legacy size
-          # { px = 78 } or { px = 34 }) is authorized for in-place migration to 58px.
+          # { px = 78 }, { px = 34 } or { px = 58 }) is authorized for in-place migration to 43px.
           $exactTrig = $null
           foreach ($k in $kids) {
             if ($k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and
@@ -795,7 +795,7 @@
               if (($m -is [string]) -and [string]::Equals($m, 'loupe', [StringComparison]::Ordinal) -and
                   $sizeProps.Count -eq 1 -and [string]::Equals($sizeProps[0].Name, 'px', [StringComparison]::Ordinal)) {
                 $px = $sizeProps[0].Value
-                if (($px -is [int] -or $px -is [long]) -and ($px -eq 78 -or $px -eq 34)) { $kt.size.px = 58 }
+                if (($px -is [int] -or $px -is [long]) -and ($px -eq 78 -or $px -eq 34 -or $px -eq 58)) { $kt.size.px = 43 }
               }
             }
           }

@@ -162,7 +162,7 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     assert.equal(row.children[0].id, "sidebar-footer");
     assert.deepEqual(row.children[0].size, { weight: 1 }, "the original footer flexes to fill the row");
     assert.deepEqual(row.children[1], {
-      id: "loupe-trigger", type: "block", size: { px: 58 },
+      id: "loupe-trigger", type: "block", size: { px: 43 },
       content: { mod: "loupe", props: { mode: "trigger" } },
     });
     const manifest = JSON.parse(readFileSync(join(home, "data/loupe/install-manifest.json"), "utf8"));
@@ -359,7 +359,7 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
 
     // 8) upgrade path: a v0.1.2/v0.1.3 install left a 78px loupe-trigger in
     //    the owned row. Reinstalling must update that node IN PLACE to the
-    //    current 58px spec, reload the running layout, and never touch the
+    //    current 43px spec, reload the running layout, and never touch the
     //    rest of the owned row.
     const home6 = mkHome("home-upgrade");
     const layouts6 = join(home6, "layouts");
@@ -371,7 +371,7 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     run("bash", [rootPath("../install.sh")], env6, "upgrade install (first)");
     const installed6 = JSON.parse(readFileSync(join(layouts6, "Magpie.json"), "utf8"));
     const row6 = installed6.root.children.find((c) => c.id === "loupe-footer-row");
-    assert.deepEqual(row6.children[1].size, { px: 58 }, "a fresh install already writes the 58px spec");
+    assert.deepEqual(row6.children[1].size, { px: 43 }, "a fresh install already writes the 43px spec");
     // Simulate the old release's trigger with a user customization.
     row6.children[1].size = { px: 78 };
     row6.children[1].hidden = true;
@@ -382,13 +382,13 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     const rowUp = afterUp.root.children.find((c) => c.id === "loupe-footer-row");
     assert.deepEqual(rowUp.children.map((c) => c.id), ["sidebar-footer", "loupe-trigger"],
       "the owned row keeps exactly its two children");
-    assert.deepEqual(rowUp.children[1].size, { px: 58 }, "the legacy 78px trigger is updated in place to 58px");
+    assert.deepEqual(rowUp.children[1].size, { px: 43 }, "the legacy 78px trigger is updated in place to 43px");
     assert.equal(rowUp.children[1].hidden, true, "the 78px migration preserves the user's hidden setting");
     assert.deepEqual(rowUp.children[0].size, { weight: 1 }, "the wrapped footer keeps flexing");
     assert.equal(readFileSync(log6, "utf8"), "status\nlayout.switch {\"name\":\"Magpie\"}\n",
       "the in-place spec update counts as a config change and reloads the layout");
 
-    // 8b) The v0.1.4 spec (34px) upgrades to 58px the same way, again keeping
+    // 8b) The v0.1.4 spec (34px) upgrades to 43px the same way, again keeping
     //     every other field on the node.
     rowUp.children[1].size = { px: 34 };
     writeFileSync(join(layouts6, "Magpie.json"), JSON.stringify(afterUp, null, 2) + "\n");
@@ -396,8 +396,19 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     run("bash", [rootPath("../install.sh")], env6, "upgrade reinstall (34px)");
     const afterUp34 = JSON.parse(readFileSync(join(layouts6, "Magpie.json"), "utf8"));
     const rowUp34 = afterUp34.root.children.find((c) => c.id === "loupe-footer-row");
-    assert.deepEqual(rowUp34.children[1].size, { px: 58 }, "the legacy 34px trigger is updated in place to 58px");
+    assert.deepEqual(rowUp34.children[1].size, { px: 43 }, "the legacy 34px trigger is updated in place to 43px");
     assert.equal(rowUp34.children[1].hidden, true, "the 34px migration preserves the user's hidden setting");
+
+    // 8c) The 58px spec upgrades to 43px the same way, again keeping every
+    //     other field on the node.
+    rowUp34.children[1].size = { px: 58 };
+    writeFileSync(join(layouts6, "Magpie.json"), JSON.stringify(afterUp34, null, 2) + "\n");
+    writeFileSync(log6, "");
+    run("bash", [rootPath("../install.sh")], env6, "upgrade reinstall (58px)");
+    const afterUp58 = JSON.parse(readFileSync(join(layouts6, "Magpie.json"), "utf8"));
+    const rowUp58 = afterUp58.root.children.find((c) => c.id === "loupe-footer-row");
+    assert.deepEqual(rowUp58.children[1].size, { px: 43 }, "the legacy 58px trigger is updated in place to 43px");
+    assert.equal(rowUp58.children[1].hidden, true, "the 58px migration preserves the user's hidden setting");
 
     // 9) A same-id foreign trigger (even differing only in case) or a custom
     //    width is left untouched.
