@@ -280,7 +280,9 @@ test("main.js: three concurrent refresh()es — stale results dropped, third res
     },
   });
   const ctx = makeContext();
-  const mocks = { herdr, "fs/promises": fsMock().fs, ...gpui([]) };
+  const fsState = fsMock();
+  for (const n of [1, 2, 3]) fsState.store.set(imgFor(n), new Uint8Array([1]));
+  const mocks = { herdr, "fs/promises": fsState.fs, ...gpui([]) };
   const main = (await loadModule("main.js", ctx, mocks, { fresh: true })).namespace;
   const taskCx = { notify: () => {}, write_to_clipboard: () => {}, spawn: (fn) => Promise.resolve().then(() => fn(taskCx)) };
   const cx = { focus_handle: () => ({}), notify: () => {}, timer: { every() {} }, spawn: (fn) => Promise.resolve().then(() => fn(taskCx)), write_to_clipboard() {} };
