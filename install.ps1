@@ -242,25 +242,25 @@
 
   function Test-RowShape($Node) {
     # The trigger row we wrap the footer into: a `row` with a children array.
-    return ($null -ne $Node -and $Node -is [PSCustomObject]
-      -and (Test-HasProp $Node 'type') -and $Node.type -eq 'row'
-      -and (Test-HasProp $Node 'children') -and $null -ne $Node.children
-      -and ($Node.children -is [System.Collections.IList]))
+    return ($null -ne $Node -and $Node -is [PSCustomObject] -and
+      (Test-HasProp $Node 'type') -and $Node.type -eq 'row' -and
+      (Test-HasProp $Node 'children') -and $null -ne $Node.children -and
+      ($Node.children -is [System.Collections.IList]))
   }
 
   function Test-BlockShape($Node) {
     # A real footer block: `type` must be "block" before we wrap it.
-    return ($null -ne $Node -and $Node -is [PSCustomObject]
-      -and (Test-HasProp $Node 'type') -and $Node.type -eq 'block')
+    return ($null -ne $Node -and $Node -is [PSCustomObject] -and
+      (Test-HasProp $Node 'type') -and $Node.type -eq 'block')
   }
 
   function Test-FooterOwnership($Footer) {
     # True only when the manifest explicitly records our structured footer
     # ownership (rowId + triggerId). Without that record we never touch any
     # node: user content is left exactly as it is.
-    return ($null -ne $Footer -and $Footer -is [PSCustomObject]
-      -and (Test-HasProp $Footer 'rowId') -and $Footer.rowId -eq 'loupe-footer-row'
-      -and (Test-HasProp $Footer 'triggerId') -and ($Footer.triggerId -is [string]) -and $Footer.triggerId)
+    return ($null -ne $Footer -and $Footer -is [PSCustomObject] -and
+      (Test-HasProp $Footer 'rowId') -and $Footer.rowId -eq 'loupe-footer-row' -and
+      (Test-HasProp $Footer 'triggerId') -and ($Footer.triggerId -is [string]) -and $Footer.triggerId)
   }
 
   function New-TriggerBlockNode {
@@ -621,9 +621,9 @@
           $kids = @($row.children)
           $remaining = @()
           foreach ($k in $kids) {
-            $isOurs = ($null -ne $k -and $k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and $k.id -eq $triggerId
-              -and (Test-HasProp $k 'content') -and ($null -ne $k.content) -and ($k.content -is [PSCustomObject])
-              -and (Test-HasProp $k.content 'mod') -and $k.content.mod -eq $ModName)
+            $isOurs = ($null -ne $k -and $k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and $k.id -eq $triggerId -and
+              (Test-HasProp $k 'content') -and ($null -ne $k.content) -and ($k.content -is [PSCustomObject]) -and
+              (Test-HasProp $k.content 'mod') -and $k.content.mod -eq $ModName)
             if (-not $isOurs) { $remaining += $k }
           }
           if ($remaining.Count -lt $kids.Count) {
@@ -636,8 +636,8 @@
               (Test-HasProp $row 'size') -and
               (Test-DeepEqual $row.size ([PSCustomObject]@{ px = 32 })))
             # The wrapped footer still flexes at the weight-1 size we set.
-            $childPristine = ($null -ne $only -and $only -is [PSCustomObject] -and (Test-HasProp $only 'id') -and $only.id -eq $wrappedId
-              -and (Test-HasProp $only 'size') -and (Test-DeepEqual $only.size ([PSCustomObject]@{ weight = 1 })))
+            $childPristine = ($null -ne $only -and $only -is [PSCustomObject] -and (Test-HasProp $only 'id') -and $only.id -eq $wrappedId -and
+              (Test-HasProp $only 'size') -and (Test-DeepEqual $only.size ([PSCustomObject]@{ weight = 1 })))
             if ($rowPristine -and $childPristine) {
               $node = Clone-Node $only
               if ($null -ne $origSize) { Set-NodeProp $node 'size' $origSize }

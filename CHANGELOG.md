@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-10
+
+### Fixed
+
+- fix PowerShell multiline `-and` line-continuation syntax in `install.ps1`: all 9 leading `-and` operators inside parenthesized expressions moved to the end of the previous line, as required by the PowerShell parser.
+
 ## [0.1.2] - 2026-12-10
 
 ### Added
