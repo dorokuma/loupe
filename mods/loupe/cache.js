@@ -237,13 +237,9 @@ function serialTx(deps, tx, deadlineMs) {
         // Return the exact text we wrote so the next save in the SAME
         // transaction uses it as its expected snapshot (null would reject the
         // second write: the file now exists).
-        // Serialize ONLY the entries and the revision map: readIndex attaches
-        // `rawText` to its result, and neither may leak into index.json. The
-        // map is written only once it is non-empty, so an index with no
-        // revisions keeps the exact old shape (backward compatibility).
-        const doc = { entries: index.entries };
-        if (index.revisions && Object.keys(index.revisions).length > 0) doc.revisions = index.revisions;
-        const nextText = JSON.stringify(doc);
+        // Serialize ONLY the entries: readIndex attaches `rawText` to its
+        // result, and that must never leak into index.json.
+        const nextText = JSON.stringify({ entries: index.entries });
         if (typeof deps.writeTextFile === "function") {
           await deps.writeTextFile(indexPath, nextText, expectedRawText);
         } else {
@@ -263,25 +259,6 @@ function serialTx(deps, tx, deadlineMs) {
   return next;
 }
 
-/** Normalize the optional revisions map: generated names only, both sides. */
-function readRevisions(rawRevisions) {
-  const map = Object.create(null);
-  if (!rawRevisions || typeof rawRevisions !== "object" || Array.isArray(rawRevisions)) return map;
-  for (const key of Object.keys(rawRevisions)) {
-    const value = rawRevisions[key];
-    if (isGeneratedCacheName(key) && isGeneratedCacheName(value)) map[key] = value;
-  }
-  return map;
-}
-
-/** Drop every revision-map entry that points at a removed cache file. */
-function pruneRevisions(index, removedName) {
-  if (!index.revisions) return;
-  for (const key of Object.keys(index.revisions)) {
-    if (index.revisions[key] === removedName) delete index.revisions[key];
-  }
-}
-
 /** Read index.json from disk, tolerating absent/corrupt files. */
 async function readIndex(fs, indexPath) {
   let raw;
@@ -293,16 +270,11 @@ async function readIndex(fs, indexPath) {
     const o = JSON.parse(raw);
     if (o && typeof o === "object" && Array.isArray(o.entries)) {
       o.entries = o.entries.filter((e) => e && isGeneratedCacheName(e.cacheFile));
-      // Optional revision map: base stat cache file -> the currently confirmed
-      // active copy for that source+stat key. An older index without the field
-      // is treated as an empty map (backward compatible). Only generated names
-      // are accepted, and only for keys that are themselves generated names.
-      o.revisions = readRevisions(o.revisions);
       o.rawText = raw;
       return o;
     }
   } catch (_) { /* corrupt: start empty */ }
-  return { entries: [], revisions: Object.create(null), rawText: raw };
+  return { entries: [], rawText: raw };
 }
 
 /**
@@ -328,8 +300,6 @@ async function evictLocked(fs, ctx, index, protect, expected, mustFinish = false
     count--;
     const j = index.entries.findIndex((x) => x.cacheFile === e.cacheFile);
     if (j >= 0) index.entries.splice(j, 1);
-    // An evicted copy must not stay reachable through the revision map.
-    pruneRevisions(index, e.cacheFile);
     // Each save hands back the text it wrote; that becomes the next expected.
     snapshot = await ctx.save(index, snapshot);
   }
@@ -355,70 +325,12 @@ async function evictLocked(fs, ctx, index, protect, expected, mustFinish = false
       if (!gone) { stuck.push(name); continue; }
       const k = index.entries.findIndex((x) => x.cacheFile === name);
       if (k >= 0) index.entries.splice(k, 1);
-      pruneRevisions(index, name);
       snapshot = await ctx.save(index, snapshot);
     }
     throw new Error("cache quota exceeded: unable to evict locked entries" +
       (stuck.length ? "; withdrawal failed for " + stuck.join(", ") : ""));
   }
   return snapshot;
-}
-
-/**
- * Resolve the revision-map active copy for a stat-keyed base name. Returns a
- * ready cache-hit result ({ cacheFile, info, meta, tmp: null }) when the map
- * points at a copy that exists, parses and matches the source size; otherwise
- * null so the caller falls back to the base hit / re-stage path. Read-only and
- * tolerant: a missing/corrupt index or copy simply means "no active copy".
- */
-async function resolveActiveCopy(deps, baseStatName, sourceSize) {
-  const { fs, appHomeDir } = deps;
-  let index;
-  try { index = await readIndex(fs, indexPathOf(appHomeDir)); }
-  catch (_) { return null; }
-  const activeName = index.revisions ? index.revisions[baseStatName] : null;
-  if (!activeName || activeName === baseStatName) return null;
-  try {
-    const hit = await validateImage(fs, `${cacheDirOf(appHomeDir)}/${activeName}`);
-    if (hit && hit.bytes === sourceSize) {
-      return { cacheFile: activeName, info: null, meta: hit, tmp: null };
-    }
-  } catch (_) { /* corrupt / vanished active copy: fall back below */ }
-  return null;
-}
-
-/** Read an existing cache copy without treating I/O errors as corruption. */
-async function readCommitCopy(fs, dest) {
-  try { return await fs.readFile(dest); }
-  catch (e) {
-    if (!isMissingPathError(e)) throw new Error("cache read failed: " + errText(e));
-    // The presence snapshot disagrees with the read. Abort rather than
-    // rebuilding a copy whose ownership this transaction cannot prove (#2).
-    const vanished = new Error("cache file vanished during commit");
-    vanished.code = "CONCURRENT_CHANGE";
-    throw vanished;
-  }
-}
-
-/** Choose a refresh destination inside the same queue as the publish. */
-async function findRefreshCopy(fs, ctx, staged, target) {
-  const bytes = staged.bytes ?? await fs.readFile(staged.tmp);
-  // Try the stat key for byte-identical reuse, but never overwrite a
-  // different image at that path (or at a colliding content key).
-  for (let slot = -1; slot < 8; slot++) {
-    if (ctx.spent()) throw new Error("image transfer budget exhausted");
-    const name = slot < 0 ? staged.cacheFile : makeCacheFileName({
-      kind: "file", machine: target.machine, pathOrUrl: target.pathOrUrl,
-      contentVersion: `bytes:${staged.contentVersion}:${slot}`,
-    });
-    const dest = `${ctx.dir}/${name}`;
-    if (await fs.exists(dest)) {
-      if (sameBytes(await readCommitCopy(fs, dest), bytes)) return { name, destExisted: true, bytes };
-    } else if (slot >= 0) {
-      return { name, destExisted: false, bytes };
-    }
-  }
-  throw new Error("could not allocate a distinct refreshed cache filename");
 }
 
 /**
@@ -431,8 +343,9 @@ async function findRefreshCopy(fs, ctx, staged, target) {
 async function commitIndex(deps, staged, target, deadlineMs) {
   const { fs } = deps;
   const meta = staged.meta;
+  const name = staged.cacheFile;
   const rec = {
-    cacheFile: staged.cacheFile,
+    cacheFile: name,
     bytes: meta.bytes || 0,
     format: meta.format || "png",
     width: meta.width || 0,
@@ -445,55 +358,17 @@ async function commitIndex(deps, staged, target, deadlineMs) {
   return await serialTx(deps, async (fs2, ctx) => {
     if (ctx.spent()) throw new Error("image transfer budget exhausted");
     const dir = ctx.dir;
-    const refresh = staged.contentVersion == null ? null : await findRefreshCopy(fs2, ctx, staged, target);
-    const name = refresh?.name ?? staged.cacheFile;
-    rec.cacheFile = name;
     const dest = `${dir}/${name}`;
-    const destExisted = refresh?.destExisted ?? await fs2.exists(dest);
-    // The stat-keyed base name of this source: the revisions map keys on it so
-    // a later ordinary read can resolve the stat name to the CURRENT copy.
-    const baseStatName = staged.info != null ? makeCacheFileName({
-      kind: "file", machine: target.machine, pathOrUrl: target.pathOrUrl,
-      mtimeSec: staged.info.mtimeSec, size: staged.info.size,
-    }) : null;
+    // A SNAPSHOT only, never re-derived: a readFile ENOENT below proves the
+    // copy is GONE, and this transaction then aborts instead of rebuilding a
+    // same-name copy whose ownership it cannot prove (#2).
+    const destExisted = await fs2.exists(dest);
 
     // Read index FIRST so the budget re-check at the publish boundary can
     // abort before writing either the formal copy or index.json (#8): if the
     // clock crosses the deadline while reading, the old index stays intact.
     const index = await readIndex(fs2, ctx.indexPath);
     if (ctx.spent()) throw new Error("image transfer budget exhausted");
-    // The published name for THIS transaction: `name` normally, but a plain
-    // (non-bypass) transfer whose staged name is the stat key must never
-    // OVERWRITE a pre-existing copy holding DIFFERENT bytes — another view may
-    // still reference that base copy. Such a replacement moves to a fresh
-    // content-versioned name instead, and the revision map records the move.
-    let publishName = name;
-    if (baseStatName != null && staged.contentVersion != null && name === baseStatName && destExisted) {
-      const stagedBytes = refresh?.bytes ?? (staged.tmp ? await readCommitCopy(fs2, staged.tmp) : staged.bytes);
-      const existing = await readCommitCopy(fs2, dest);
-      // Same publish-boundary rule: no side effect yet, so a spent budget
-      // aborts with the old index and the old copy untouched (#8).
-      if (ctx.spent()) throw new Error("image transfer budget exhausted");
-      const identical = sameBytes(existing, stagedBytes);
-      if (!identical) {
-        let moved = false;
-        for (let slot = 0; slot < 8 && !moved; slot++) {
-          if (ctx.spent()) throw new Error("image transfer budget exhausted");
-          const candidate = makeCacheFileName({
-            kind: "file", machine: target.machine, pathOrUrl: target.pathOrUrl,
-            contentVersion: `bytes:${staged.contentVersion}:${slot}`,
-          });
-          if (candidate === baseStatName) continue;
-          if (await fs2.exists(`${dir}/${candidate}`)) continue;
-          publishName = candidate;
-          moved = true;
-        }
-        if (!moved) throw new Error("could not allocate a distinct refreshed cache filename");
-        rec.cacheFile = publishName;
-      }
-    }
-    const publishDest = `${dir}/${publishName}`;
-    const publishExisted = refresh ? refresh.destExisted : destExisted;
 
     // Bytes were already validated during staging (parseImageMeta succeeded).
     // The host `fs/promises` has no stat/rename: publish by writing bytes
@@ -507,10 +382,29 @@ async function commitIndex(deps, staged, target, deadlineMs) {
       // its 24-byte signature + IHDR still parses (width and height live
       // there), so trusting it would hand the caller a broken file while the
       // index recorded the full size. A mismatching copy is repaired (#4).
-      let reusable = refresh?.destExisted ?? false;
-      let pending = refresh?.bytes ?? null;
-      if (destExisted && !refresh) {
-        const existing = await readCommitCopy(fs2, dest);
+      let reusable = false;
+      let pending = null;
+      if (destExisted) {
+        // A READ failure is not a CONTENT failure: an EIO/EPERM while reading
+        // the existing copy must be reported as-is, never mistaken for
+        // corruption and overwritten (#4). Only a copy that vanished between
+        // `exists` and `readFile` counts as "needs writing".
+        let existing = null;
+        try { existing = await fs2.readFile(dest); }
+        catch (e) {
+          if (!isMissingPathError(e)) throw new Error("cache read failed: " + errText(e));
+          // `exists` said PRESENT and the read says GONE: the two disagree, so
+          // this stale snapshot cannot prove the name is still ours to rebuild.
+          // Another host may hit — or already be serving — the very copy we
+          // would write under that name, record the same key, and then our
+          // stale-snapshot save would delete a copy the winner is using. Abort
+          // BEFORE any side effect: no write, no unlink, old index intact; the
+          // caller re-stages against a fresh index (#2). A read failure that is
+          // NOT a missing path keeps its as-is EIO/EPERM diagnostic above (#4).
+          const vanished = new Error("cache file vanished during commit");
+          vanished.code = "CONCURRENT_CHANGE";
+          throw vanished;
+        }
         if (existing && parseImageMeta(existing)) {
           if (staged.bytes) {
             reusable = sameBytes(existing, staged.bytes);
@@ -531,12 +425,12 @@ async function commitIndex(deps, staged, target, deadlineMs) {
         // writing the formal copy: a deadline that expired during the read must
         // abort with the old index and no formal copy left behind (#8).
         if (ctx.spent()) throw new Error("image transfer budget exhausted");
-        try { await fs2.writeFile(publishDest, bytes); } catch (e) {
+        try { await fs2.writeFile(dest, bytes); } catch (e) {
           // A brand-new formal copy can exist as a PARTIAL write (disk full,
           // quota, I/O error). It has no index entry and no quota record, so
           // withdraw it before throwing. An OVERWRITE of a pre-existing copy is
           // left alone: that copy is still the valid, versioned one (#4).
-          if (!publishExisted) { try { await fs2.unlink(publishDest); } catch (_) { /* absent / best effort */ } }
+          if (!destExisted) { try { await fs2.unlink(dest); } catch (_) { /* absent / best effort */ } }
           throw new Error("publish write failed: " + (e && e.message ? e.message : String(e)));
         }
         // Re-check AFTER the formal copy write, BEFORE index.json: a deadline
@@ -554,7 +448,7 @@ async function commitIndex(deps, staged, target, deadlineMs) {
         // `.tmp-loupe-*` staged file is cleaned by the caller's `finally`.
         if (ctx.spent()) throw new Error("image transfer budget exhausted");
       }
-    } else if (!publishExisted) {
+    } else if (!destExisted) {
       // Pure cache-hit path and the copy vanished before commit: let the
       // production caller re-stage exactly once.
       const e = new Error("cache hit vanished before commit");
@@ -562,18 +456,9 @@ async function commitIndex(deps, staged, target, deadlineMs) {
       throw e;
     }
 
-    const i = index.entries.findIndex((e2) => e2.cacheFile === publishName);
+    const i = index.entries.findIndex((e2) => e2.cacheFile === name);
     if (i >= 0) Object.assign(index.entries[i], rec);
     else index.entries.push(rec);
-    // Record the revision map: the stat-keyed base name now points at the copy
-    // this transaction just confirmed (the published name). A subsequent
-    // ordinary read resolves the stat name through this map instead of trusting
-    // the possibly-stale base copy. Only a refresh (contentVersion != null)
-    // records; an ordinary commit keeps whatever the map already said.
-    if (baseStatName != null && staged.contentVersion != null) {
-      if (!index.revisions) index.revisions = Object.create(null);
-      index.revisions[baseStatName] = publishName;
-    }
     let expected = index.rawText;
     try {
       // The first save's expected is the exact bytes we read; its return is
@@ -604,8 +489,8 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     // (61 files, a 61st index entry) (#3).
     // Withdrawable by the close-out ONLY when this transaction created the
     // entry: an overwritten pre-existing copy keeps its (still valid) bytes.
-    await evictLocked(fs2, ctx, index, [publishName], expected, true, i < 0 ? [publishName] : []);
-    return { cacheFile: publishName, meta };
+    await evictLocked(fs2, ctx, index, [name], expected, true, i < 0 ? [name] : []);
+    return { cacheFile: name, meta };
   }, deadlineMs);
 }
 
@@ -668,10 +553,10 @@ const REMOTE_PROBE_SMALL =
  * queue only covers index mutations). Every step is inside try/finally so the
  * private tmp never survives a failure.
  */
-async function stageLocal(target, deps, cacheDir, deadlineMs, platform, bypassCache) {
+async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
   const { exec, fs } = deps;
   const src = target.pathOrUrl;
-  if (platform === "windows") return stageLocalWindows(target, deps, cacheDir, deadlineMs, bypassCache);
+  if (platform === "windows") return stageLocalWindows(target, deps, cacheDir, deadlineMs);
   const probe = await exec("sh", ["-c", STAT_SCRIPT, "loupe-stat", src, String(MAX_LOCAL_BYTES)],
     { timeout: timeoutFor(deadlineMs, 15000) });
   if (probe.code !== 0) {
@@ -681,14 +566,8 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform, bypassCa
   const info = statLine(probe.stdout);
   if (!info) throw new Error("could not stat local image");
   const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
-  if (!bypassCache) {
-    // A refresh already confirmed a NEWER copy for this stat key: serve that
-    // copy instead of the possibly-stale base file (#must-fix).
-    const active = await resolveActiveCopy(deps, cacheFile, info.size);
-    if (active) return active;
-  }
   const dest = `${cacheDir}/${cacheFile}`;
-  if (!bypassCache && await fs.exists(dest)) {
+  if (await fs.exists(dest)) {
     // A hit must be as LARGE as the source, not merely parseable: a PNG
     // truncated to its 24-byte signature + IHDR still parses (width and height
     // live there), so a header-only check returned a broken copy and recorded
@@ -709,9 +588,9 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform, bypassCa
     if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > MAX_LOCAL_BYTES) {
       throw new Error("local image exceeds 25 MiB limit");
     }
-    const meta = await validateImage(fs, tmp, bypassCache);
+    const meta = await validateImage(fs, tmp);
     if (meta.bytes !== stagedSize) throw new Error("local copy length mismatch");
-    return { cacheFile, info, meta, tmp, contentVersion: meta.hash };
+    return { cacheFile, info, meta, tmp };
   } catch (e) {
     await exec("rm", ["-f", "--", tmp], { timeout: 5000 }).catch(() => {});
     throw e;
@@ -777,7 +656,7 @@ function buildWindowsAllocTmpCommand(tmpName, cacheDir) {
   ].join("\n");
 }
 
-async function stageLocalWindows(target, deps, cacheDir, deadlineMs, bypassCache) {
+async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
   const { exec, fs } = deps;
   const src = target.pathOrUrl;
   // One PowerShell round-trip: stat, limit check and bounded copy together,
@@ -809,19 +688,11 @@ async function stageLocalWindows(target, deps, cacheDir, deadlineMs, bypassCache
     if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > MAX_LOCAL_BYTES) {
       throw new Error("local image exceeds 25 MiB limit");
     }
-    const meta = await validateImage(fs, tmpPath, bypassCache);
+    const meta = await validateImage(fs, tmpPath);
     if (meta.bytes !== stagedSize) throw new Error("local copy length mismatch");
-    const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: Number.isFinite(mtimeSec) ? mtimeSec : 0, size: stagedSize });
-    if (!bypassCache) {
-      // A refresh already confirmed a NEWER copy for this stat key: serve that
-      // copy instead of re-staging over the base file (#must-fix).
-      const active = await resolveActiveCopy(deps, cacheFile, stagedSize);
-      if (active) {
-        try { await fs.unlink(tmpPath); } catch (_) { /* best effort */ }
-        return active;
-      }
-    }
-    return { cacheFile, info: { mtimeSec, size: stagedSize }, meta, tmp: tmpPath, contentVersion: meta.hash };
+    // Cache key uses the SOURCE version (mtime:size), so an unchanged local
+    // image keeps the same cache key across installs (#3).
+    return { cacheFile: makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: Number.isFinite(mtimeSec) ? mtimeSec : 0, size: stagedSize }), info: { mtimeSec, size: stagedSize }, meta, tmp: tmpPath };
   } catch (e) {
     try { await fs.unlink(tmpPath); } catch (_) { /* best effort */ }
     throw e;
@@ -859,9 +730,9 @@ function utf8ToBase64(str) {
 /**
  * Stage a remote file (always POSIX, routed via `on: machine`). Small files
  * come back in one base64 probe; files in 4..20 MiB are read in bounded 4 MiB
- * dd chunks. The validated bytes are held in memory until publish.
+ * dd chunks. Bytes land in a private tmp written with fs.writeFile.
  */
-async function stageRemote(target, deps, cacheDir, deadlineMs, bypassCache) {
+async function stageRemote(target, deps, cacheDir, deadlineMs) {
   const { exec, fs } = deps;
   const machine = target.machine;
   const src = target.pathOrUrl;
@@ -874,14 +745,8 @@ async function stageRemote(target, deps, cacheDir, deadlineMs, bypassCache) {
     const info = statLine(sizeProbe.stdout);
     if (!info || info.size > MAX_REMOTE_BYTES) throw new Error("remote image exceeds 20 MiB limit");
     const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
-    if (!bypassCache) {
-      // A refresh already confirmed a NEWER copy for this stat key: serve that
-      // copy instead of the possibly-stale base file (#must-fix).
-      const active = await resolveActiveCopy(deps, cacheFile, info.size);
-      if (active) return active;
-    }
     const dest = `${cacheDir}/${cacheFile}`;
-    if (!bypassCache && await fs.exists(dest)) {
+    if (await fs.exists(dest)) {
       // Same FULL-size rule as the local hit: a truncated copy parses but is
       // not the source, so the chunks must be re-read and the copy repaired (#1).
       try {
@@ -906,8 +771,7 @@ async function stageRemote(target, deps, cacheDir, deadlineMs, bypassCache) {
     if (off !== info.size) throw new Error("remote size mismatch");
     const bigMeta = parseImageMeta(total);
     if (!bigMeta) throw new Error("not a supported image (invalid header)");
-    const contentVersion = bypassCache ? fnv1a64Bytes(total) : null;
-    return { cacheFile, info, meta: { ...bigMeta, bytes: total.length }, bytes: total, contentVersion };
+    return { cacheFile, info, meta: { ...bigMeta, bytes: total.length }, bytes: total };
   }
   if (probe.code !== 0) throw new Error("remote image not found or unreadable");
   const head = probe.stdout.split("\n")[0];
@@ -919,14 +783,7 @@ async function stageRemote(target, deps, cacheDir, deadlineMs, bypassCache) {
   const meta = parseImageMeta(bytes);
   if (!meta) throw new Error("not a supported image (invalid header)");
   const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
-  if (!bypassCache) {
-    // A refresh already confirmed a NEWER copy for this stat key: serve that
-    // copy instead of the possibly-stale base file (#must-fix).
-    const active = await resolveActiveCopy(deps, cacheFile, info.size);
-    if (active) return active;
-  }
-  const contentVersion = bypassCache ? fnv1a64Bytes(bytes) : null;
-  return { cacheFile, info, meta: { ...meta, bytes: bytes.length }, bytes, contentVersion };
+  return { cacheFile, info, meta: { ...meta, bytes: bytes.length }, bytes };
 }
 
 // Cached absolute path to the Windows system curl.exe (resolved once per realm).
@@ -1052,14 +909,12 @@ export async function reapStaleTmp(deps, deadlineMs = null) {
  * Cache an image source. `target`: { kind: "file"|"url", pathOrUrl, machine, label? }.
  * `deps`: { exec, fs, appHomeDir, platform? } (`platform`: "linux" default |
  * "macos" | "windows"; only affects LOCAL transfers). `deadlineMs`: shared
- * absolute transfer budget. `opts.bypassCache` re-reads file bytes, reusing
- * a published path only if its bytes are identical. URLs already do this.
+ * absolute transfer budget.
  */
-export function cacheImageSource(target, deps, deadlineMs = null, opts = null) {
+export function cacheImageSource(target, deps, deadlineMs = null) {
   if (!target || !deps || !deps.appHomeDir) return Promise.reject(new Error("cacheImageSource: missing target/deps"));
   const deadline = deadlineMs == null ? defaultDeadline() : deadlineMs;
   const platform = deps.platform === "windows" ? "windows" : (deps.platform === "macos" ? "macos" : "linux");
-  const bypassCache = opts?.bypassCache === true;
   return (async () => {
     await ensureCacheDir(deps.fs, deps.appHomeDir);
     await reapStaleTmp(deps, deadline);
@@ -1068,8 +923,8 @@ export function cacheImageSource(target, deps, deadlineMs = null, opts = null) {
         if (target.kind === "url" || /^https?:\/\//i.test(target.pathOrUrl || "")) {
           return stageUrl(target, deps, cacheDir, deadline, platform);
         }
-        if (target.machine) return stageRemote(target, deps, cacheDir, deadline, bypassCache);
-        return stageLocal(target, deps, cacheDir, deadline, platform, bypassCache);
+        if (target.machine) return stageRemote(target, deps, cacheDir, deadline);
+        return stageLocal(target, deps, cacheDir, deadline, platform);
       };
       let staged = await stage();
       let result;

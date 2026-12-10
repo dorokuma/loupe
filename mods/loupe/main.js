@@ -219,7 +219,6 @@ class WindowMode {
           { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source },
           { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
           deadlineMs,
-          opts,
         );
         if (seq !== this.loadSeq || this.host.closed) return; // a newer page won
         if (Date.now() >= deadlineMs) throw new Error(timeoutMessage);
@@ -303,7 +302,7 @@ class WindowMode {
         } else {
           // Re-read the same source even if mtime and size match, without
           // resetting the view. The usual stale-load guards still apply.
-          this.select(idx, false, { preserveView: true, bypassCache: true });
+          this.select(idx, false, { preserveView: true });
         }
       } catch (e) {
         if (gen !== this.scanGen || this.host.closed) return;

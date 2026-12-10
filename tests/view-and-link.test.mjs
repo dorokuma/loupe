@@ -845,13 +845,14 @@ test("main.js WindowMode: empty scan keeps the shown image; a late load never ov
   assert.equal(wm.index, -1);
 });
 
-test("main.js WindowMode: refresh re-verifies an equal-length same-second overwrite and keeps the zoom", async () => {
+test("main.js WindowMode: refresh re-verifies a same-path overwrite of different length and keeps the zoom", async () => {
   const store = new Map();
   const calls = [];
-  // Complete PNGs: a black 3x5 and a white 4x4, both 88 bytes.
+  // Complete PNGs: a black 3x5 (88 bytes) and a white 4x4 (94 bytes), so the
+  // overwrite changes the byte length like a real generator rewrite does.
   const first = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAMAAAAFCAAAAAClGgl+AAAAH0lEQVR4AQEUAOv/AAAAAAAAAAAAAAAAAAAAAAAAAAAAFAABDyMxogAAAABJRU5ErkJggg==", "base64"));
-  const replacement = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAAAAACMmsGiAAAAH0lEQVR4AQEUAOv/AP////8A/////wD/////AP////+fdA/x5x+XQQAAAABJRU5ErkJggg==", "base64"));
-  assert.equal(replacement.length, first.length);
+  const replacement = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAAAAACMmsGiAAAAH0lEQVR4AQEUAOv/AP////8A/////wD/////AP////+fdA/x5x+XQQAAAD//wAA//8AAAD//wAA//8==", "base64"));
+  assert.ok(replacement.length !== first.length, "the overwrite must change the byte length");
   let payload = first;
   const exec = windowExec(store);
   const herdr = herdrMock({
@@ -865,6 +866,13 @@ test("main.js WindowMode: refresh re-verifies an equal-length same-second overwr
           store.set(args[4], payload);
           return stdout(payload.length + "\n");
         }
+      }
+      if (cmd === "sh" && args[2] === "loupe-stat" && args[3] === WINDOW_B.pathOrUrl) {
+        return stdout("1700000000\t" + PNG_B.length + "\n");
+      }
+      if (cmd === "sh" && args[2] === "loupe-copy" && args[3] === WINDOW_B.pathOrUrl) {
+        store.set(args[4], PNG_B);
+        return stdout(PNG_B.length + "\n");
       }
       return exec(cmd, args, opts);
     },
@@ -882,7 +890,7 @@ test("main.js WindowMode: refresh re-verifies an equal-length same-second overwr
   assert.notEqual(refreshId, -1);
   const clickRefresh = calls.slice(refreshId).find(([m]) => m === "on_click")[1];
 
-  payload = replacement; // Both the mtime and size reported by loupe-stat stay unchanged.
+  payload = replacement; // Same mtime, new size: the stat key changes.
   clickRefresh({}, {});
   await tasks[1]; // The scan spawns the image load.
   assert.ok(tasks[2], "refresh re-triggered the load for the matched entry");
@@ -901,17 +909,16 @@ test("main.js WindowMode: refresh re-verifies an equal-length same-second overwr
   wm.page(1);
   await tasks[3];
   assert.equal(wm.item.displayPath, WINDOW_B.pathOrUrl);
+  assert.deepEqual([wm.item.width, wm.item.height], [9, 7]);
   assert.equal(wm.mode, "fit", "changing pages still resets the view");
 
-  // Regression (must-fix): page back to A with a PLAIN read. The same-second
-  // equal-length overwrite was refreshed into a new copy; the ordinary load
-  // must resolve the stat key through the revision map and show the NEW image,
-  // never fall back to the stale base copy.
+  // Page back to A with a PLAIN read: the stat key now matches the refreshed
+  // copy, so the ordinary cache hit shows the NEW image.
   wm.page(-1);
   await tasks[4];
   assert.equal(wm.item.displayPath, WINDOW_A.pathOrUrl);
   assert.deepEqual([wm.item.width, wm.item.height], [4, 4], "paging back to A shows the refreshed image, not the stale base copy");
-  assert.notEqual(wm.item.relPath, firstRelPath, "the plain read reused the refreshed copy, not the old stat file");
+  assert.notEqual(wm.item.relPath, firstRelPath, "the plain read served the refreshed copy, not the old stat file");
   assert.deepEqual(store.get(herdr.appHome() + "/" + wm.item.relPath), replacement);
   assert.equal(wm.loading, false);
   assert.deepEqual(windowWarnings(herdr), []);

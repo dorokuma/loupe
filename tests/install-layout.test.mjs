@@ -25,54 +25,10 @@ case "$1" in
 esac
 `;
 
-// Windows stub: a .cmd hands the raw command line to a PowerShell recorder
-// that rebuilds the native argv with CommandLineToArgvW (the same parse a
-// native exe undergoes) and emulates check/status/do. Written by Node so the
-// fixture never depends on PowerShell string generation.
-const stubCmd = [
-  "@echo off",
-  "set \"LOUPE_STUB_ARGS=%*\"",
-  "powershell -NoProfile -ExecutionPolicy Bypass -File \"%~dp0record.ps1\"",
-  "exit %ERRORLEVEL%",
-  "",
-].join("\r\n");
-
-const stubRecord = [
-  "$ErrorActionPreference = 'Stop'",
-  "$raw = [string]$env:LOUPE_STUB_ARGS",
-  "Add-Type -TypeDefinition @'",
-  "using System;",
-  "using System.Runtime.InteropServices;",
-  "public static class NativeArgv {",
-  "  [DllImport(\"shell32.dll\")]",
-  "  public static extern IntPtr CommandLineToArgvW(string cmdLine, out int numArgs);",
-  "  public static string[] Parse(string cmdLine) {",
-  "    int n;",
-  "    IntPtr p = CommandLineToArgvW(cmdLine, out n);",
-  "    string[] outv = new string[n];",
-  "    for (int i = 0; i < n; i++) outv[i] = Marshal.PtrToStringUni(Marshal.ReadIntPtr(p, i * IntPtr.Size));",
-  "    return outv;",
-  "  }",
-  "}",
-  "'@",
-  "$argv = @([NativeArgv]::Parse('herdr-app.cmd ' + $raw) | Select-Object -Skip 1)",
-  "$log = [string]$env:LOUPE_STUB_LOG",
-  "[IO.File]::AppendAllText($log, ((ConvertTo-Json -Compress -InputObject @($argv)) + [Environment]::NewLine))",
-  "$verb = if ($argv.Count -gt 0) { $argv[0] } else { '' }",
-  "switch ($verb) {",
-  "  'check' { exit 0 }",
-  "  'status' {",
-  "    $bytes = [Convert]::FromBase64String([string]$env:LOUPE_STUB_PAYLOAD_B64)",
-  "    $stdout = [Console]::OpenStandardOutput(); $stdout.Write($bytes, 0, $bytes.Length); $stdout.Flush()",
-  "    $noise = [Text.Encoding]::UTF8.GetBytes('noise on stderr')",
-  "    $stderr = [Console]::OpenStandardError(); $stderr.Write($noise, 0, $noise.Length); $stderr.Flush()",
-  "    exit [int]$env:LOUPE_STUB_STATUS_RC",
-  "  }",
-  "  'do' { exit 0 }",
-  "  default { exit 9 }",
-  "}",
-  "",
-].join("\r\n");
+// The Windows stub is a minimal NATIVE console exe (Main(string[] args))
+// compiled by tests/install-layout.ps1 itself with Add-Type, so it records the
+// argv the OS actually delivered - no .cmd wrapper, no CommandLineToArgvW
+// reconstruction. It writes do.log entries as JSON objects {"argv":[...]}.
 
 const cases = [
   { name: "raw NUL suffix", body: '{"layout":"Magpie"}', rawNul: true },
@@ -105,10 +61,6 @@ test("installer layout reload requires successful status and a strict, exact Mag
   const dir = mkdtempSync(join(tmpdir(), "loupe-test-status-"));
   try {
     if (process.platform === "win32") {
-      const bin = join(dir, "bin");
-      mkdirSync(bin);
-      writeFileSync(join(bin, "herdr-app.cmd"), stubCmd);
-      writeFileSync(join(bin, "record.ps1"), stubRecord);
       const path = join(dir, "cases.json");
       const inputs = cases.map(({ body, rawNul, ...row }) => ({
         code: 0, shouldSwitch: false, ...row, payload: Buffer.from(body + (rawNul ? "\0" : "")).toString("base64"),
@@ -116,7 +68,7 @@ test("installer layout reload requires successful status and a strict, exact Mag
       writeFileSync(path, JSON.stringify(inputs));
       for (const shell of ["powershell.exe", "pwsh.exe"]) {
         run(shell, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
-          rootPath("./install-layout.ps1"), rootPath("../install.ps1"), path, bin],
+          rootPath("./install-layout.ps1"), rootPath("../install.ps1"), path],
           { ...process.env, TEMP: dir, TMP: dir }, shell);
       }
       return;

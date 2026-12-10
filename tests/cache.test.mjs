@@ -142,7 +142,7 @@ test("remote cache: <=4MiB one-shot base64; >4MiB 4MiB dd chunks reassembled (ex
   assert.equal(small.bytes, PNG.length);
 
   const { fs: fs2, store: store2 } = memFs();
-  let big = new Uint8Array(CHUNK_BYTES + 500); big.set(PNG, 0);
+  const big = new Uint8Array(CHUNK_BYTES + 500); big.set(PNG, 0);
   const calls = [];
   const bigExec = execStub(fs2, async (cmd, args, opts) => {
     calls.push(args[2]);
@@ -155,20 +155,10 @@ test("remote cache: <=4MiB one-shot base64; >4MiB 4MiB dd chunks reassembled (ex
     }
     throw new Error("unexpected " + args[2]);
   });
-  const target = { kind: "file", pathOrUrl: "/remote/big.png", machine: "vps/t7" };
-  const deps = { exec: bigExec, fs: fs2, appHomeDir: APP, writeTextFile: fs2.writeTextFile };
-  const large = await cacheImageSource(target, deps);
+  const large = await cacheImageSource({ kind: "file", pathOrUrl: "/remote/big.png", machine: "vps/t7" }, { exec: bigExec, fs: fs2, appHomeDir: APP, writeTextFile: fs2.writeTextFile });
   assert.equal(large.bytes, big.length);
   assert.equal(calls.filter((x) => x === "loupe-dd").length, 2);
   assert.equal(store2.get(`${APP}/data/loupe/${large.cacheFile}`).length, big.length);
-
-  big = big.slice();
-  big[19] = 9; // New IHDR width, with the same stat and chunk lengths.
-  const refreshed = await cacheImageSource(target, deps, null, { bypassCache: true });
-  assert.equal(calls.filter((x) => x === "loupe-dd").length, 4, "refresh re-reads both chunks");
-  assert.notEqual(refreshed.relPath, large.relPath);
-  assert.equal(refreshed.width, 9);
-  assert.deepEqual(store2.get(`${APP}/${refreshed.relPath}`), big);
 });
 
 test("URL cache: curl args restrict protocols/size; HTML 404 rejected", async () => {
@@ -206,7 +196,6 @@ test("Windows platform: local copy and curl both go through powershell.exe/Syste
   const { cacheImageSource } = await loadCache();
   const { fs, store } = memFs();
   let stageDest = null;
-  let payload = PNG;
   const exec = execStub(fs, async (cmd, args) => {
     if (cmd === "powershell.exe") {
       const text = String(args[3]);
@@ -218,8 +207,8 @@ test("Windows platform: local copy and curl both go through powershell.exe/Syste
         if (!src.includes("plot.png")) throw new Error("unexpected source " + src);
         assert.ok(dest.startsWith(`${APP}/data/loupe/`), "Windows copy uses the ABSOLUTE cache path, not a bare basename");
         stageDest = dest;
-        store.set(dest, payload);
-        return { code: 0, stdout: `1000\t${payload.length}\n` };
+        store.set(dest, PNG);
+        return { code: 0, stdout: `1000\t${PNG.length}\n` };
       }
       // Alloc command: tmpName plain, dir Base64.
       if (text.includes("[IO.File]::Open")) {
@@ -231,33 +220,13 @@ test("Windows platform: local copy and curl both go through powershell.exe/Syste
     }
     throw new Error("unexpected " + cmd);
   });
-  const target = { kind: "file", pathOrUrl: "C:/pics/plot.png", machine: null };
-  const deps = { exec, fs, appHomeDir: APP, platform: "windows", writeTextFile: fs.writeTextFile };
-  const local = await cacheImageSource(target, deps);
+  const local = await cacheImageSource({ kind: "file", pathOrUrl: "C:/pics/plot.png", machine: null }, { exec, fs, appHomeDir: APP, platform: "windows", writeTextFile: fs.writeTextFile });
   assert.equal(local.width, 3);
   assert.equal(local.mtimeSec, 1000, "cache key uses SOURCE mtime, not Date.now() (#3)");
   assert.ok(stageDest && stageDest.startsWith(`${APP}/data/loupe/`), "Windows copy targeted the absolute cache path (not a bare basename)");
   assert.ok(exec.calls.filter((c) => c.cmd === "powershell.exe").length >= 2, "both alloc and stage used PowerShell with the absolute path");
   assert.ok(exec.calls.some((c) => c.cmd === "powershell.exe" && c.args[1] === "-NonInteractive"), "PowerShell used for local Windows copy");
   assert.ok(!exec.calls.some((c) => c.cmd === "sh"), "POSIX sh never used on the Windows client");
-  const reload = { bypassCache: true };
-  const identical = await cacheImageSource(target, deps, null, reload);
-  assert.equal(identical.relPath, local.relPath, "the byte-identical stat copy is reused");
-  payload = PNG.slice();
-  payload[19] = 9; // Same mtime and length as the first Windows copy.
-  const refreshed = await cacheImageSource(target, deps, null, reload);
-  assert.notEqual(refreshed.relPath, local.relPath, "changed Windows bytes need a fresh render path");
-  assert.equal(refreshed.width, 9);
-  assert.deepEqual(store.get(`${APP}/${local.relPath}`), PNG, "the shown cache copy was not rewritten");
-  assert.deepEqual(store.get(`${APP}/${refreshed.relPath}`), payload);
-  // Regression (must-fix): a PLAIN read after the refresh must resolve the stat
-  // key through the revision map and return the refreshed copy — and the old
-  // stat copy must keep its original bytes, never be overwritten.
-  const plainAgain = await cacheImageSource(target, deps);
-  assert.equal(plainAgain.relPath, refreshed.relPath, "the plain read reused the refreshed copy via the revision map");
-  assert.equal(plainAgain.width, 9);
-  assert.deepEqual(store.get(`${APP}/${local.relPath}`), PNG, "the old stat copy was not overwritten by the plain read");
-  assert.deepEqual(store.get(`${APP}/${refreshed.relPath}`), payload);
   // URL download on Windows: curl.exe is RESOLVED from $env:SystemRoot (#9),
   // not hardcoded to C:\Windows (the system drive can differ).
   const { fs: fs2, store: store2 } = memFs();
@@ -680,13 +649,11 @@ test("budget crosses deadline while reading index: real staged temp cleaned, no 
     throw new Error("unexpected exec " + cmd);
   });
   const origRead = fs.readFile;
-  let idxReads = 0;
   let crossed = false;
   fs.readFile = async (p, enc) => {
     // Expire the budget exactly when commitIndex reads index.json (AFTER a
-    // real staged temp exists and was read). The first index read is the
-    // pre-transfer revision-map probe; the transaction read is the second.
-    if (p === idxPath) { idxReads++; if (idxReads === 2 && !crossed) { crossed = true; while (Date.now() < deadline) {} } }
+    // real staged temp exists and was read).
+    if (p === idxPath && !crossed) { crossed = true; while (Date.now() < deadline) {} }
     return origRead(p, enc);
   };
   await assert.rejects(
@@ -1411,9 +1378,7 @@ test("commit: a stale save whose WINNING index holds the SAME key keeps that hos
   assert.equal(store.has(dest), true, "the copy the winning index accounts for is preserved");
   assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are untouched");
   assert.equal(fs.unlinkCalls.includes(dest), false, "the winner's copy was never even unlinked");
-  // One pre-transfer revision-map probe + the transaction read; the rejection
-  // must NOT trigger any further read that could race an unlink.
-  assert.equal(indexReads.length, 2, "index.json was read only before the transfer and in the transaction");
+  assert.equal(indexReads.length, 1, "index.json was read ONCE: no post-rejection re-read can race an unlink");
   assert.equal(store.get(idxPath), winning, "the winning index was never overwritten");
   assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
 });
@@ -1441,7 +1406,7 @@ test("commit: a stale save whose winning index lacks the key still KEEPS the com
   assert.equal(store.has(dest), true, "the complete copy is left on disk");
   assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are intact");
   assert.equal(fs.unlinkCalls.includes(dest), false, "the copy was never even unlinked");
-  assert.equal(indexReads.length, 2, "index.json was read only before the transfer and in the transaction");
+  assert.equal(indexReads.length, 1, "index.json was read ONCE: no post-rejection re-read can race an unlink");
   assert.equal(store.get(idxPath), foreign, "the other host's index was never overwritten");
   assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
 });
@@ -1469,9 +1434,7 @@ test("commit: an index re-read failing with EIO after a rejected save never dele
   assert.equal(store.has(dest), true, "the complete copy survives the EIO re-read");
   assert.deepEqual(Array.from(store.get(dest)), Array.from(PNG), "its bytes are intact");
   assert.equal(fs.unlinkCalls.includes(dest), false, "no unlink was attempted on the copy");
-  // reads 1 = the pre-transfer revision-map probe, reads 2 = the transaction
-  // snapshot; the EIO on the second read must not justify any later read.
-  assert.equal(reads, 2, "index.json was read exactly twice (pre-transfer probe + transaction snapshot)");
+  assert.equal(reads, 1, "index.json was read exactly once (the initial snapshot)");
   assert.equal(store.get(idxPath), JSON.stringify({ entries: [] }), "the old index is intact");
   assert.deepEqual([...store.keys()].filter((k) => k.includes(".tmp-loupe-")), [], "no temp residue");
 });

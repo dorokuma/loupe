@@ -36,13 +36,33 @@ export function base64ToBytes(b64) {
   return out.subarray(0, outPos);
 }
 
-// FNV prime = 0x100 * 2^32 + 0x1b3. The low-limb product is exact
-// in a JS number (< 2^41); combine its carry and the two cross terms
-// modulo 2^32. No per-byte arrays or carry loops on large refresh copies.
+// Multiply two 32-bit ints into a 64-bit (hi,lo), using 16-bit limbs so each
+// intermediate product stays below 2^32. Accumulation carries never overflow.
+function mul32(a, b) {
+  const al = a & 0xffff, ah = a >>> 16, bl = b & 0xffff, bh = b >>> 16;
+  const acc = [0, 0, 0, 0]; // little-endian 16-bit limbs
+  const addAt = (idx, val) => {
+    let i = idx;
+    while (val > 0 && i < acc.length) {
+      const s = acc[i] + (val & 0xffff);
+      acc[i] = s & 0xffff;
+      val = (val >>> 16) + (s >>> 16);
+      i++;
+    }
+  };
+  addAt(0, al * bl);
+  addAt(1, al * bh);
+  addAt(1, ah * bl);
+  addAt(2, ah * bh);
+  return { hi: ((acc[3] << 16) | acc[2]) >>> 0, lo: ((acc[1] << 16) | acc[0]) >>> 0 };
+}
+// FNV prime = 0x100000001b3 = 0x100 * 2^32 + 0x1b3. Multiplying a 64-bit
+// (hi,lo) by it and discarding the overflow beyond 64 bits reduces to:
 function mulPrime(aHi, aLo) {
-  const lowProduct = aLo * 0x1b3;
-  const hi = (Math.imul(aHi, 0x1b3) + (aLo << 8) + Math.floor(lowProduct / 0x100000000)) >>> 0;
-  return { hi, lo: lowProduct >>> 0 };
+  const ll = mul32(aLo, 0x1b3);
+  const lh = mul32(aLo, 0x100);
+  const hl = mul32(aHi, 0x1b3);
+  return { hi: (ll.hi + lh.lo + hl.lo) >>> 0, lo: ll.lo };
 }
 
 function hex64(hi, lo) {
