@@ -1713,7 +1713,7 @@ test("main.js WindowMode: leaving the canvas mid-drag ends the drag (no stale-an
   assert.deepEqual([wm.panX, wm.panY], before, "re-entering with left held does not pull the image on the old anchor");
 });
 
-test("main.js: props.mode==='trigger' renders the pure-icon 34px gallery trigger and toggles the layout with no scans", async () => {
+test("main.js: props.mode==='trigger' renders the pure-icon 58px gallery trigger, centered right of the divider, and toggles the layout with no scans", async () => {
   const panel = { id: "loupe", type: "block", content: { mod: "loupe" } };
   const root = { id: "sheet", type: "container", children: [
     { id: "loupe-footer-row", type: "row", children: [
@@ -1755,7 +1755,9 @@ test("main.js: props.mode==='trigger' renders the pure-icon 34px gallery trigger
   assert.ok(calls.some(([m, v]) => m === "svg" && v === "mods/loupe/icons/gallery.svg"), "the gallery.svg frame icon is rendered");
   assert.ok(calls.some(([m, v]) => m === "border_t" && v === 1) && calls.some(([m, v]) => m === "border_color" && v === "#555"), "a continuous 1px top divider closes the footer seam");
   assert.ok(calls.some(([m, v]) => m === "w" && v === 1) && calls.some(([m, v]) => m === "h" && v === 14) && calls.some(([m, v]) => m === "bg" && v === "#555"), "the vertical divider is drawn beside the gear button");
-  assert.ok(calls.some(([m, v]) => m === "w" && v === 24) && calls.some(([m, v]) => m === "h" && v === 24), "the button is a 24px icon inside its 34px slot");
+  assert.ok(!calls.some(([m]) => m === "px"), "no side padding: the divider hugs the left edge of the slot");
+  assert.ok(calls.some(([m]) => m === "flex_1") && calls.some(([m]) => m === "justify_center"), "the icon is centered in the flex-1 area right of the divider");
+  assert.ok(calls.some(([m, v]) => m === "w" && v === 24) && calls.some(([m, v]) => m === "h" && v === 24), "the button is a 24px icon inside its 58px slot");
   assert.deepEqual(styles(shown), [["text_color", "#888"], ["bg", "#444"], ["text_color", "#eee"]],
     "a visible gallery activates the trigger with hover and foreground colors");
   panel.hidden = true;

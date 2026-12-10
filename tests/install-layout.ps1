@@ -212,7 +212,7 @@ try {
         if ((Get-PropPath $rk[0] 'size' 'weight') -ne 1) { throw ('{0}/install: wrapped footer must flex to weight 1' -f $case.name) }
         if ((Get-PropSafe $rk[1] 'id') -ne 'loupe-trigger') { throw ('{0}/install: second child is not loupe-trigger' -f $case.name) }
         if ((Get-PropPath $rk[1] 'content' 'mod') -ne 'loupe') { throw ('{0}/install: trigger mod wrong' -f $case.name) }
-        if ((Get-PropPath $rk[1] 'size' 'px') -ne 34) { throw ('{0}/install: trigger width is not 34px' -f $case.name) }
+        if ((Get-PropPath $rk[1] 'size' 'px') -ne 58) { throw ('{0}/install: trigger width is not 58px' -f $case.name) }
         if (-not (Test-Path -LiteralPath $manifestPath)) { throw ('{0}/install: manifest missing' -f $case.name) }
         $mf = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
         $fo = Get-PropSafe $mf 'footer'
@@ -270,6 +270,7 @@ try {
 '@
   $reinstallCases = @(
     @{ id = 'loupe-trigger'; owner = 'loupe';    px = 78; migrate = $true },
+    @{ id = 'loupe-trigger'; owner = 'loupe';    px = 34; migrate = $true },
     @{ id = 'loupe-trigger'; owner = 'Loupe';    px = 78; migrate = $false },
     @{ id = 'Loupe-Trigger'; owner = 'othermod'; px = 52; migrate = $false }
   )
@@ -284,7 +285,7 @@ try {
     if ($rowKids.Count -ne 2) { throw ('trigger reinstall ({0}): row grew to {1} children, expected 2' -f $case.id, $rowKids.Count) }
     $trigger = $rowKids[1]
     $expected = ($inputLayout | ConvertFrom-Json).root.children[0].children[1]
-    if ($case.migrate) { $expected.size.px = 34 }
+    if ($case.migrate) { $expected.size.px = 58 }
     $actualJson = $trigger | ConvertTo-Json -Depth 10 -Compress
     $expectedJson = $expected | ConvertTo-Json -Depth 10 -Compress
     if ($actualJson -cne $expectedJson) {
