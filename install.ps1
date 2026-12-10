@@ -231,25 +231,34 @@
       # A non-zero status (no window, older herdr-app) means nothing to reload;
       # stderr is redirected away so the JSON stays clean.
       if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $out)) { return }
-      # Real JSON ("layout": "Magpie") parsed STRICTLY on both 5.1 and 7.x:
-      # [System.Text.Json] (PS 7+) rejects comments, trailing commas and
-      # non-standard constants (NaN/Infinity), and TryGetProperty is natively
-      # case-sensitive. When unavailable (PS 5.1), the ConvertFrom-Json
-      # fallback rejects comments/NaN/Infinity up front and matches the key
-      # with -ceq so {"Layout":"Magpie"} never triggers a switch.
+      # Real JSON ("layout": "Magpie") parsed STRICTLY on both 5.1 and 7.x.
+      # On PS 7+ / .NET Core+, System.Text.Json rejects comments, trailing
+      # commas and non-standard constants (NaN/Infinity), and TryGetProperty
+      # is natively case-sensitive. The type literal is resolved with -as [type]
+      # so PS 5.1 (.NET Framework, no System.Text.Json) gets $null instead of
+      # a throwing "Unable to find type" — all type literals below go through
+      # -as [type] or string comparisons, never a bare [System.Text.Json.*].
+      # On PS 5.1, ConvertFrom-Json runs on JavaScriptSerializer, which itself
+      # rejects // and /* comments and NaN/Infinity, so no crude substring
+      # pre-filter is needed (one would false-positive on URLs like
+      # "https://..." inside legitimate string values); the key is matched with
+      # -ceq so {"Layout":"Magpie"} never triggers a switch.
       $raw = [IO.File]::ReadAllText($out)
       $layout = $null
       try {
-        $JsonType = [System.Text.Json.JsonDocument]
+        $JsonType = 'System.Text.Json.JsonDocument' -as [type]
         if ($null -ne $JsonType) {
           $doc = $JsonType::Parse($raw)
-          if ($doc.RootElement.ValueKind -ne [System.Text.Json.JsonValueKind]::Object) { return }
-          $prop = [System.Text.Json.JsonElement]::new()
-          if (-not $doc.RootElement.TryGetProperty('layout', [ref]$prop)) { return }
-          if ($prop.ValueKind -ne [System.Text.Json.JsonValueKind]::String) { return }
-          $layout = $prop.GetString()
+          try {
+            if ($doc.RootElement.ValueKind.ToString() -cne 'Object') { return }
+            $prop = $null
+            if (-not $doc.RootElement.TryGetProperty('layout', [ref]$prop)) { return }
+            if ($prop.ValueKind.ToString() -cne 'String') { return }
+            $layout = $prop.GetString()
+          } finally {
+            $doc.Dispose()
+          }
         } else {
-          if ($raw.IndexOf('//') -ge 0 -or $raw.IndexOf('NaN') -ge 0 -or $raw.IndexOf('Infinity') -ge 0) { return }
           $status = $raw | ConvertFrom-Json
           if ($null -eq $status -or -not ($status -is [PSCustomObject])) { return }
           $prop = $status.PSObject.Properties | Where-Object { $_.Name -ceq 'layout' } | Select-Object -First 1
