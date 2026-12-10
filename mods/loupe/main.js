@@ -793,6 +793,12 @@ class PanelMode {
     popWindow(this.preview || item, () => seq !== this.openSeq || this.host.closed || !panelVisible());
   }
 
+  /** Bump the open generation so EVERY in-flight Quick Look request turns
+   * stale: the host calls this when the gallery hides, and a request that
+   * lands after the panel hid (or after it hid and showed again) can never
+   * pop a window. */
+  invalidateOpen() { this.openSeq++; }
+
   onKeyDown(e, cx) {
     if (!this.items.length) return;
     const key = keyName(e);
@@ -992,7 +998,10 @@ export default class Loupe extends View {
    * never pop a window after the panel is gone.
    */
   notePanelHidden() {
-    if (this.panelWasVisible !== false) { this.panelWasVisible = false; this.openSeq++; }
+    // Invalidate the SAME generation openSelected() reads (PanelMode.openSeq),
+    // not a field on the host: otherwise a request that lands after the panel
+    // hid - or after it hid and showed again - would still pop.
+    if (this.panelWasVisible !== false) { this.panelWasVisible = false; this.panelMode?.invalidateOpen?.(); }
   }
   cxWriteToClipboard(text) { try { this.cxRef?.write_to_clipboard?.(text); } catch (_) { /* unavailable */ } }
   /** @returns {boolean} true only if cx.spawn actually scheduled the task. */

@@ -228,6 +228,15 @@ try {
         $rk = @($rows[0].children)
         if ($rk.Count -ne 2 -or (Count-ById $rk 'loupe-trigger') -ne 1) { throw ('{0}/reinstall: trigger nested or duplicated' -f $case.name) }
         if ((Get-PropSafe $rk[0] 'id') -ne 'sidebar-footer') { throw ('{0}/reinstall: sidebar-footer lost from the row' -f $case.name) }
+        # The reinstall must CARRY the proven footer ownership into the new
+        # manifest: losing it would orphan the trigger on a later uninstall.
+        if (-not (Test-Path -LiteralPath $manifestPath)) { throw ('{0}/reinstall: manifest missing' -f $case.name) }
+        $mf2 = [IO.File]::ReadAllText($manifestPath) | ConvertFrom-Json
+        $fo2 = Get-PropSafe $mf2 'footer'
+        if ((Get-PropSafe $fo2 'rowId') -ne 'loupe-footer-row' -or (Get-PropSafe $fo2 'triggerId') -ne 'loupe-trigger' -or (Get-PropSafe $fo2 'wrappedId') -ne 'sidebar-footer') {
+          throw ('{0}/reinstall: manifest lost footer ownership' -f $case.name)
+        }
+        if ((Get-PropPath $fo2 'origSize' 'px') -ne 32) { throw ('{0}/reinstall: manifest lost the pre-install footer size' -f $case.name) }
       }
       else {
         if ((Count-ById $rootKids 'loupe-footer-row') -ne 0) { throw ('{0}/uninstall: loupe-footer-row survived' -f $case.name) }

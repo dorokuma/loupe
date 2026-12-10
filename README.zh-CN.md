@@ -65,19 +65,20 @@ curl -fsSL https://github.com/dorokuma/loupe/releases/latest/download/install.sh
 $env:LOUPE_UNINSTALL=1; try { irm https://dorokuma.github.io/loupe.ps1 | iex } finally { Remove-Item Env:LOUPE_UNINSTALL -ErrorAction SilentlyContinue }
 ```
 
-安装和卸载更新配置后，都会尝试让运行中的 Herdr 重载 Magpie 布局，装完即可见。如果没出现，切换布局或重启 Herdr。
+安装和卸载更新配置后，只有在运行中的 Herdr 当前正显示 Magpie 布局时才会让它重载该布局，装完即可见；显示其它布局或没有窗口在运行时则静默跳过。如果没出现，切换布局或重启 Herdr。
 
 ## 核心功能
 
 打开图片有三种常用方式：
 
 1. **点击终端链接**：终端里输出的图片路径或图片直链，点一下即弹出悬浮预览窗。
-2. **打开 Recent 画廊**：点侧边栏底部常驻的 **Loupe** 按钮，或按 `Ctrl+Shift+I`，随时展开或收起右侧 **Loupe · Recent** 面板。
-3. **画廊里看大图**：用 `↑` / `↓` 选图，按 `Space` 或 `Enter`（也可双击行，或点展开按钮），像 macOS Quick Look 一样弹出大图。
+2. **打开 Recent 画廊**：布局含 `sidebar-footer`（如 Magpie）时，安装器会在其底部加入常驻的 **Loupe** 按钮；`Ctrl+Shift+I` 仅在按键未被占用且无既有 Loupe 绑定时写入。点按钮或按 `Ctrl+Shift+I`，随时展开或收起右侧 **Loupe · Recent** 面板。
+3. **画廊里看大图**：先点击一行聚焦面板，再用 `↑` / `↓` 选图，按 `Space` 或 `Enter`（也可双击行，或点展开按钮），像 macOS Quick Look 一样弹出大图。
 
 悬浮预览窗里可以这样操作：
 
 - `Ctrl+滚轮`（macOS 为 `Cmd+滚轮`）以指针位置为焦点缩放。放大后按住左键拖拽平移，普通滚轮也能移动画面。
+- 从终端链接单独打开时，窗口只显示该图；点刷新按钮扫出近期列表后，即可用 `←` / `→`（或顶栏按钮）翻页。
 - 顶栏提供 `Fit` 适应窗口、`1:1` 原寸、`-` / `+` 缩放、复制路径、`←` / `→` 翻页与刷新按钮。按 `Space`、`Esc` 或点 `×` 关闭。窗口很窄或暂无图片时，刷新与关闭同样可用。
 
 此外还有：

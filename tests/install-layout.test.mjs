@@ -224,6 +224,80 @@ test("installer embeds a persistent Loupe trigger into sidebar-footer, idempoten
     assert.equal(rowAfter.children[0].content.extra, "user-edit", "the user's footer edit is preserved");
     assert.ok(!JSON.stringify(afterUn).includes("loupe-trigger"), "no trigger survives anywhere");
     assert.ok(!afterUn.root.children.some((c) => c.id === "loupe"), "the panel block was removed");
+
+    // 5) custom-data trap: a MOD widget carries its own content.props.children
+    // list with a same-named "sidebar-footer" entry. The layout search may
+    // only ever walk REAL layout children arrays, so the custom data is never
+    // mistaken for the real footer and stays byte-identical.
+    const home3 = mkHome("home-custom-data");
+    const layouts3 = join(home3, "layouts");
+    const customBlock = {
+      id: "statusbar-widget", type: "block", size: { px: 40 },
+      content: { mod: "statusbar", props: { children: [
+        { id: "sidebar-footer", type: "block", size: { px: 99 }, content: { mod: "decoy" } },
+      ] } },
+    };
+    // The custom block comes FIRST and the REAL footer sits nested one level
+    // deeper, so a walker that dives into arbitrary fields matches the decoy
+    // inside content.props.children BEFORE ever reaching the real footer.
+    const baseline3 = {
+      root: {
+        id: "sheet", type: "container",
+        children: [
+          customBlock,
+          { id: "footer-zone", type: "container", children: [
+            { id: "sidebar-footer", type: "block", size: { px: 32 }, content: { mod: "statusbar" } },
+          ] },
+        ],
+      },
+    };
+    const baseline3Text = JSON.stringify(baseline3, null, 2) + "\n";
+    writeFileSync(join(layouts3, "Magpie.json"), baseline3Text);
+    writeFileSync(join(home3, "keys.json"), '{\n  "global": {}\n}\n');
+    const env3 = makeEnv(home3);
+    writeFileSync(join(home3, "calls"), "");
+    run("bash", [rootPath("../install.sh")], env3, "custom-data install");
+    const installed3 = JSON.parse(readFileSync(join(layouts3, "Magpie.json"), "utf8"));
+    const row3 = installed3.root.children[1].children.find((c) => c.id === "loupe-footer-row");
+    assert.ok(row3, "the REAL sidebar-footer was wrapped in place inside footer-zone");
+    assert.deepEqual(row3.children.map((c) => c.id), ["sidebar-footer", "loupe-trigger"]);
+    assert.deepEqual(installed3.root.children.find((c) => c.id === "statusbar-widget"), customBlock,
+      "the mod's content.props.children custom data is untouched");
+    const manifest3 = JSON.parse(readFileSync(join(home3, "data/loupe/install-manifest.json"), "utf8"));
+    assert.deepEqual(manifest3.footer, {
+      rowId: "loupe-footer-row", triggerId: "loupe-trigger",
+      wrappedId: "sidebar-footer", origSize: { px: 32 },
+    }, "ownership was recorded from the REAL footer, not the decoy");
+    writeFileSync(join(home3, "calls"), "");
+    run("bash", [rootPath("../install.sh"), "--uninstall"], env3, "custom-data uninstall");
+    assert.equal(readFileSync(join(layouts3, "Magpie.json"), "utf8"), baseline3Text,
+      "uninstall restores the custom-data baseline byte-for-byte");
+
+    // 6) no-conflict unwrap guard: with NO added sibling, but the user resized
+    // loupe-footer-row from 32 to 48 px after install, uninstall must NOT
+    // overwrite the user's row: it removes only the verified-own loupe-trigger
+    // and keeps the 48px row (and the footer inside it) as the user left it.
+    const home4 = mkHome("home-resized");
+    const layouts4 = join(home4, "layouts");
+    writeFileSync(join(layouts4, "Magpie.json"), baselineText);
+    writeFileSync(join(home4, "keys.json"), '{\n  "global": {}\n}\n');
+    const env4 = makeEnv(home4);
+    writeFileSync(join(home4, "calls"), "");
+    run("bash", [rootPath("../install.sh")], env4, "resized install");
+    const installed4 = JSON.parse(readFileSync(join(layouts4, "Magpie.json"), "utf8"));
+    const row4 = installed4.root.children.find((c) => c.id === "loupe-footer-row");
+    assert.ok(row4, "the resized home also got its footer wrapped");
+    row4.size = { px: 48 }; // the user resizes the row AFTER install
+    writeFileSync(join(layouts4, "Magpie.json"), JSON.stringify(installed4, null, 2) + "\n");
+    writeFileSync(join(home4, "calls"), "");
+    run("bash", [rootPath("../install.sh"), "--uninstall"], env4, "resized uninstall");
+    const afterUn4 = JSON.parse(readFileSync(join(layouts4, "Magpie.json"), "utf8"));
+    const rowAfter4 = afterUn4.root.children.find((c) => c.id === "loupe-footer-row");
+    assert.ok(rowAfter4, "the user's resized row survives uninstall");
+    assert.deepEqual(rowAfter4.size, { px: 48 }, "the user's 48px height is NOT overwritten back to 32px");
+    assert.deepEqual(rowAfter4.children.map((c) => c.id), ["sidebar-footer"], "only loupe-trigger was removed");
+    assert.ok(!JSON.stringify(afterUn4).includes("loupe-trigger"), "no trigger survives anywhere");
+    assert.ok(!afterUn4.root.children.some((c) => c.id === "loupe"), "the panel block was removed");
   } finally {
     rmSync(dir, { force: true, recursive: true });
   }

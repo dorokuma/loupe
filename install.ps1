@@ -199,39 +199,37 @@
   }
 
   # ---- persistent Loupe trigger (sidebar-footer embedding) ----
-  # Locate the first node with the given id sitting directly inside some layout
-  # node's `children` array. MATCHING happens ONLY inside `children` arrays; a
-  # dict without children is descended into via its values (never lists),
-  # exactly like Get-Container, so the root wrapper is reachable but unrelated
-  # data never matches. Returns [PSCustomObject]@{ Children = <the children array>; Index; Node }.
+  # Locate the first node with the given id inside the REAL layout tree: start
+  # ONLY from a supported layout root - the top-level object itself when it
+  # carries a `children` array, else its `root` wrapper - and recurse ONLY
+  # along layout nodes' `children` arrays. Arbitrary fields (content, props,
+  # options, ...) and unrelated lists are NEVER traversed, so mod custom data
+  # such as a `content.props.children` list can never be mistaken for a real
+  # layout node. Returns [PSCustomObject]@{ Children = <the children array>; Index; Node } or $null.
   function Find-ChildNodeInLayout($Obj, $NodeId) {
+    $root = $null
+    if ($Obj -is [PSCustomObject]) {
+      if ((Test-HasProp $Obj 'children') -and ($null -ne $Obj.children) -and ($Obj.children -is [System.Collections.IList])) {
+        $root = $Obj
+      } elseif ((Test-HasProp $Obj 'root') -and ($Obj.root -is [PSCustomObject]) -and (Test-HasProp $Obj.root 'children') -and ($null -ne $Obj.root.children) -and ($Obj.root.children -is [System.Collections.IList])) {
+        $root = $Obj.root
+      }
+    }
+    if ($null -eq $root) { return $null }
     $stack = New-Object System.Collections.Stack
-    $stack.Push($Obj)
+    $stack.Push($root)
     while ($stack.Count -gt 0) {
       $n = $stack.Pop()
-      if ($null -eq $n -or $n -is [string]) { continue }
-      if ($n -is [System.Collections.IList]) {
-        foreach ($c in $n) { if ($null -ne $c) { $stack.Push($c) } }
-        continue
-      }
-      if ($n -is [PSCustomObject]) {
-        if ((Test-HasProp $n 'children') -and $null -ne $n.children -and ($n.children -is [System.Collections.IList])) {
-          $kids = @($n.children)
-          for ($i = 0; $i -lt $kids.Count; $i++) {
-            $c = $kids[$i]
-            if ($null -ne $c -and $c -is [PSCustomObject] -and (Test-HasProp $c 'id') -and $c.id -eq $NodeId) {
-              return [PSCustomObject]@{ Children = $n.children; Index = $i; Node = $c }
-            }
-            if ($null -ne $c) { $stack.Push($c) }
-          }
-        } else {
-          # No children array: descend into dict/array values only (never
-          # matching outside a children array), exactly like Get-Container, so
-          # the root wrapper is reachable but unrelated data never matches.
-          foreach ($p in @($n.PSObject.Properties)) {
-            if ($null -ne $p.Value -and ($p.Value -is [PSCustomObject] -or $p.Value -is [System.Collections.IList])) { $stack.Push($p.Value) }
-          }
+      if ($null -eq $n -or $n -isnot [PSCustomObject]) { continue }
+      if (-not ((Test-HasProp $n 'children') -and $null -ne $n.children -and ($n.children -is [System.Collections.IList]))) { continue }
+      $kids = @($n.children)
+      for ($i = 0; $i -lt $kids.Count; $i++) {
+        $c = $kids[$i]
+        if ($null -eq $c) { continue }
+        if ($c -is [PSCustomObject] -and (Test-HasProp $c 'id') -and $c.id -eq $NodeId) {
+          return [PSCustomObject]@{ Children = $n.children; Index = $i; Node = $c }
         }
+        $stack.Push($c)
       }
     }
     return $null
@@ -600,10 +598,14 @@
         }
         # Unwrap the persistent trigger row using the manifest's STRUCTURED
         # ownership (rowId/triggerId/wrappedId/origSize). Without that record we
-        # never touch the row. We remove only our own trigger node; when exactly
-        # the wrapped footer is left we restore it in place with its recorded
-        # original size (keeping any user edits to its other properties); when
-        # the user added same-row controls we keep the row and everything in it.
+        # never touch the row. We remove only our own trigger node; the row is
+        # unwrapped and the footer restored in place with its recorded original
+        # size ONLY when nothing conflicts: exactly the wrapped footer remains,
+        # the row still has the exact shape the installer wrote (id/type/size/
+        # children, size px 32), and the footer's size is still the weight-1
+        # flex we set. Any deviation (a same-row control, a resized row, an
+        # edited footer size) means the user owns the row now: keep it and its
+        # edits and remove ONLY our own trigger.
         $footer = Get-Prop $manifest 'footer' $null
         $rowRef = Find-ChildNodeInLayout $layout 'loupe-footer-row'
         if ((Test-FooterOwnership $footer) -and ($null -ne $rowRef) -and (Test-RowShape $rowRef.Node)) {
@@ -620,15 +622,21 @@
             if (-not $isOurs) { $remaining += $k }
           }
           if ($remaining.Count -lt $kids.Count) {
-            if ($remaining.Count -eq 1) {
-              $only = $remaining[0]
-              if ($null -ne $only -and $only -is [PSCustomObject] -and (Test-HasProp $only 'id') -and $only.id -eq $wrappedId) {
-                $node = Clone-Node $only
-                if ($null -ne $origSize) { Set-NodeProp $node 'size' $origSize }
-                elseif (Test-HasProp $node 'size') { $node.PSObject.Properties.Remove('size') }
-                $rowRef.Children[$rowRef.Index] = $node
-              }
-              else { $row.children = $remaining }
+            $only = if ($remaining.Count -eq 1) { $remaining[0] } else { $null }
+            # The row is untouched ONLY in the exact shape the installer wrote:
+            # id/type/size/children and nothing else, size px 32.
+            $rowNames = @($row.PSObject.Properties.Name)
+            $rowPristine = ($rowNames.Count -eq 4)
+              -and (@($rowNames | Where-Object { $_ -notin @('id', 'type', 'size', 'children') }).Count -eq 0)
+              -and (Test-HasProp $row 'size') -and (Test-DeepEqual $row.size ([PSCustomObject]@{ px = 32 }))
+            # The wrapped footer still flexes at the weight-1 size we set.
+            $childPristine = ($null -ne $only -and $only -is [PSCustomObject] -and (Test-HasProp $only 'id') -and $only.id -eq $wrappedId
+              -and (Test-HasProp $only 'size') -and (Test-DeepEqual $only.size ([PSCustomObject]@{ weight = 1 })))
+            if ($rowPristine -and $childPristine) {
+              $node = Clone-Node $only
+              if ($null -ne $origSize) { Set-NodeProp $node 'size' $origSize }
+              elseif (Test-HasProp $node 'size') { $node.PSObject.Properties.Remove('size') }
+              $rowRef.Children[$rowRef.Index] = $node
             }
             else { $row.children = $remaining }
           }
@@ -693,10 +701,14 @@
     if ($null -eq $layout) { $missing += $LayoutRel }
     if ($null -eq $keys) { $missing += $KeysRel }
 
+    $oldFooterRaw = Get-Prop $old 'footer' $null
     $manifest = [ordered]@{
       version = 3; mod = $ModName
       linkHandler = $(if ((Get-Prop $old 'linkHandler' $null) -eq $ModName) { $ModName } else { $null })
       blocks = @(); keys = @()
+      # Carry over ONLY a proven structured ownership record; anything else
+      # (legacy junk, absent) starts as null and is re-derived below.
+      footer = $(if (Test-FooterOwnership $oldFooterRaw) { $oldFooterRaw } else { $null })
       installedAt = $(if (Get-Prop $old 'installedAt' $null) { Get-Prop $old 'installedAt' $null } else { (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') })
       updatedAt = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
@@ -731,26 +743,36 @@
       $footerRef = Find-ChildNodeInLayout $layout 'sidebar-footer'
       $rowRef = Find-ChildNodeInLayout $layout 'loupe-footer-row'
       $oldFooter = Get-Prop $old 'footer' $null
+      $owned = Test-FooterOwnership $oldFooter
+      $legacyNode = Get-Prop $oldFooter 'node' $null
+      if ($null -ne $legacyNode -and $legacyNode -isnot [PSCustomObject]) { $legacyNode = $null }
       if ($null -ne $rowRef -and (Test-RowShape $rowRef.Node)) {
-        $row = $rowRef.Node
-        $kids = @($row.children)
-        $hasTrigger = $false
-        foreach ($k in $kids) { if ($null -ne $k -and $k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and $k.id -eq 'loupe-trigger') { $hasTrigger = $true; break } }
-        if (-not $hasTrigger) { $row.children = @($kids + (New-TriggerBlockNode)) }
-        if (-not (Test-FooterOwnership $oldFooter)) {
-          # (Re)record ownership from what is actually in the row. A legacy
-          # manifest's saved node supplies the true pre-wrap size when present.
-          $wrapped = $null
-          foreach ($k in $kids) {
-            if ($null -ne $k -and $k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and $k.id -eq 'sidebar-footer' -and (Test-BlockShape $k)) { $wrapped = $k; break }
-          }
-          $legacy = Get-Prop $oldFooter 'node' $null
-          $sizeSrc = if ($null -ne $legacy -and $legacy -is [PSCustomObject]) { $legacy } else { $wrapped }
-          if ($null -ne $sizeSrc) {
-            $origSize = if (Test-HasProp $sizeSrc 'size') { Clone-Node $sizeSrc.size } else { $null }
-            $manifest['footer'] = [ordered]@{
-              rowId = 'loupe-footer-row'; triggerId = 'loupe-trigger'; wrappedId = 'sidebar-footer'
-              origSize = $origSize
+        # A `loupe-footer-row` is OURS to maintain only when the manifest
+        # proves it: a valid structured footer record, or a legacy footer.node
+        # migration. Without that proof the row is a user/manual row: never
+        # claim it, never modify it, never register it, and never append an
+        # orphan trigger into it.
+        if ($owned -or ($null -ne $legacyNode)) {
+          $row = $rowRef.Node
+          $kids = @($row.children)
+          $hasTrigger = $false
+          foreach ($k in $kids) { if ($null -ne $k -and $k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and $k.id -eq 'loupe-trigger') { $hasTrigger = $true; break } }
+          if (-not $hasTrigger) { $row.children = @($kids + (New-TriggerBlockNode)) }
+          if (-not $owned) {
+            # Legacy migration: record the proven old ownership as the
+            # structured record. The saved node supplies the true pre-wrap
+            # size when present.
+            $wrapped = $null
+            foreach ($k in $kids) {
+              if ($null -ne $k -and $k -is [PSCustomObject] -and (Test-HasProp $k 'id') -and $k.id -eq 'sidebar-footer' -and (Test-BlockShape $k)) { $wrapped = $k; break }
+            }
+            $sizeSrc = if ($null -ne $legacyNode) { $legacyNode } else { $wrapped }
+            if ($null -ne $sizeSrc) {
+              $origSize = if (Test-HasProp $sizeSrc 'size') { Clone-Node $sizeSrc.size } else { $null }
+              $manifest['footer'] = [ordered]@{
+                rowId = 'loupe-footer-row'; triggerId = 'loupe-trigger'; wrappedId = 'sidebar-footer'
+                origSize = $origSize
+              }
             }
           }
         }

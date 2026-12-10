@@ -65,19 +65,20 @@ curl -fsSL https://github.com/dorokuma/loupe/releases/latest/download/install.sh
 $env:LOUPE_UNINSTALL=1; try { irm https://dorokuma.github.io/loupe.ps1 | iex } finally { Remove-Item Env:LOUPE_UNINSTALL -ErrorAction SilentlyContinue }
 ```
 
-Both install and uninstall ask a running Herdr window to reload the Magpie layout after updating your config, so Loupe shows up right away. If it does not, switch layouts or restart Herdr.
+Both install and uninstall ask a running Herdr window to reload the Magpie layout after updating your config - but only when that window is currently showing the Magpie layout - so Loupe shows up right away. If it does not, switch layouts or restart Herdr.
 
 ## Features
 
 Three ways to open an image:
 
 1. **Click a link in the terminal.** Click any image file path or direct image URL that Herdr prints, and a floating preview window pops up on top of your terminal.
-2. **Open the Recent gallery.** Click the persistent **Loupe** button at the bottom of the sidebar footer, or press `Ctrl+Shift+I`, to show or hide the right-side **Loupe · Recent** panel any time.
-3. **Quick Look from the gallery.** Press `↑` / `↓` to pick an image, then `Space` or `Enter` (or double-click the row, or click its expand button) to pop it into the floating window, just like macOS Quick Look.
+2. **Open the Recent gallery.** When your layout has a `sidebar-footer` (the Magpie layout does), the installer adds a persistent **Loupe** button at its bottom; `Ctrl+Shift+I` is written only when the key is free and no Loupe binding exists yet. Click the button or press `Ctrl+Shift+I` to show or hide the right-side **Loupe · Recent** panel any time.
+3. **Quick Look from the gallery.** Click a row once to focus the panel, then press `↑` / `↓` to pick an image and `Space` or `Enter` (or double-click the row, or click its expand button) to pop it into the floating window, just like macOS Quick Look.
 
 Inside the floating window:
 
 - Zoom with `Ctrl` + scroll wheel (`Cmd` + scroll on macOS), centered on your pointer. When the image is larger than the window, hold the left button to drag it around, or scroll normally to pan.
+- Opened from a single terminal link, the window starts with just that image: press its Refresh button to scan the recent list, then `←` / `→` (or the top-bar buttons) page through it.
 - The top bar offers `Fit`, `1:1`, `-` / `+` zoom, copy path, `←` / `→` paging through recent images, and a refresh button. Close with `Space`, `Esc`, or the `×` button. Narrow windows and the empty state keep refresh and close available.
 
 Also included:

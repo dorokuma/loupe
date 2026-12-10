@@ -1037,11 +1037,12 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
   const store = new Map();
   const calls = [];
   // Complete, fully decodable PNGs (valid IHDR/IDAT/IEND + CRC32, verified
-  // with an independent decoder): a black 3x5 (88 bytes) and a white 4x4
-  // (72 bytes), so the overwrite changes the byte length like a real
-  // generator rewrite does.
-  const first = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAMAAAAFCAAAAAClGgl+AAAAH0lEQVR4AQEUAOv/AAAAAAAAAAAAAAAAAAAAAAAAAAAAFAABDyMxogAAAABJRU5ErkJggg==", "base64"));
-  const replacement = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAD0lEQVR4nGP4jwQYiOMAANuQL9FuRbCyAAAAAElFTkSuQmCC", "base64"));
+  // with an independent decoder): a black 40x50 (86 bytes) and a white 30x35
+  // (94 bytes), so the overwrite changes the byte length like a real
+  // generator rewrite does AND the refreshed image is smaller on BOTH axes
+  // (at 2x: an 80x100 draw shrinks to 60x70), which tightens every pan bound.
+  const first = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAACgAAAAyCAIAAACh0Q7HAAAAHUlEQVR42u3BMQEAAADCoPVPbQsvoAAAAAAAgL8BF6IAAd9J4t0AAAAASUVORK5CYII=", "base64"));
+  const replacement = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAB4AAAAjCAIAAAAMti2GAAAAJUlEQVR42u3MMQEAAAwCIPuX1hS7BgFIz0StVqvVarVarVY/rwcwJ0Jnh2oZlAAAAABJRU5ErkJggg==", "base64"));
   assert.ok(replacement.length !== first.length, "the overwrite must change the byte length");
   let payload = first;
   const exec = windowExec(store);
@@ -1073,14 +1074,32 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
   await tasks[0];
   const firstRelPath = wm.item.relPath;
   assert.deepEqual(store.get(herdr.appHome() + "/" + firstRelPath), first);
-  assert.deepEqual([wm.item.width, wm.item.height], [3, 5]);
+  assert.deepEqual([wm.item.width, wm.item.height], [40, 50]);
+  // A MEASURED canvas on which this image fits at scale exactly 1 (56x66 >=
+  // 40+16 x 50+16), so zoomBy(2) lands on manual 2x - and at 2x the 80x100
+  // draw OVERFLOWS the canvas, so the real mouse handlers below can genuinely
+  // start a drag.
+  wm.viewport = { width: 56, height: 66 };
   wm.zoomBy(2);
-  // Measured canvas + a live drag + a pan only a BIGGER image could justify:
-  // the SMALLER refreshed image must clamp it and end the drag.
-  wm.viewport = { width: 400, height: 300 };
-  wm.panX = 120; wm.panY = -80;
-  wm.dragging = true;
+  assert.deepEqual([wm.mode, wm.scale], ["manual", 2], "the measured canvas fits at scale 1, so 2x is a real zoom-in");
   inst.render();
+  // The canvas is the ONLY element registering on_mouse_move, and its
+  // on_mouse_down sits immediately before it (the top bar's buttons register
+  // same-named handlers that only stop propagation).
+  const moveIdx = calls.findIndex(([m]) => m === "on_mouse_move");
+  assert.ok(moveIdx > 0, "the canvas registered on_mouse_move");
+  const downIdx = calls.slice(0, moveIdx).reduce((acc, c, i) => (c[0] === "on_mouse_down" ? i : acc), -1);
+  assert.ok(downIdx >= 0, "the canvas registered on_mouse_down");
+  const mouseDown = calls[downIdx].at(-1);
+  const mouseMove = calls[moveIdx].at(-1);
+  // A REAL drag through the registered handlers: press inside the canvas and
+  // move - the oversized image yields a legal non-zero pan (inside the 80x100
+  // draw's +/-12 x / +/-17 y bounds). The SMALLER refreshed image must clamp
+  // it tighter (+/-2) and end the drag.
+  mouseDown({ position: { x: 10, y: 10 } }, { stop_propagation() {} });
+  assert.equal(wm.dragging, true, "the real press starts the drag (the image overflows the canvas at 2x)");
+  mouseMove({ position: { x: 6, y: 3 }, pressed_button: "left" });
+  assert.deepEqual([wm.panX, wm.panY], [-4, -7], "the real drag pans within the bigger image's bounds");
   const refreshId = calls.findIndex(([m, v]) => m === "id" && v === "lp-refresh");
   assert.notEqual(refreshId, -1);
   const clickRefresh = calls.slice(refreshId).find(([m]) => m === "on_click")[1];
@@ -1095,9 +1114,10 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
     dims: [wm.item.width, wm.item.height],
     page: wm.index,
     zoom: [wm.mode, wm.scale],
-  }, { newRelPath: true, dims: [4, 4], page: 1, zoom: ["manual", 2] });
-  assert.equal(wm.dragging, false, "the same-item refresh ends the stale drag");
-  assert.deepEqual([wm.panX, wm.panY], [0, 0], "the smaller refreshed image clamps the pan to its new bounds");
+  }, { newRelPath: true, dims: [30, 35], page: 1, zoom: ["manual", 2] });
+  assert.equal(wm.dragging, false, "the same-item refresh ends the drag");
+  assert.deepEqual([wm.panX, wm.panY], [-2, -2],
+    "the smaller refreshed image clamps the real drag's pan (-4,-7) to its tighter new bounds (+/-2)");
   assert.deepEqual(store.get(herdr.appHome() + "/" + wm.item.relPath), replacement);
   assert.equal(wm.item.displayPath, WINDOW_A.pathOrUrl);
   assert.equal(wm.loading, false);
@@ -1114,7 +1134,7 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
   wm.page(-1);
   await tasks[4];
   assert.equal(wm.item.displayPath, WINDOW_A.pathOrUrl);
-  assert.deepEqual([wm.item.width, wm.item.height], [4, 4], "paging back to A shows the refreshed image, not the stale base copy");
+  assert.deepEqual([wm.item.width, wm.item.height], [30, 35], "paging back to A shows the refreshed image, not the stale base copy");
   assert.notEqual(wm.item.relPath, firstRelPath, "the plain read served the refreshed copy, not the old stat file");
   assert.deepEqual(store.get(herdr.appHome() + "/" + wm.item.relPath), replacement);
   assert.equal(wm.loading, false);
@@ -1587,10 +1607,16 @@ test("main.js PanelMode: a hidden gallery behind the visible trigger is invisibl
   for (let i = 0; i < 20; i++) await flushWindow();
   assert.equal(findCalls, 0, "the hidden panel's timer tick starts no scan");
   assert.equal(inst.panelMode.scanGen, 0);
+
+  // Re-show the panel BEFORE A lands: hiding must have invalidated A's open
+  // generation for good, so the late A never pops even while the panel is
+  // visible again (the trigger stays resident either way).
+  panelLayout = row(shown);
+
   copyA.resolve();
   for (let i = 0; i < 20; i++) await flushWindow();
   assert.equal(herdr.calls.filter(([m]) => m === "openOverlay").length, 0,
-    "the in-flight open never pops after the panel hid");
+    "the in-flight open never pops, even after the panel hid and showed again");
 });
 
 test("main.js: Shift chords and held repeats never open or close; bare keys still do", async () => {
