@@ -1792,3 +1792,53 @@ test("main.js: props.mode==='trigger' renders the pure-icon 43px gallery trigger
   assert.ok(!calls.some(([m]) => m === "timer" || m === "spawn" || m === "track_focus"), "no timers, tasks or focus tracking");
   assert.ok(!herdr.calls.some(([c]) => ["exec", "hc", "notify", "openOverlay", "setShared"].includes(c)), "no scans or side effects");
 });
+
+test("main.js PanelMode: failed preview shows error message instead of infinite Loading, and refresh keeps selected item by identity", async () => {
+  const { fs } = fsMock();
+  let scanRound = 0;
+  const exec = async (cmd, args) => {
+    if (cmd === "find" && args[0] === "/proj") {
+      scanRound++;
+      if (scanRound === 1) return { code: 0, stdout: "200.0\t100\t/proj/a.png\n100.0\t100\t/proj/b.png\n", stderr: "" };
+      return { code: 0, stdout: "300.0\t100\t/proj/new.png\n200.0\t100\t/proj/a.png\n100.0\t100\t/proj/b.png\n", stderr: "" };
+    }
+    return { code: 1, stdout: "", stderr: "unreadable image" };
+  };
+  const herdr = herdrMock({
+    exec,
+    focused: () => ({ terminal: null, cwd: "/proj" }),
+    spaces: () => [{ active: true, machine: null }],
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+  });
+  const calls = [];
+  const makeNode = () => makeEl(calls);
+  const ctx = makeContext();
+  const main = (await loadModule("main.js", ctx, {
+    herdr, "fs/promises": fs,
+    "gpui-kit": { View: class {}, div: makeNode, svg: makeNode, image: makeNode },
+    "gpui-base": { v_flex: makeNode, h_flex: makeNode, Scrollbar: { vertical: makeNode }, ScrollHandle: { new: () => ({}) } },
+  }, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = {
+    focus_handle: () => ({ focus() {} }), notify() {},
+    timer: { every() {} }, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+    write_to_clipboard() {},
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  inst.panelMode.refresh(cx);
+  while (tasks.length) await tasks.shift();
+  // Select b.png (index 1) and wait for preview failure.
+  inst.panelMode.select(1, cx);
+  while (tasks.length) await tasks.shift();
+  assert.equal(inst.panelMode.previewPending, false);
+  assert.ok(inst.panelMode.previewError, "failed preview records error text");
+  calls.length = 0;
+  inst.render();
+  assert.ok(!calls.some(([m, v]) => m === "child" && v === "Loading preview…"), "failed preview never stays stuck on Loading preview…");
+  assert.ok(calls.some(([m, v]) => m === "child" && typeof v === "string" && v.startsWith("Preview unavailable")), "renders Preview unavailable status");
+  // Second refresh prepends new.png at index 0; selection must follow b.png to index 2.
+  inst.panelMode.refresh(cx);
+  while (tasks.length) await tasks.shift();
+  assert.equal(inst.panelMode.items[inst.panelMode.selected]?.pathOrUrl, "/proj/b.png", "selection follows item identity across refresh");
+});

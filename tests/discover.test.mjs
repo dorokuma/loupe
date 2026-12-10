@@ -116,11 +116,11 @@ test("discoverRecentImages: fixed find argv, date on file branch, 50→40 cap", 
     assert.ok(!String(args[0]).includes("$(..."), "dir passed as argv");
     const dir = args[0];
     if (dir.includes("/brain")) return { code: 0, stdout: `100.0\t10\t${dir}/s/brain.png\n`, stderr: "" };
-    if (dir === "/tmp") {
-      const rows = Array.from({ length: 50 }, (_, i) => `200.${i}\t20\t/tmp/img${i}.png`).join("\n");
+    if (dir === "/tmp") throw new Error("/tmp must not be blindly scanned");
+    if (dir.includes("proj")) {
+      const rows = Array.from({ length: 50 }, (_, i) => `200.${i}\t20\t/proj/img${i}.png`).join("\n");
       return { code: 0, stdout: rows + "\n", stderr: "" };
     }
-    if (dir.includes("proj")) return { code: 0, stdout: `150.0\t30\t/proj/cwd.png\n`, stderr: "" };
     if (dir === "/root") return { code: 0, stdout: `150.0\t30\t/root/home.png\n`, stderr: "" };
     return { code: 0, stdout: "", stderr: "" };
   };
@@ -188,7 +188,7 @@ test("scanHomeDir drives depth: home root uses maxdepth 1, other cwd uses 3", as
   assert.ok(seen2.some((s) => s.depth === "3"), "non-home cwd uses maxdepth 3");
 });
 
-test("cwd=/ and /tmp skipped (incl. trailing-slash equivalents), remote routes use target machine", async () => {
+test("cwd=/ and /tmp skipped (incl. trailing-slash equivalents), /tmp never blindly scanned", async () => {
   for (const root of ["/", "/tmp/", "/./", "/tmp"]) {
     const calls2 = [];
     await discoverRecentImages({
@@ -200,16 +200,8 @@ test("cwd=/ and /tmp skipped (incl. trailing-slash equivalents), remote routes u
       homeDir: "/root", appHomeDir: "/root/.config/herdr-app",
       focusCtx: { terminal: null, machine: "vps/t7", cwd: root },
     });
-    const norm = normalizePath(root);
-    // '/' is skipped entirely; '/tmp' appears only once (unconditional tmp
-    // scan at depth 2), never as a cwd scan at depth 3.
-    if (norm === "/") {
-      assert.ok(!calls2.some((c) => c.dir === "/"), "cwd=/ skipped");
-    } else if (norm === "/tmp") {
-      assert.equal(calls2.filter((c) => c.dir === "/tmp").length, 1, "cwd=/tmp not double-scanned");
-      assert.equal(calls2.find((c) => c.dir === "/tmp").depth, "2", "tmp scanned at depth 2");
-    }
-    assert.ok(calls2.some((c) => c.dir === "/tmp" && c.on === "vps/t7"), "/tmp scanned on target machine");
+    assert.ok(!calls2.some((c) => c.dir === "/"), "cwd=/ skipped");
+    assert.ok(!calls2.some((c) => c.dir === "/tmp"), "/tmp is never blindly scanned");
     assert.ok(calls2.filter((c) => c.dir.includes("brain")).every((c) => c.on === null), "local brains stay local");
   }
 });
@@ -421,7 +413,7 @@ test("remote find: plain 'No such file or directory' does NOT retry BSD (exactly
   assert.ok(projCalls[0].gnu && !projCalls[0].bsd, "only the GNU -printf attempt ran");
 });
 
-test("local macOS: BSD find + /private/tmp second scan; never GNU -printf", async () => {
+test("local macOS: BSD find for workspace/brains; never GNU -printf and never blind /tmp scan", async () => {
   const calls = [];
   await discoverRecentImages({
     exec: async (cmd, args, opts) => {
@@ -436,8 +428,8 @@ test("local macOS: BSD find + /private/tmp second scan; never GNU -printf", asyn
   assert.ok(calls.length > 0, "scans issued");
   assert.ok(calls.every((c) => !c.gnu), "macOS never receives GNU -printf");
   assert.ok(calls.every((c) => c.cmd !== "find" || c.bsd), "macOS find uses -exec stat -f");
-  assert.ok(calls.some((c) => c.dir === "/tmp"), "/tmp scanned");
-  assert.ok(calls.some((c) => c.dir === "/private/tmp"), "/private/tmp scanned on macOS");
+  assert.ok(calls.some((c) => c.dir === "/Users/me/proj"), "cwd scanned");
+  assert.ok(!calls.some((c) => c.dir === "/tmp" || c.dir === "/private/tmp"), "system temp dirs are not blindly scanned");
 });
 
 test("local Windows: powershell.exe scans with Base64 payload; POSIX find never used", async () => {
@@ -567,4 +559,51 @@ test("remote find: 'Input/output error' beside a -printf-looking path never retr
   assert.equal(hits.length, 1, "an I/O error is not an option rejection: exactly one find");
   assert.ok(hits[0].gnu && !hits[0].bsd, "only the GNU -printf attempt ran");
   assert.equal(hits[0].on, "vps/ioerr", "the single attempt stayed on the remote machine");
+});
+test("discoverRecentImages: includes HIST from data/loupe/index.json, dedupes with TERM/CWD, and keeps TERM timestamps stable", async () => {
+  const indexJson = JSON.stringify({
+    entries: [
+      {
+        cacheFile: "aaaaaaaaaaaa-remote_chart.png",
+        bytes: 4096, format: "png", width: 800, height: 600,
+        original: "/tmp/remote_chart.png", machine: "hive",
+        lastAccessedAt: 1700000500000,
+      },
+      {
+        cacheFile: "bbbbbbbbbbbb-cwd.png",
+        bytes: 1024, format: "png", width: 400, height: 300,
+        original: "/proj/cwd.png", machine: null,
+        lastAccessedAt: 1700000400000,
+      },
+      {
+        cacheFile: "cccccccccccc-web.png",
+        bytes: 2048, format: "png", width: 640, height: 480,
+        original: "https://example.com/web.png", machine: null,
+        lastAccessedAt: 1700000300000,
+      },
+    ],
+  });
+  const fsStub = {
+    async readFile(p) {
+      if (p === "/root/.config/herdr-app/data/loupe/index.json") return indexJson;
+      throw new Error("ENOENT");
+    },
+  };
+  const hc = async () => ({ code: 0, stdout: "saved /tmp/explicit_term.png\n", stderr: "" });
+  const exec = async (_cmd, args) => {
+    if (args[0] === "/proj") return { code: 0, stdout: "1700000400.0\t1024\t/proj/cwd.png\n", stderr: "" };
+    return { code: 0, stdout: "", stderr: "" };
+  };
+  const termFirstSeen = new Map([["local|/tmp/explicit_term.png", 1700000100]]);
+  const items = await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: "/root/.config/herdr-app",
+    focusCtx: { terminal: "t1", machine: null, cwd: "/proj" },
+    termFirstSeen,
+  });
+  const byPath = new Map(items.map((x) => [`${x.machine ?? "local"}|${x.pathOrUrl}`, x]));
+  assert.equal(byPath.get("hive|/tmp/remote_chart.png")?.source, "hist", "cross-machine cached history appears");
+  assert.equal(byPath.get("local|https://example.com/web.png")?.kind, "url", "cached web URL appears as url");
+  assert.equal(byPath.get("local|/proj/cwd.png")?.source, "cwd", "active CWD keeps cwd label while inheriting cached relPath");
+  assert.equal(byPath.get("local|/proj/cwd.png")?.relPath, "data/loupe/bbbbbbbbbbbb-cwd.png");
+  assert.equal(byPath.get("local|/tmp/explicit_term.png")?.mtimeSec, 1700000100, "TERM reuses stable first-seen timestamp");
 });

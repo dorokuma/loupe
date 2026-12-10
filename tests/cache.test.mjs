@@ -983,6 +983,7 @@ test("REAL fs/promises: 8 concurrent writers on one mod instance — 8/8 entries
   // one in-memory queue. This exercises that production serial queue against a
   // real /tmp cache dir with 8 genuinely overlapping writers.
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "lp-queue-real-"));
+  try {
   const appHome = root;
   const cacheDir = path.join(root, "data", "loupe");
   // Deliberately DO NOT pre-create cacheDir — the production entry must.
@@ -1044,7 +1045,9 @@ test("REAL fs/promises: 8 concurrent writers on one mod instance — 8/8 entries
   assert.equal(idx.entries.length, 8, "all 8 concurrent writes present — no lost update");
   const residue = fs.readdirSync(cacheDir).filter((f) => f.startsWith(".tmp-loupe-") || f.startsWith("tmp-loupe-idx-"));
   assert.equal(residue.length, 0, "no `.tmp-loupe-*` / `tmp-loupe-idx-*` residue after 8 writers");
-  fs.rmSync(root, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 test("regression: a concurrent transfer never reaps another transfer's in-flight tmp", async () => {
   // Staged temps are created outside the serial queue, so reaping every temp it

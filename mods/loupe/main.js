@@ -654,10 +654,13 @@ class PanelMode {
     this.selected = 0;
     this.preview = null; // cached item for the inline preview
     this.previewFor = null;
+    this.previewError = null;
     this.loading = false;
     this.error = null;
     this.listScroll = ScrollHandle.new();
     this.lastFocusKey = "";
+    this.lastValidFocus = null; // keep last real terminal focus when sidebar/panel is clicked
+    this.termFirstSeen = new Map();
     this.scanGen = 0;       // monotonically increasing focus generation
     this.scanInFlight = 0;  // merge overlapping scans
     this.previewSeq = 0;    // monotonically increasing preview request id
@@ -667,11 +670,24 @@ class PanelMode {
 
   close() { run("layout.hide", { id: "loupe" }); }
 
+  itemKey(item) {
+    return item ? `${item.machine ?? ""}|${item.pathOrUrl || ""}` : "";
+  }
+
   refresh(cx) {
     if (checking?.() || this.host.closed || !panelVisible()) return;
     const f = focused?.() || {};
     const machine = focusedMachine();
-    const focusKey = `${f.terminal || ""}|${f.cwd || ""}|${machine || ""}`;
+    let focusCtx;
+    if (f.terminal || f.cwd) {
+      focusCtx = { terminal: f.terminal || null, machine, cwd: f.cwd || null };
+      this.lastValidFocus = focusCtx;
+    } else if (this.lastValidFocus) {
+      focusCtx = this.lastValidFocus;
+    } else {
+      focusCtx = { terminal: null, machine, cwd: null };
+    }
+    const focusKey = `${focusCtx.terminal || ""}|${focusCtx.cwd || ""}|${focusCtx.machine || ""}`;
     // Merge in-flight scans: one task per focus generation, never overlap.
     if (this.scanInFlight > 0 && focusKey === this.lastFocusKey) return;
     const gen = ++this.scanGen;
@@ -680,10 +696,11 @@ class PanelMode {
     this.loading = true;
     cx?.notify?.();
     const ctx = {
-      exec, hc,
+      exec, hc, fs,
       homeDir: home(), appHomeDir: appHome(),
       platform: localPlatform(),
-      focusCtx: { terminal: f.terminal || null, machine, cwd: f.cwd || null },
+      focusCtx,
+      termFirstSeen: this.termFirstSeen,
     };
     const started = this.host.spawn(async () => {
       try {
@@ -691,8 +708,14 @@ class PanelMode {
         // Drop stale results from an older focus and from a hidden/closed panel.
         if (gen !== this.scanGen || this.host.closed) return;
         if (!panelVisible()) { this.host.notePanelHidden(); return; }
+        const prevKey = this.itemKey(this.items[this.selected]);
         this.items = items;
-        if (this.selected >= this.items.length) this.selected = 0;
+        if (prevKey) {
+          const kept = this.items.findIndex((it) => this.itemKey(it) === prevKey);
+          this.selected = kept >= 0 ? kept : 0;
+        } else if (this.selected >= this.items.length) {
+          this.selected = 0;
+        }
         this.error = null;
       } catch (e) {
         if (gen !== this.scanGen || this.host.closed) return;
@@ -718,13 +741,14 @@ class PanelMode {
   ensurePreview(cx) {
     const item = this.items[this.selected];
     if (!item || this.host.closed || !panelVisible()) {
-      this.preview = null; this.previewFor = null; this.previewReqId = 0; return;
+      this.preview = null; this.previewFor = null; this.previewError = null; this.previewReqId = 0; return;
     }
     const key = `${item.machine ?? ""}|${item.pathOrUrl}`;
     if (this.previewFor === key && this.preview) return;
     if (this.previewFor === key && this.previewPending) return; // merge duplicate downloads
     this.previewFor = key;
     this.preview = null;
+    this.previewError = null;
     this.previewPending = true;
     // Each request gets a unique identity so A→B→A (same key for A) cannot
     // let the FIRST A task overwrite the THIRD task's result or clear its
@@ -739,11 +763,51 @@ class PanelMode {
           { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
           deadlineMs,
         );
-        if (Date.now() >= deadlineMs) return; // no preview at/past the budget
+        if (Date.now() >= deadlineMs) {
+          if (!this.host.closed && panelVisible() &&
+              this.previewFor === key && this.previewReqId === reqId) {
+            this.previewError = "timed out";
+          }
+          return;
+        }
         if (!this.host.closed && panelVisible() &&
-            this.previewFor === key && this.previewReqId === reqId) this.preview = cached;
-      } catch (_) { /* leave preview empty */ }
-      finally {
+            this.previewFor === key && this.previewReqId === reqId) {
+          this.preview = cached;
+          this.previewError = null;
+        }
+      } catch (e) {
+        // If this entry comes from local viewing history and its cached copy
+        // still exists on disk, fall back to the cached copy even when the
+        // original file moved or the remote host is offline.
+        let fallback = null;
+        if (item.source === "hist" && item.relPath && item.cacheFile) {
+          try {
+            const abs = `${String(appHome()).replace(/\/+$/, "")}/${item.relPath}`;
+            if (await fs.exists(abs)) {
+              fallback = {
+                cacheFile: item.cacheFile,
+                relPath: item.relPath,
+                width: item.width || 0,
+                height: item.height || 0,
+                bytes: item.bytes || 0,
+                mtimeSec: item.mtimeSec || 0,
+                displayPath: item.pathOrUrl,
+                sourceTag: "hist",
+                machine: item.machine ?? null,
+              };
+            }
+          } catch (_) { /* ignore fallback probe error */ }
+        }
+        if (!this.host.closed && panelVisible() &&
+            this.previewFor === key && this.previewReqId === reqId) {
+          if (fallback) {
+            this.preview = fallback;
+            this.previewError = null;
+          } else {
+            this.previewError = e && e.message ? e.message : "cannot load image";
+          }
+        }
+      } finally {
         // Only the owning request clears its pending flag; a newer request to
         // the same key must not be undone by an older task's completion.
         if (this.previewFor === key && this.previewReqId === reqId) this.previewPending = false;
@@ -860,9 +924,13 @@ class PanelMode {
       if (pv && pv.relPath) {
         card.child(div().h(drawH).flex().items_center().justify_center().bg(t.raised).rounded(8)
           .child(image(pv.relPath).w(drawW).h(drawH).flex_none()));
-      } else {
+      } else if (this.previewPending) {
         card.child(div().h(90).flex().items_center().justify_center().bg(t.raised).rounded(8)
           .child(div().text_size(11).text_color(t.dim).child("Loading preview…")));
+      } else {
+        const msg = this.previewError ? `Preview unavailable: ${this.previewError}` : "Preview unavailable";
+        card.child(div().h(90).px(10).flex().items_center().justify_center().bg(t.raised).rounded(8)
+          .child(div().text_size(11).text_color(t.muted).truncate().child(msg)));
       }
       card.child(h_flex().gap(6).items_center()
         .child(div().text_size(10).font_semibold().text_color(this.badgeColor(item.source, t))

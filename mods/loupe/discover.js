@@ -507,7 +507,9 @@ async function scanDirsWindows(exec, dirs, { maxDepth, days, homeDir, appHomeDir
  * `deps`: { exec, hc, homeDir, appHomeDir, focusCtx, platform }
  * platform: "linux" (default) | "macos" | "windows" — only affects LOCAL scans.
  */
-export async function discoverRecentImages({ exec, hc, homeDir = "", appHomeDir = "", focusCtx = {}, platform = "linux" } = {}) {
+export async function discoverRecentImages({
+  exec, hc, fs = null, homeDir = "", appHomeDir = "", focusCtx = {}, platform = "linux", termFirstSeen = null,
+} = {}) {
   const out = [];
   const seen = new Set();
   const machine = focusCtx.machine ?? null;
@@ -518,11 +520,21 @@ export async function discoverRecentImages({ exec, hc, homeDir = "", appHomeDir 
     if (!entry || !entry.pathOrUrl) return;
     const key = dedupeKey(entry.machine ?? null, entry.pathOrUrl);
     if (seen.has(key)) {
-      // Prefer terminal label when a path also came from a directory scan.
       const existing = out.find((x) => dedupeKey(x.machine ?? null, x.pathOrUrl) === key);
-      if (existing && entry.source === "terminal" && existing.source !== "terminal") {
-        existing.source = "terminal";
-        if (entry.mtimeSec) existing.mtimeSec = entry.mtimeSec;
+      if (existing) {
+        // Prefer terminal label when a path also came from a directory or history scan.
+        if (entry.source === "terminal" && existing.source !== "terminal") {
+          existing.source = "terminal";
+          if (entry.mtimeSec) existing.mtimeSec = entry.mtimeSec;
+        }
+        // Carry cached preview metadata when history matches an active item.
+        if (!existing.relPath && entry.relPath) {
+          existing.relPath = entry.relPath;
+          existing.cacheFile = entry.cacheFile;
+          if (!existing.width && entry.width) existing.width = entry.width;
+          if (!existing.height && entry.height) existing.height = entry.height;
+          if (!existing.bytes && entry.bytes) existing.bytes = entry.bytes;
+        }
       }
       return;
     }
@@ -531,6 +543,7 @@ export async function discoverRecentImages({ exec, hc, homeDir = "", appHomeDir 
   };
 
   // Source 1: focused terminal via `hc read <tid> --lines 150`.
+  // Any path printed in the terminal (including /tmp/... or URLs) is captured here.
   if (focusCtx.terminal && typeof hc === "function") {
     try {
       const res = await hc(["read", focusCtx.terminal, "--lines", "150"]);
@@ -539,12 +552,19 @@ export async function discoverRecentImages({ exec, hc, homeDir = "", appHomeDir 
         const refs = extractTerminalImageRefs(res.stdout, {
           cwd: focusCtx.cwd, homeDir: refsHome ?? "", appHomeDir,
         });
+        const nowSec = Math.floor(Date.now() / 1000);
         for (const ref of refs) {
+          const k = dedupeKey(machine, ref.pathOrUrl);
+          let ts = nowSec;
+          if (termFirstSeen && typeof termFirstSeen.get === "function") {
+            if (termFirstSeen.has(k)) ts = termFirstSeen.get(k);
+            else termFirstSeen.set(k, nowSec);
+          }
           add({
             ...ref,
             machine: machine,
             source: "terminal",
-            mtimeSec: Math.floor(Date.now() / 1000),
+            mtimeSec: ts,
             bytes: 0,
           });
         }
@@ -552,7 +572,7 @@ export async function discoverRecentImages({ exec, hc, homeDir = "", appHomeDir 
     } catch (_) { /* terminal gone: skip */ }
   }
 
-  // Source 2: agent brain dirs + cwd + temp dir (platform-aware).
+  // Source 2: local Antigravity brain dirs (skipped cleanly when absent).
   const home = homeDir || "";
   const brains = isWindows
     ? [
@@ -567,6 +587,9 @@ export async function discoverRecentImages({ exec, hc, homeDir = "", appHomeDir 
   const localDirs = await scanDirs(exec, brains, { maxDepth: 3, days: 14, homeDir, appHomeDir, platform });
   for (const e of localDirs) add({ ...e, kind: "file", pathOrUrl: e.path, machine: null, source: "agy" });
 
+  // Source 3: focused workspace (cwd, last 7 days). /tmp is NOT blindly scanned
+  // because system temp folders contain unrelated tool/test fixtures; explicit
+  // /tmp paths printed in the terminal are still captured by Source 1 (TERM).
   const remoteHome = machine ? await resolveHomeFor(exec, machine, null) : homeDir;
   // Canonical cwd BEFORE the root/tmp guards: trailing slashes and lexical
   // '.', '..' must not smuggle '/' or '/tmp/' past the skip rule.
@@ -583,15 +606,34 @@ export async function discoverRecentImages({ exec, hc, homeDir = "", appHomeDir 
     });
     for (const e of cwdDirs) add({ ...e, kind: "file", pathOrUrl: e.path, machine, source: "cwd" });
   }
-  if (isWindows) {
-    const tmpDirs = await scanDirsWindows(exec, [TEMP_PLACEHOLDER], { maxDepth: 2, days: 7, homeDir, appHomeDir });
-    for (const e of tmpDirs) add({ ...e, kind: "file", pathOrUrl: e.path, machine: null, source: "tmp" });
-  } else {
-    const tmpDirs = await scanDirs(exec, ["/tmp"], {
-      maxDepth: 2, days: 7, on: machine, homeDir, appHomeDir,
-      scanHomeDir: remoteHome, platform, tmpDirs: ["/tmp", "/private/tmp"],
-    });
-    for (const e of tmpDirs) add({ ...e, kind: "file", pathOrUrl: e.path, machine, source: "tmp" });
+
+  // Source 4: Loupe viewing history from data/loupe/index.json (cross-terminal,
+  // cross-machine, and web URLs previously opened in Loupe).
+  if (fs && typeof fs.readFile === "function" && appHomeDir) {
+    try {
+      const idxPath = `${String(appHomeDir).replace(/\/+$/, "")}/data/loupe/index.json`;
+      const raw = await fs.readFile(idxPath, "utf8");
+      const parsed = JSON.parse(raw);
+      const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+      for (const e of entries) {
+        if (!e || typeof e.original !== "string" || !e.original) continue;
+        if (typeof e.cacheFile !== "string" || !e.cacheFile || /[/\\]|\.\./.test(e.cacheFile) || e.cacheFile.startsWith(".")) continue;
+        const isUrl = /^https?:\/\//i.test(e.original);
+        if (!isUrl && isExcludedAgentImage(e.original, { homeDir, appHomeDir })) continue;
+        add({
+          kind: isUrl ? "url" : "file",
+          pathOrUrl: e.original,
+          machine: e.machine ?? null,
+          source: "hist",
+          mtimeSec: Math.floor((Number(e.lastAccessedAt) || 0) / 1000),
+          bytes: Number(e.bytes) || 0,
+          width: Number(e.width) || 0,
+          height: Number(e.height) || 0,
+          cacheFile: e.cacheFile,
+          relPath: `data/loupe/${e.cacheFile}`,
+        });
+      }
+    } catch (_) { /* missing or unreadable index: skip */ }
   }
 
   out.sort((a, b) => (b.mtimeSec || 0) - (a.mtimeSec || 0));

@@ -83,7 +83,7 @@ $env:LOUPE_UNINSTALL=1; try { irm https://dorokuma.github.io/loupe.ps1 | iex } f
   - `TERM`：当前聚焦终端最近 150 行输出中的图片链接（支持 Markdown 图片语法、带引号路径与软换行路径），置顶展示。
   - `AGY`：本机 Antigravity / `agy` 的 `brain` 目录（最近 14 天）。
   - `CWD`：当前聚焦终端的工作目录（最近 7 天）。
-  - `TMP`：终端所在主机的系统临时目录（最近 7 天）。
+  - `HIST`：之前在 Loupe 里打开过的图片（来自本地查看记录，跨终端、跨远端主机与网页图片）。
 
 ## 本地开发
 

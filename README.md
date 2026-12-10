@@ -83,7 +83,7 @@ Additional details:
   - `TERM`: image links in the last 150 lines of the focused terminal (Markdown image syntax, quoted paths, and soft-wrapped paths), pinned to the top.
   - `AGY`: local Antigravity / `agy` `brain` directories (last 14 days).
   - `CWD`: the focused terminal's working directory (last 7 days).
-  - `TMP`: the system temporary directory on the focused terminal's host (last 7 days).
+  - `HIST`: images previously opened in Loupe (stored in local viewing history under `data/loupe/index.json`, across terminals, remote hosts, and web URLs).
 
 ## Development
 
