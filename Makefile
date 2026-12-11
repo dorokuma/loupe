@@ -10,4 +10,4 @@ gate:
 	bash scripts/release-check.sh --ci
 
 check-mod:
-	PATH="/root/.local/bin:$$PATH" herdr-app check mods/loupe
+	PATH="$$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$$PATH" herdr-app check mods/loupe
