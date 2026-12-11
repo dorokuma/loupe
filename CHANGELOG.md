@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-10
+
+### Fixed
+
+- **Non-root `check-mod` PATH lookup (`Makefile`)**: replaced the hardcoded `/root/.local/bin` prefix in `make check-mod` with `$$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$$PATH` to match `install.sh` on non-root Linux and macOS setups.
+
 ## [0.1.7] - 2026-12-10
 
 ### Added
