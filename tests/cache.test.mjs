@@ -1549,4 +1549,96 @@ test("existing copy reuse: equal-length DIFFERENT bytes are repaired, identical 
   assert.equal(item.bytes, PNG.length);
 });
 
+test("3-col stat persists createdAtSec/mtimeSec/firstCachedAt/terminal/raw and preserves file timestamps on re-access/promote", async () => {
+  const { cacheImageSource, promoteCachedEntry } = await loadCache();
+  const { fs, store } = memFs({ "/tmp/ts.png": PNG });
+  let now = 1_700_010_000_000;
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mod = (await loadModule("cache.js", ctx, {})).namespace;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1700005000\t${PNG.length}\t1700001000\n`, stderr: "" };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  const first = await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/ts.png", machine: null, previewOnly: true, terminal: "t5", raw: "./ts.png" },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(first.createdAtSec, 1700001000);
+  assert.equal(first.mtimeSec, 1700005000);
+  assert.equal(first.firstCachedAt, 1_700_010_000_000);
+  assert.equal(first.terminal, "t5");
+  assert.equal(first.raw, "./ts.png");
+
+  // Promote after 10 minutes: previewOnly flips to false and lastAccessedAt advances,
+  // while createdAtSec/mtimeSec/firstCachedAt/terminal/raw remain unchanged.
+  now += 600_000;
+  const ok = await mod.promoteCachedEntry(first.cacheFile, { fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+  assert.equal(ok, true);
+  const idx = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
+  assert.equal(idx.entries[0].previewOnly, false);
+  assert.equal(idx.entries[0].createdAtSec, 1700001000);
+  assert.equal(idx.entries[0].mtimeSec, 1700005000);
+  assert.equal(idx.entries[0].firstCachedAt, 1_700_010_000_000);
+  assert.equal(idx.entries[0].lastAccessedAt, 1_700_010_600_000);
+  assert.equal(idx.entries[0].terminal, "t5");
+  assert.equal(idx.entries[0].raw, "./ts.png");
+});
+
+test("fast cache-hit path skips full-file read and throttles index.json writes within ACCESS_TOUCH_INTERVAL_MS", async () => {
+  const { fs, store } = memFs({ "/tmp/fast.png": PNG });
+  let now = 1_700_020_000_000;
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mod = (await loadModule("cache.js", ctx, {})).namespace;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1700002000\t${PNG.length}\t1700001000\n`, stderr: "" };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+
+  const first = await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/fast.png", machine: null, previewOnly: true },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  const dest = `${APP}/data/loupe/${first.cacheFile}`;
+  const destReads = [];
+  let indexWrites = 0;
+  const origRead = fs.readFile;
+  fs.readFile = async (p, enc) => { if (p === dest) destReads.push(p); return origRead(p, enc); };
+  const origWtf = fs.writeTextFile;
+  fs.writeTextFile = async (p, text, expected) => { indexWrites++; return origWtf(p, text, expected); };
+
+  // Within 60s with previewOnly=true: fast-hit skips reading image bytes AND skips index rewrite.
+  now += 5_000;
+  const second = await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/fast.png", machine: null, previewOnly: true },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(destReads.length, 0, "fast-hit avoids reading full cached image bytes");
+  assert.equal(indexWrites, 0, "fast-hit throttles index.json writes within 60s");
+  assert.equal(second.width, 3);
+  assert.equal(second.createdAtSec, 1700001000);
+
+  // Active open (previewOnly=false) still commits promotion while skipping full image read.
+  now += 5_000;
+  await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/fast.png", machine: null, previewOnly: false, terminal: "t9" },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(destReads.length, 0, "promotion commit from valid cache still skips reading image bytes");
+  assert.equal(indexWrites, 1, "active open promotes previewOnly flag in index.json");
+  const idxAfterPromote = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
+  assert.equal(idxAfterPromote.entries[0].previewOnly, false);
+  assert.equal(idxAfterPromote.entries[0].terminal, "t9");
+
+  // Past ACCESS_TOUCH_INTERVAL_MS (60s): fast-hit refreshes lastAccessedAt in index.json.
+  now += 61_000;
+  await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/fast.png", machine: null, previewOnly: true },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(destReads.length, 0, "still skips full image read");
+  assert.equal(indexWrites, 2, "past 60s updates lastAccessedAt in index.json");
+});
+
 

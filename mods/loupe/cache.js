@@ -18,6 +18,7 @@ export const CHUNK_BYTES = 4 * 1024 * 1024;
 export const CACHE_BUDGET_MS = 30000;
 export const MAX_CACHE_FILES = 60;
 export const MAX_CACHE_TOTAL_BYTES = 100 * 1024 * 1024;
+export const ACCESS_TOUCH_INTERVAL_MS = 60 * 1000;
 /** A temp younger than this may belong to a live transfer, so it is never reaped. */
 export const TMP_GRACE_MS = 5 * 60 * 1000;
 /**
@@ -457,6 +458,25 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     }
 
     const i = index.entries.findIndex((e2) => e2.cacheFile === name);
+    const nowMs = Date.now();
+    const existingEntry = i >= 0 ? index.entries[i] : null;
+    const firstCachedAt = Number(existingEntry?.firstCachedAt) > 0
+      ? Number(existingEntry.firstCachedAt)
+      : (Number(existingEntry?.lastAccessedAt) > 0 ? Number(existingEntry.lastAccessedAt) : nowMs);
+    const fileMtime = staged.info?.mtimeSec > 0
+      ? staged.info.mtimeSec
+      : (Number(existingEntry?.mtimeSec) > 0 ? Math.floor(Number(existingEntry.mtimeSec)) : Math.floor(firstCachedAt / 1000));
+    const fileCreated = staged.info?.createdAtSec > 0
+      ? staged.info.createdAtSec
+      : (Number(existingEntry?.createdAtSec) > 0 ? Math.floor(Number(existingEntry.createdAtSec)) : fileMtime);
+    rec.createdAtSec = fileCreated;
+    rec.mtimeSec = fileMtime;
+    rec.firstCachedAt = firstCachedAt;
+    rec.lastAccessedAt = nowMs;
+    const termId = target.terminal || existingEntry?.terminal || null;
+    if (termId) rec.terminal = termId;
+    const rawStr = target.raw || existingEntry?.raw || null;
+    if (rawStr) rec.raw = rawStr;
     // Preview copies stay indexed for LRU/cleanup, but never downgrade an
     // existing viewing-history entry. Resolve this against the queued snapshot
     // so an active open promotes the key even when previews commit alongside it.
@@ -494,7 +514,7 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     // Withdrawable by the close-out ONLY when this transaction created the
     // entry: an overwritten pre-existing copy keeps its (still valid) bytes.
     await evictLocked(fs2, ctx, index, [name], expected, true, i < 0 ? [name] : []);
-    return { cacheFile: name, meta };
+    return { cacheFile: name, meta, record: rec };
   }, deadlineMs);
 }
 
@@ -522,16 +542,21 @@ function statLine(stdout) {
   const mtimeSec = Number(parts[0]);
   const size = Number(parts[1]);
   if (!Number.isFinite(mtimeSec) || !Number.isFinite(size)) return null;
-  return { mtimeSec: Math.floor(mtimeSec), size };
+  const mt = Math.floor(mtimeSec);
+  const birth = parts.length >= 3 ? Number(parts[2]) : NaN;
+  const createdAtSec = Number.isFinite(birth) && birth > 0 ? Math.floor(birth) : mt;
+  return { mtimeSec: mt, size, createdAtSec };
 }
 
-// Probe: file exists/readable, non-empty, within the limit; mtime and size out.
+// Probe: file exists/readable, non-empty, within the limit; mtime, size, and birth time out.
 // `stat -c %Y` (GNU) with a BSD/macOS `stat -f %m` fallback covers both worlds.
 const STAT_SCRIPT =
   'src=$1; [ -f "$src" ] && [ -r "$src" ] || exit 2; ' +
   'sz=$(wc -c < "$src" | tr -d " "); [ "$sz" -gt 0 ] || exit 3; [ "$sz" -le "$2" ] || exit 4; ' +
   'mt=$(date -r "$src" +%s 2>/dev/null || stat -c %Y "$src" 2>/dev/null || stat -f %m "$src" 2>/dev/null || echo 0); ' +
-  'printf "%s\\t%s\\n" "$mt" "$sz"';
+  'bt=$(stat -c %W "$src" 2>/dev/null || stat -f %B "$src" 2>/dev/null || echo 0); ' +
+  'case "$bt" in ""|0|*[!0-9]*) bt=$mt ;; esac; ' +
+  'printf "%s\\t%s\\t%s\\n" "$mt" "$sz" "$bt"';
 
 // Bounded copy: never read more than MAX+1 bytes even if the source grows
 // after the stat probe. We check the staged length BEFORE loading it into RAM.
@@ -542,7 +567,9 @@ const COPY_LIMIT_SCRIPT =
 const STAT_ONLY_SCRIPT =
   'sz=$(wc -c < "$1" | tr -d " "); ' +
   'mt=$(date -r "$1" +%s 2>/dev/null || stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0); ' +
-  'printf "%s\\t%s\\n" "$mt" "$sz"';
+  'bt=$(stat -c %W "$1" 2>/dev/null || stat -f %B "$1" 2>/dev/null || echo 0); ' +
+  'case "$bt" in ""|0|*[!0-9]*) bt=$mt ;; esac; ' +
+  'printf "%s\\t%s\\t%s\\n" "$mt" "$sz" "$bt"';
 
 const DD_SCRIPT = 'dd if="$1" bs=4194304 skip="$2" count=1 2>/dev/null | base64 | tr -d "\\r\\n"';
 
@@ -550,7 +577,31 @@ const REMOTE_PROBE_SMALL =
   'src=$1; [ -f "$src" ] || exit 2; sz=$(wc -c < "$src" | tr -d " "); ' +
   '[ "$sz" -gt 0 ] || exit 3; [ "$sz" -le "$2" ] || exit 4; ' +
   'mt=$(date -r "$src" +%s 2>/dev/null || stat -c %Y "$src" 2>/dev/null || stat -f %m "$src" 2>/dev/null || echo 0); ' +
-  'printf "%s\\t%s\\n" "$mt" "$sz"; head -c "$2" "$src" | base64 | tr -d "\\r\\n"';
+  'bt=$(stat -c %W "$src" 2>/dev/null || stat -f %B "$src" 2>/dev/null || echo 0); ' +
+  'case "$bt" in ""|0|*[!0-9]*) bt=$mt ;; esac; ' +
+  'printf "%s\\t%s\\t%s\\n" "$mt" "$sz" "$bt"; head -c "$2" "$src" | base64 | tr -d "\\r\\n"';
+
+async function tryFastCacheHit(fs, appHomeDir, cacheFile, info) {
+  const index = await readIndex(fs, indexPathOf(appHomeDir));
+  const indexed = index.entries.find((e) => e.cacheFile === cacheFile);
+  if (!indexed) return null;
+  if (indexed.bytes !== info.size || indexed.mtimeSec !== info.mtimeSec) return null;
+  if (!(indexed.width > 0) || !(indexed.height > 0)) return null;
+  if (typeof indexed.format !== "string" || !indexed.format) return null;
+  return {
+    cacheFile,
+    info,
+    meta: {
+      format: indexed.format,
+      width: indexed.width,
+      height: indexed.height,
+      bytes: indexed.bytes,
+    },
+    tmp: null,
+    fastHit: true,
+    indexed,
+  };
+}
 
 /**
  * Stage a local POSIX file into a `.tmp-loupe-*` file (no lock; the serial
@@ -572,6 +623,8 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
   const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
   const dest = `${cacheDir}/${cacheFile}`;
   if (await fs.exists(dest)) {
+    const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
+    if (fast) return fast;
     // A hit must be as LARGE as the source, not merely parseable: a PNG
     // truncated to its 24-byte signature + IHDR still parses (width and height
     // live there), so a header-only check returned a broken copy and recorded
@@ -625,6 +678,7 @@ function buildWindowsStageCommand(srcB64, destB64, maxBytes) {
     "  if($f.Length -eq 0){ 'ERR:3'; exit 0 }",
     "  if($f.Length -gt $max){ 'ERR:4'; exit 0 }",
     "  $mt=[Math]::Floor(($f.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds);",
+    "  $bt=[Math]::Floor(($f.CreationTimeUtc-[DateTime]'1970-01-01').TotalSeconds);",
     "  $in=[IO.File]::OpenRead($f.FullName);",
     "  try{ $out=[IO.File]::Create($t);",
     "    try{ $buf=New-Object byte[] 65536; $total=0;",
@@ -633,7 +687,7 @@ function buildWindowsStageCommand(srcB64, destB64, maxBytes) {
     "        $out.Write($buf,0,$n); }",
     "    } finally { $out.Dispose() } }",
     "  finally{ $in.Dispose() }",
-    "  '{0}\t{1}' -f $mt,([IO.FileInfo]::new($t)).Length",
+    "  '{0}\t{1}\t{2}' -f $mt,([IO.FileInfo]::new($t)).Length,$bt",
     "}catch{ 'ERR:5' }",
   ].join("\n");
 }
@@ -689,6 +743,10 @@ async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
     const parts = out.split(/\r?\n/)[0].split("\t");
     const mtimeSec = Math.floor(Number(parts[0]));
     const stagedSize = Number(parts[1]);
+    const birthRaw = parts.length >= 3 ? Number(parts[2]) : NaN;
+    const createdAtSec = Number.isFinite(birthRaw) && birthRaw > 0
+      ? Math.floor(birthRaw)
+      : (Number.isFinite(mtimeSec) ? mtimeSec : 0);
     if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > MAX_LOCAL_BYTES) {
       throw new Error("local image exceeds 25 MiB limit");
     }
@@ -696,7 +754,12 @@ async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
     if (meta.bytes !== stagedSize) throw new Error("local copy length mismatch");
     // Cache key uses the SOURCE version (mtime:size), so an unchanged local
     // image keeps the same cache key across installs (#3).
-    return { cacheFile: makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: Number.isFinite(mtimeSec) ? mtimeSec : 0, size: stagedSize }), info: { mtimeSec, size: stagedSize }, meta, tmp: tmpPath };
+    return {
+      cacheFile: makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: Number.isFinite(mtimeSec) ? mtimeSec : 0, size: stagedSize }),
+      info: { mtimeSec: Number.isFinite(mtimeSec) ? mtimeSec : 0, size: stagedSize, createdAtSec },
+      meta,
+      tmp: tmpPath,
+    };
   } catch (e) {
     try { await fs.unlink(tmpPath); } catch (_) { /* best effort */ }
     throw e;
@@ -751,6 +814,8 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
     const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
     const dest = `${cacheDir}/${cacheFile}`;
     if (await fs.exists(dest)) {
+      const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
+      if (fast) return fast;
       // Same FULL-size rule as the local hit: a truncated copy parses but is
       // not the source, so the chunks must be re-read and the copy repaired (#1).
       try {
@@ -931,6 +996,38 @@ export function cacheImageSource(target, deps, deadlineMs = null) {
         return stageLocal(target, deps, cacheDir, deadline, platform);
       };
       let staged = await stage();
+      const needsCommitForFastHit = (hit) => {
+        const idx = hit.indexed;
+        if (!idx) return true;
+        if (target.previewOnly !== true && idx.previewOnly === true) return true;
+        if (target.terminal && target.terminal !== idx.terminal) return true;
+        if (target.raw && target.raw !== idx.raw) return true;
+        if (hit.info?.createdAtSec > 0 && !idx.createdAtSec) return true;
+        if (Date.now() - (Number(idx.lastAccessedAt) || 0) >= ACCESS_TOUCH_INTERVAL_MS) return true;
+        return false;
+      };
+      if (staged.fastHit && !needsCommitForFastHit(staged)) {
+        if (await deps.fs.exists(`${cacheDir}/${staged.cacheFile}`)) {
+          const idx = staged.indexed;
+          return {
+            cacheFile: staged.cacheFile,
+            relPath: `data/loupe/${staged.cacheFile}`,
+            createdAtSec: staged.info?.createdAtSec || Number(idx.createdAtSec) || Number(idx.mtimeSec) || 0,
+            mtimeSec: staged.info?.mtimeSec || Number(idx.mtimeSec) || 0,
+            firstCachedAt: Number(idx.firstCachedAt) || Number(idx.lastAccessedAt) || 0,
+            lastAccessedAt: Number(idx.lastAccessedAt) || 0,
+            terminal: idx.terminal || target.terminal || null,
+            raw: idx.raw || target.raw || null,
+            bytes: staged.meta.bytes || 0,
+            ...staged.meta,
+            displayPath: target.pathOrUrl,
+            sourceTag: target.label || (target.machine ? `remote:${target.machine}` : "file"),
+            machine: target.machine ?? null,
+            cachedAt: Number(idx.lastAccessedAt) || Date.now(),
+          };
+        }
+        staged = await stage();
+      }
       let result;
       try {
         try {
@@ -952,11 +1049,16 @@ export function cacheImageSource(target, deps, deadlineMs = null) {
           try { await deps.fs.unlink(staged.tmp); } catch (_) { /* already gone */ }
         }
       }
-      const { cacheFile, meta } = result;
+      const { cacheFile, meta, record } = result;
       return {
         cacheFile,
         relPath: `data/loupe/${cacheFile}`,
-        mtimeSec: staged.info ? staged.info.mtimeSec : 0,
+        createdAtSec: record?.createdAtSec ?? (staged.info ? staged.info.createdAtSec : 0),
+        mtimeSec: record?.mtimeSec ?? (staged.info ? staged.info.mtimeSec : 0),
+        firstCachedAt: record?.firstCachedAt || 0,
+        lastAccessedAt: record?.lastAccessedAt || Date.now(),
+        terminal: record?.terminal || null,
+        raw: record?.raw || null,
         bytes: meta.bytes || 0,
         ...meta,
         displayPath: target.pathOrUrl,

@@ -47,6 +47,9 @@ function herdrMock(overrides = {}, textStore = null) {
     focused: () => null,
     spaces: () => [],
     machines: () => [],
+    panes: () => [],
+    terminals: () => [],
+    terminalRows: () => null,
     layout: () => null,
     window: () => ({ visible: true, platform: "linux" }),
     ...overrides,
@@ -588,7 +591,7 @@ test("main.js: an empty floating window keeps a closable top bar (drag, Refresh,
   assert.ok(calls.some(([m]) => m === "cursor_grab"), "empty top bar is still a drag handle");
   assert.ok(calls.some(([m]) => m === "track_focus"), "empty window tracks focus so keys reach it");
   assert.ok(!ids.includes("lp-prev") && !ids.includes("lp-next"), "no paging controls without a gallery");
-  const imageActions = ["lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-copy"];
+  const imageActions = ["lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-jump", "lp-reveal", "lp-copy"];
   assert.deepEqual(ids.filter((id) => imageActions.includes(id)), [], "the empty top bar has no zoom or copy controls");
 
   const keyHandlers = calls.filter(([m]) => m === "on_key_down").map(([, fn]) => fn);
@@ -616,6 +619,8 @@ test("main.js: an empty floating window keeps a closable top bar (drag, Refresh,
 
 test("main.js: an empty floating window scans on open, shows the newest image and pages with ← / →", async () => {
   const store = new Map();
+  store.set("/tmp/old.png", PNG_B);
+  store.set("/tmp/new.png", PNG);
   const { fs: fsMem } = fsMock(store);
   const payloadFor = (p) => (p === "/tmp/new.png" ? PNG : PNG_B);
   let hcReads = 0;
@@ -627,6 +632,7 @@ test("main.js: an empty floating window scans on open, shows the newest image an
     hc: async () => { hcReads++; return { code: 0, stdout: "/tmp/old.png\n/tmp/new.png\n", stderr: "" }; },
     exec: async (cmd, args) => {
       if (cmd === "find") return { code: 0, stdout: "", stderr: "" };
+      if (cmd === "sh" && args[2] === "loupe-term-stat") return { code: 1, stdout: "", stderr: "" };
       if (cmd === "sh" && args[2] === "loupe-alloc") {
         const p = args[3];
         if (store.has(p)) return { code: 9, stdout: "", stderr: "" };
@@ -703,6 +709,7 @@ function shownItem(entry = WINDOW_A) {
 function windowExec(store, find = () => "") {
   return execWithPng(store, PNG, { custom(cmd, args) {
     if (cmd === "find") return stdout(find(args[0]));
+    if (cmd === "sh" && args[2] === "loupe-term-stat") return { code: 1, stdout: "", stderr: "" };
     if (cmd === "sh" && args[1] === 'printf "%s" "$HOME"') return stdout("/remote-home");
     throw new Error("unexpected exec " + cmd);
   } });
@@ -1031,6 +1038,8 @@ test("main.js WindowMode: user pages to B during a refresh - the refresh does no
   ]) {
     await t.test(order, async () => {
       const store = new Map();
+      store.set(WINDOW_A.pathOrUrl, PNG);
+      store.set(WINDOW_B.pathOrUrl, PNG_B);
       const scan = Promise.withResolvers();
       const copy = Promise.withResolvers();
       const a = shownItem(); // Opening a cached image does not schedule an auto-scan.
@@ -1185,6 +1194,8 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
   // generator rewrite does AND the refreshed image is smaller on BOTH axes
   // (at 2x: an 80x100 draw shrinks to 60x70), which tightens every pan bound.
   const first = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAACgAAAAyCAIAAACh0Q7HAAAAHUlEQVR42u3BMQEAAADCoPVPbQsvoAAAAAAAgL8BF6IAAd9J4t0AAAAASUVORK5CYII=", "base64"));
+  store.set(WINDOW_A.pathOrUrl, first);
+  store.set(WINDOW_B.pathOrUrl, PNG_B);
   const replacement = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAB4AAAAjCAIAAAAMti2GAAAAJUlEQVR42u3MMQEAAAwCIPuX1hS7BgFIz0StVqvVarVarVY/rwcwJ0Jnh2oZlAAAAABJRU5ErkJggg==", "base64"));
   assert.ok(replacement.length !== first.length, "the overwrite must change the byte length");
   let payload = first;
@@ -1287,6 +1298,7 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
 test("main.js WindowMode: refresh keeps the shown image by machine+path identity (remote focus, non-first index)", async () => {
   const store = new Map();
   const brain = "/mock-home/.gemini/antigravity-cli/brain";
+  store.set(brain, true);
   const same = brain + "/run/same.png";
   const remote = "vps/t7";
   const shown = shownItem({ pathOrUrl: same, machine: remote });
@@ -1318,6 +1330,7 @@ test("main.js WindowMode: raw C:\\a.png from a directory scan matches the forwar
   // the first entry and reset the manual zoom. The matched entry is the
   // NON-first one (a newer file ranks ahead), proving no index-0 reset.
   const store = new Map();
+  store.set("C:/work", true);
   const win = "C:\\dir\\a.png";
   const exec = windowExec(store);
   const herdr = herdrMock({
@@ -1363,6 +1376,9 @@ test("main.js WindowMode: raw C:\\a.png from a directory scan matches the forwar
 test("main.js WindowMode: paging to a failing image warns and rolls back (including the deadline)", async (t) => {
   await t.test("B is missing after refresh reorders the gallery", async () => {
     const store = new Map();
+    store.set("/tmp/a.png", PNG);
+    store.set("/tmp/b.png", PNG_B);
+    store.set("/tmp/c.png", PNG);
     const scan = Promise.withResolvers();
     let missing = Promise.withResolvers();
     const exec = windowExec(store);
@@ -1457,7 +1473,7 @@ test("main.js WindowMode: narrow top bar (420px / 336px) splits into two rows wi
     return el;
   };
   const navIds = ["lp-prev", "lp-page-index", "lp-next", "lp-refresh", "lp-close"];
-  const actionIds = ["lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-copy"];
+  const actionIds = ["lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-jump", "lp-reveal", "lp-copy"];
   const idOf = (node) => node?.attrs?.get("id");
   const idsOf = (row) => row.kids.map(idOf).filter(Boolean);
   const readouts = (nodes) => [
@@ -1467,6 +1483,8 @@ test("main.js WindowMode: narrow top bar (420px / 336px) splits into two rows wi
   for (const appZoom of [1, 1.25]) {
     const width = (420 / appZoom) + "px";
     const store = new Map();
+    store.set("/tmp/a.png", PNG);
+    store.set("/tmp/b.png", PNG_B);
     const herdr = herdrMock({
       props: () => ({ mode: "window", overlay: "ov1", item: shownItem() }),
       settings: () => ({ zoom: appZoom }),
@@ -1933,7 +1951,8 @@ test("main.js: props.mode==='trigger' renders the pure-icon 43px gallery trigger
 });
 
 test("main.js PanelMode: failed preview shows error message instead of infinite Loading, and refresh keeps selected item by identity", async () => {
-  const { fs } = fsMock();
+  const { fs, store } = fsMock();
+  store.set("/proj", true);
   let scanRound = 0;
   const exec = async (cmd, args) => {
     if (cmd === "find" && args[0] === "/proj") {
@@ -2010,4 +2029,444 @@ test("main.js PanelMode: header renders the optical logo and switches logo-dark 
   bg = "#fbfcfd";
   inst.render();
   assert.ok(imageSrcs.includes("mods/loupe/icons/logo-light.svg"), "light theme selects logo-light.svg");
+});
+
+// ---------------------------------------------------------------------------
+// Step 2: Sync-on-render, tooltips, copy feedback, reveal, and jump tests.
+// ---------------------------------------------------------------------------
+
+function makeTrackers() {
+  const calls = [];
+  const nodeCalls = new WeakMap();
+  const makeNode = (tag) => () => {
+    const own = [];
+    const node = makeEl({
+      push(c) {
+        calls.push(c);
+        own.push(c);
+      },
+    });
+    if (tag) own.push(["__tag", tag]);
+    nodeCalls.set(node, own);
+    return node;
+  };
+  const ui = {
+    "gpui-kit": {
+      View: class {},
+      div: makeNode("div"),
+      svg: (src) => {
+        calls.push(["svg", src]);
+        const own = [["svg", src]];
+        const node = makeEl({ push(c) { calls.push(c); own.push(c); } });
+        nodeCalls.set(node, own);
+        return node;
+      },
+      image: makeNode("image"),
+    },
+    "gpui-base": {
+      v_flex: makeNode("v_flex"),
+      h_flex: makeNode("h_flex"),
+      Scrollbar: { vertical: makeNode("scrollbar") },
+      ScrollHandle: { new: () => ({}) },
+    },
+  };
+  const findById = (id) => {
+    const match = allNodes.find((n) => nodeCalls.get(n)?.some(([m, v]) => m === "id" && v === id));
+    return match ? nodeCalls.get(match) : null;
+  };
+  // Track every allocated node so findById works without WeakMap iteration.
+  const allNodes = [];
+  const wrap = (fn, tag) => (...args) => {
+    const n = fn(...args);
+    if (tag) nodeCalls.get(n).push(["__arg", args[0]]);
+    allNodes.push(n);
+    return n;
+  };
+  ui["gpui-kit"].div = wrap(ui["gpui-kit"].div);
+  ui["gpui-kit"].svg = wrap(ui["gpui-kit"].svg, true);
+  ui["gpui-kit"].image = wrap(ui["gpui-kit"].image, true);
+  ui["gpui-base"].v_flex = wrap(ui["gpui-base"].v_flex);
+  ui["gpui-base"].h_flex = wrap(ui["gpui-base"].h_flex);
+  ui["gpui-base"].Scrollbar.vertical = wrap(ui["gpui-base"].Scrollbar.vertical, true);
+  return {
+    ui,
+    calls,
+    nodeCalls,
+    findById,
+    reset() { calls.length = 0; allNodes.length = 0; },
+  };
+}
+
+test("main.js PanelMode: syncOnRender scans immediately on hidden->visible and focus changes without overwriting cxRef", async () => {
+  let panelHidden = true;
+  let curFocus = { space: "s1", terminal: "t1", cwd: "/w1" };
+  let curMachine = null;
+  let hcCalls = 0;
+  const herdr = herdrMock({
+    checking: () => false,
+    props: () => ({}),
+    layout: () => ({ id: "loupe", type: "block", hidden: panelHidden, content: { mod: "loupe" } }),
+    focused: () => curFocus,
+    spaces: () => [{ id: "s1", machine: curMachine }],
+    hc: async () => { hcCalls++; return { code: 0, stdout: "", stderr: "" }; },
+  });
+  const ctx = makeContext();
+  const main = (await loadModule("main.js", ctx, { herdr, "fs/promises": fsMock().fs, ...gpui([]) }, { fresh: true })).namespace;
+  const tasks = [];
+  const asyncCx = { notify() {}, write_to_clipboard() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(asyncCx))); } };
+  const initCx = {
+    focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, write_to_clipboard() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(asyncCx))); },
+  };
+  const syncCx = (tag) => ({ tag, notify() {}, stop_propagation() {}, write_to_clipboard() {} });
+
+  const inst = new main.default();
+  inst.init({}, initCx);
+  await Promise.all(tasks.splice(0));
+  assert.equal(hcCalls, 0, "hidden panel does not scan on init");
+
+  const s1 = syncCx("s1");
+  inst.render(s1);
+  await Promise.all(tasks.splice(0));
+  assert.equal(hcCalls, 0, "hidden panel does not scan on render");
+  assert.notEqual(inst.cxRef, s1, "render() must never overwrite cxRef with sync render Context");
+
+  // Transition hidden -> visible triggers immediate refresh()
+  panelHidden = false;
+  const s2 = syncCx("s2");
+  inst.render(s2);
+  assert.notEqual(inst.cxRef, s2, "render(s2) preserves AsyncContext in cxRef");
+  await Promise.all(tasks.splice(0));
+  assert.equal(hcCalls, 1, "hidden -> visible triggers refresh immediately");
+  assert.equal(inst.cxRef, asyncCx, "spawned task stores AsyncContext in cxRef");
+
+  // Re-render with identical focus/visibility does NOT trigger duplicate scan
+  const s3 = syncCx("s3");
+  inst.render(s3);
+  await Promise.all(tasks.splice(0));
+  assert.equal(hcCalls, 1, "steady-state render does not re-scan");
+  assert.equal(inst.cxRef, asyncCx, "render(s3) never clobbers AsyncContext");
+
+  // Focus cwd change triggers immediate refresh()
+  curFocus = { space: "s1", terminal: "t1", cwd: "/w2" };
+  inst.render(syncCx("s4"));
+  await Promise.all(tasks.splice(0));
+  assert.equal(hcCalls, 2, "cwd focus change triggers refresh immediately");
+
+  // Focus terminal & machine change triggers immediate refresh()
+  curFocus = { space: "s1", terminal: "t2", cwd: "/w2" };
+  curMachine = "vps/a";
+  inst.render(syncCx("s5"));
+  await Promise.all(tasks.splice(0));
+  assert.equal(hcCalls, 3, "terminal/machine focus change triggers refresh immediately");
+
+  // Closing via PanelMode.close() resets panelWasVisible so reopening scans again immediately
+  panelHidden = true;
+  inst.panelMode.close();
+  assert.equal(inst.panelWasVisible, false);
+  panelHidden = false;
+  inst.render(syncCx("s6"));
+  await Promise.all(tasks.splice(0));
+  assert.equal(hcCalls, 4, "re-opening panel after close() triggers refresh immediately");
+});
+
+test("main.js: iconButton, barButton, rows, preview stage, and floating window render structured multi-line tooltips", async () => {
+  const item = {
+    kind: "file", pathOrUrl: "/remote/shot.png", displayPath: "/remote/shot.png",
+    source: "terminal", machine: "vps/a", relPath: "data/loupe/abc.png", cacheFile: "abc.png",
+    width: 800, height: 600, format: "png", bytes: 4096,
+    createdAtSec: 1700000100, mtimeSec: 1700000200, lastAccessedAt: 1700000300_000,
+    terminal: "t1", raw: "/remote/shot.png",
+  };
+  const item2 = { ...item, pathOrUrl: "/remote/other.png", displayPath: "/remote/other.png" };
+  const herdr = herdrMock({
+    checking: () => true,
+    props: () => ({}),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+  });
+  const t = makeTrackers();
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock().fs, ...t.ui }, { fresh: true })).namespace;
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn() {}, write_to_clipboard() {} };
+  const inst = new main.default();
+  inst.init({}, cx);
+  inst.panelMode.items = [item, item2];
+  inst.panelMode.selected = 0;
+  inst.panelMode.preview = item;
+  inst.render(cx);
+
+  for (const id of ["lp-panel-refresh", "lp-panel-clear", "lp-panel-close", "lp-pv-open", "lp-pv-jump", "lp-pv-reveal", "lp-pv-copy", "lp-pv-del"]) {
+    const calls = t.findById(id);
+    assert.ok(calls, `${id} rendered`);
+    const tip = calls.find(([m]) => m === "tooltip")?.[1];
+    const aria = calls.find(([m]) => m === "accessibility_label")?.[1];
+    assert.ok(typeof tip === "string" && tip.length > 0, `${id} has tooltip`);
+    assert.equal(aria, tip, `${id} sets matching accessibility_label`);
+  }
+  for (const id of ["lp-row-0", "loupe-preview-stage"]) {
+    const tip = t.findById(id)?.find(([m]) => m === "tooltip")?.[1] || "";
+    for (const part of ["shot.png", "/remote/shot.png", "800x600 PNG", "4.0 KB", "remote:vps/a", "Created:", "Modified:", "Last viewed:"]) {
+      assert.ok(tip.includes(part), `${id} tooltip includes '${part}': ${tip}`);
+    }
+    assert.ok(tip.includes("\n"), `${id} tooltip is multi-line`);
+  }
+
+  // Floating window tooltips on barButton & window root bottom bar / title
+  const herdrWin = herdrMock({
+    checking: () => false,
+    props: () => ({ mode: "window", overlay: "ov1", item }),
+    window: () => ({ visible: true, platform: "macos" }),
+  });
+  const tw = makeTrackers();
+  const mainWin = (await loadModule("main.js", makeContext(), { herdr: herdrWin, "fs/promises": fsMock().fs, ...tw.ui }, { fresh: true })).namespace;
+  const instWin = new mainWin.default();
+  instWin.init({}, cx);
+  instWin.windowMode.winWidth = 900;
+  instWin.windowMode.gallery = [item, item2];
+  instWin.windowMode.index = 0;
+  instWin.render(cx);
+  for (const id of ["lp-prev", "lp-next", "lp-minus", "lp-fit", "lp-one", "lp-plus", "lp-jump", "lp-reveal", "lp-copy", "lp-close"]) {
+    const calls = tw.findById(id);
+    assert.ok(calls?.some(([m, v]) => m === "tooltip" && typeof v === "string" && v.length > 0), `Window ${id} has tooltip`);
+    assert.ok(calls?.some(([m, v]) => m === "accessibility_label" && typeof v === "string" && v.length > 0), `Window ${id} has accessibility_label`);
+  }
+  assert.ok(tw.calls.some(([m, v]) => m === "tooltip" && typeof v === "string" && v.includes("Created:") && v.includes("Modified:") && v.includes("Last viewed:")),
+    "WindowMode shows full item tooltip on bottom bar / title");
+});
+
+test("main.js: copy path switches icon to check.svg with Copied! feedback and resets after 1500ms timer", async () => {
+  const item = { kind: "file", pathOrUrl: "/tmp/a.png", displayPath: "/tmp/a.png", source: "terminal", mtimeSec: 1700000100, bytes: 26, width: 3, height: 5, machine: null };
+  const copiedText = [];
+  let timerMs = 0, timerCb = null;
+  const timerCx = { notifies: 0, notify() { this.notifies++; } };
+  const herdr = herdrMock({
+    checking: () => true,
+    props: () => ({}),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+  });
+  const tp = makeTrackers();
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock().fs, ...tp.ui }, { fresh: true })).namespace;
+  const cx = {
+    focus_handle: () => ({ focus() {} }),
+    notify() {},
+    write_to_clipboard(txt) { copiedText.push(txt); },
+    timer: { every() {}, after(ms, cb) { timerMs = ms; timerCb = cb; return { cancel() {} }; } },
+    spawn() {},
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  inst.panelMode.items = [item];
+  inst.panelMode.selected = 0;
+  inst.render(cx);
+
+  const clickPvCopy = tp.findById("lp-pv-copy").find(([m]) => m === "on_click")[1];
+  clickPvCopy({}, cx);
+  assert.deepEqual(copiedText, ["/tmp/a.png"]);
+  assert.equal(timerMs, 1500);
+  assert.equal(typeof timerCb, "function");
+
+  tp.reset();
+  inst.render(cx);
+  const pvTip = tp.findById("lp-pv-copy").find(([m]) => m === "tooltip")[1];
+  assert.equal(pvTip, "Copied!");
+  assert.ok(tp.calls.some(([m, v]) => m === "svg" && v === "mods/loupe/icons/check.svg"), "check.svg shown while copied");
+
+  timerCb(timerCx);
+  assert.equal(timerCx.notifies, 1, "timer callback notifies via its live cx2");
+  tp.reset();
+  inst.render(cx);
+  assert.equal(tp.findById("lp-pv-copy").find(([m]) => m === "tooltip")[1], "Copy path");
+
+  // WindowMode copy feedback
+  copiedText.length = 0;
+  timerCb = null;
+  const herdrWin = herdrMock({ checking: () => false, props: () => ({ mode: "window", overlay: "ov1", item: { ...item, relPath: "data/loupe/a.png" } }) });
+  const tw = makeTrackers();
+  const mainWin = (await loadModule("main.js", makeContext(), { herdr: herdrWin, "fs/promises": fsMock().fs, ...tw.ui }, { fresh: true })).namespace;
+  const instWin = new mainWin.default();
+  instWin.init({}, cx);
+  instWin.windowMode.winWidth = 900;
+  instWin.render(cx);
+  tw.findById("lp-copy").find(([m]) => m === "on_click")[1]({}, cx);
+  assert.deepEqual(copiedText, ["/tmp/a.png"]);
+  tw.reset();
+  instWin.render(cx);
+  assert.equal(tw.findById("lp-copy").find(([m]) => m === "tooltip")[1], "Copied!");
+  assert.ok(tw.calls.some(([m, v]) => m === "svg" && v === "mods/loupe/icons/check.svg"));
+  timerCb(timerCx);
+  tw.reset();
+  instWin.render(cx);
+  assert.equal(tw.findById("lp-copy").find(([m]) => m === "tooltip")[1], "Copy path");
+});
+
+test("main.js: Reveal opens local files (macOS/Windows/Linux), URLs (cx.open_url + exec fallback), and remote cache", async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  for (const [platform, targetPath, expCmd, expArgs] of [
+    ["macos", "/tmp/shot.png", "open", ["-R", "/tmp/shot.png"]],
+    ["windows", "C:/work/shot.png", "explorer.exe", ["/select,C:\\work\\shot.png"]],
+    ["linux", "/work/dir/shot.png", "xdg-open", ["/work/dir"]],
+  ]) {
+    const execCalls = [];
+    const { store, fs } = fsMock();
+    store.set(targetPath, PNG);
+    const item = { relPath: "data/loupe/x.png", displayPath: targetPath, pathOrUrl: targetPath, machine: null, width: 3, height: 5, bytes: 26 };
+    const herdr = herdrMock({
+      props: () => ({ mode: "window", overlay: "ov1", item }),
+      window: () => ({ visible: true, platform }),
+      exec: async (cmd, args, opts) => { execCalls.push([cmd, Array.from(args), opts]); return { code: 0, stdout: "", stderr: "" }; },
+    });
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui([]) }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn(fn) { Promise.resolve().then(() => fn(cx)); }, write_to_clipboard() {} };
+    const inst = new main.default();
+    inst.init({}, cx);
+    inst.windowMode.revealCurrent(cx);
+    await flush();
+    await flush();
+    assert.deepEqual(execCalls[0].slice(0, 2), [expCmd, expArgs], `${platform} reveal command`);
+  }
+
+  // HTTP(S) URL: uses cx.open_url when present, OS exec fallback when absent
+  {
+    const execCalls = [];
+    const openedUrls = [];
+    const urlItem = { kind: "url", pathOrUrl: "https://example.com/a.png", displayPath: "https://example.com/a.png", relPath: "data/loupe/u.png", width: 3, height: 5, bytes: 26, machine: null };
+    const herdr = herdrMock({
+      props: () => ({ mode: "window", overlay: "ov1", item: urlItem }),
+      window: () => ({ visible: true, platform: "macos" }),
+      exec: async (cmd, args) => { execCalls.push([cmd, Array.from(args)]); return { code: 0, stdout: "", stderr: "" }; },
+    });
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock().fs, ...gpui([]) }, { fresh: true })).namespace;
+    const cxWithOpenUrl = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn(fn) { Promise.resolve().then(() => fn(cxWithOpenUrl)); }, open_url(u) { openedUrls.push(u); } };
+    const inst = new main.default();
+    inst.init({}, cxWithOpenUrl);
+    inst.windowMode.revealCurrent(cxWithOpenUrl);
+    await flush();
+    assert.deepEqual(openedUrls, ["https://example.com/a.png"], "cx.open_url handles URL directly");
+    assert.equal(execCalls.length, 0);
+
+    const cxNoOpenUrl = { notify() {}, spawn(fn) { Promise.resolve().then(() => fn(cxNoOpenUrl)); } };
+    inst.windowMode.revealCurrent(cxNoOpenUrl);
+    await flush();
+    assert.deepEqual(execCalls[0], ["open", ["https://example.com/a.png"]], "exec open fallback when cx.open_url is absent");
+  }
+
+  // Remote file: reveals local cached copy when present, warns gently with info when absent
+  {
+    const execCalls = [];
+    const { store, fs } = fsMock();
+    const cachedRel = "data/loupe/aaaaaaaaaaaa-remote.png";
+    store.set(`/root/.config/herdr-app/${cachedRel}`, PNG);
+    const remoteItem = { kind: "file", pathOrUrl: "/srv/remote.png", displayPath: "/srv/remote.png", machine: "vps/r", relPath: cachedRel, width: 3, height: 5, bytes: 26 };
+    const herdr = herdrMock({
+      props: () => ({ mode: "window", overlay: "ov1", item: remoteItem }),
+      window: () => ({ visible: true, platform: "macos" }),
+      exec: async (cmd, args) => { execCalls.push([cmd, Array.from(args)]); return { code: 0, stdout: "", stderr: "" }; },
+    });
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui([]) }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn(fn) { Promise.resolve().then(() => fn(cx)); } };
+    const inst = new main.default();
+    inst.init({}, cx);
+    inst.windowMode.revealCurrent(cx);
+    await flush();
+    assert.deepEqual(execCalls[0], ["open", ["-R", `/root/.config/herdr-app/${cachedRel}`]], "remote cached copy revealed on local Finder");
+
+    store.delete(`/root/.config/herdr-app/${cachedRel}`);
+    inst.windowMode.revealCurrent(cx);
+    await flush();
+    const note = herdr.calls.find(([c]) => c === "notify");
+    assert.equal(note?.[1]?.level, "info", "uncached remote file shows gentle info notice");
+  }
+});
+
+test("main.js & link.js: jumpToConversation handles link persistence, wrapped CJK rows, alt-screen, missing lines, and AGY convId", async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+
+  // 1) handleLink persists source.terminal and link.raw into index.json and props.item
+  {
+    const { store, fs } = fsMock();
+    const herdr = herdrMock({ exec: execWithPng(store) }, store);
+    const link = (await loadModule("link.js", makeContext(), { herdr, "fs/promises": fs }, { fresh: true })).namespace;
+    await link.handleLink({
+      link: { kind: "file", raw: "/tmp/linked.png:42", path: "/tmp/linked.png", line: 42 },
+      source: { terminal: "term-link-9", machine: null, cwd: "/work" },
+    });
+    const open = herdr.calls.find(([c]) => c === "openOverlay")[1];
+    assert.equal(open.props.item.terminal, "term-link-9");
+    assert.equal(open.props.item.raw, "/tmp/linked.png:42");
+    const idx = JSON.parse(store.get("/root/.config/herdr-app/data/loupe/index.json"));
+    assert.equal(idx.entries[0].terminal, "term-link-9");
+    assert.equal(idx.entries[0].raw, "/tmp/linked.png:42");
+  }
+
+  // 2) Wrapped row with wide CJK glyphs computes visual column width cleanly
+  const toCells = (s) => Array.from(s).map((ch) => ({ text: ch, wide: /[\u4e00-\u9fff]/.test(ch) }));
+  {
+    const item = { kind: "file", pathOrUrl: "/work/out_图.png", displayPath: "/work/out_图.png", relPath: "data/loupe/x.png", terminal: "t7", width: 3, height: 5, bytes: 26 };
+    const rows = [
+      { cells: toCells("echo hello"), wrapped: false },
+      { cells: toCells("图片: /work/"), wrapped: true },
+      { cells: toCells("out_图.png"), wrapped: false }, // 4 + 2 + 4 = 10 visual cols -> endCol = 9
+    ];
+    const herdr = herdrMock({
+      props: () => ({ mode: "window", overlay: "ov1", item }),
+      panes: () => [{ id: "p7", terminal: "t7", scroll: { offset: 0 }, cwd: "/work" }],
+      terminals: () => [{ address: "t7", name: "shell" }],
+      terminalRows: (_tid, from, count) => ({ total: rows.length, rows: rows.slice(from, from + count) }),
+    });
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock().fs, ...gpui([]) }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn(fn) { Promise.resolve().then(() => fn(cx)); } };
+    const inst = new main.default();
+    inst.init({}, cx);
+    inst.windowMode.jumpCurrent(cx);
+    await flush();
+    const runs = JSON.parse(JSON.stringify(herdr.calls.filter(([c]) => c === "run").map(([, cmd, payload]) => [cmd, payload])));
+    assert.deepEqual(runs[0], ["pane.focus", { terminal: "t7" }]);
+    assert.deepEqual(runs[1], ["terminal.select", { terminal: "t7", at: { row: 1, col: 0 }, to: { row: 2, col: 9 }, mode: "line" }]);
+  }
+
+  // 3) Alt-screen (scroll === null) and missing scrollback line degrade gracefully to pane.focus + info toast
+  for (const scenario of ["alt-screen", "missing-line"]) {
+    const item = { kind: "file", pathOrUrl: "/work/gone.png", displayPath: "/work/gone.png", relPath: "data/loupe/x.png", terminal: "t8", width: 3, height: 5, bytes: 26 };
+    const herdr = herdrMock({
+      props: () => ({ mode: "window", overlay: "ov1", item }),
+      panes: () => [{ id: "p8", terminal: "t8", scroll: scenario === "alt-screen" ? null : { offset: 0 }, cwd: "/work" }],
+      terminals: () => [{ address: "t8", name: "tui" }],
+      terminalRows: () => ({ total: 1, rows: [{ cells: toCells("unrelated prompt"), wrapped: false }] }),
+    });
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock().fs, ...gpui([]) }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn(fn) { Promise.resolve().then(() => fn(cx)); } };
+    const inst = new main.default();
+    inst.init({}, cx);
+    inst.windowMode.jumpCurrent(cx);
+    await flush();
+    const runs = JSON.parse(JSON.stringify(herdr.calls.filter(([c]) => c === "run")));
+    assert.deepEqual(runs, [["run", "pane.focus", { terminal: "t8" }]], `${scenario}: still focuses terminal`);
+    assert.ok(!runs.some(([, cmd]) => cmd === "terminal.select"), `${scenario}: never emits bogus terminal.select`);
+    const note = herdr.calls.find(([c]) => c === "notify")?.[1];
+    assert.equal(note?.level, "info", `${scenario}: emits gentle info notice`);
+  }
+
+  // 4) AGY brain <conversation-id> matches live terminal without stored item.terminal
+  {
+    const convId = "conv-99887766";
+    const agyItem = { kind: "file", pathOrUrl: `/root/.gemini/antigravity-cli/brain/${convId}/fig.png`, displayPath: `/root/.gemini/antigravity-cli/brain/${convId}/fig.png`, relPath: "data/loupe/agy.png", terminal: null, width: 3, height: 5, bytes: 26 };
+    const rows = [
+      { cells: toCells("starting session"), wrapped: false },
+      { cells: toCells(`Session ID: ${convId}`), wrapped: false },
+    ];
+    const herdr = herdrMock({
+      props: () => ({ mode: "window", overlay: "ov1", item: agyItem }),
+      panes: () => [{ id: "p9", terminal: "t-agy", scroll: { offset: 0 }, cwd: "/work" }],
+      terminals: () => [{ address: "t-agy", name: "agy", argv: ["agy", "--resume", convId] }],
+      terminalRows: (_tid, from, count) => ({ total: rows.length, rows: rows.slice(from, from + count) }),
+    });
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock().fs, ...gpui([]) }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn(fn) { Promise.resolve().then(() => fn(cx)); } };
+    const inst = new main.default();
+    inst.init({}, cx);
+    inst.windowMode.jumpCurrent(cx);
+    await flush();
+    const runs = JSON.parse(JSON.stringify(herdr.calls.filter(([c]) => c === "run").map(([, cmd, payload]) => [cmd, payload])));
+    assert.deepEqual(runs[0], ["pane.focus", { terminal: "t-agy" }]);
+    assert.deepEqual(runs[1], ["terminal.select", { terminal: "t-agy", at: { row: 1, col: 0 }, to: { row: 1, col: `Session ID: ${convId}`.length - 1 }, mode: "line" }]);
+  }
 });

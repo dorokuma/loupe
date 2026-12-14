@@ -5,6 +5,7 @@ import { v_flex, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
 import {
   theme, settings, props, checking, run, closeOverlay, openOverlay,
   exec, hc, home, appHome, shared, setShared, notify, focused, spaces,
+  panes, terminals, terminalRows,
   layout, window as herdrWindow, writeTextFile,
 } from "herdr";
 import * as fs from "fs/promises";
@@ -56,11 +57,57 @@ function fmtBytes(n) {
   return `${(b / (1024 * 1024)).toFixed(1)} MB`;
 }
 function fmtAgo(sec) {
-  const s = Math.max(0, Math.floor(Date.now() / 1000 - (sec || 0)));
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
+  const s = Number(sec) || 0;
+  if (s <= 0) return "";
+  const d = Math.max(0, Math.floor(Date.now() / 1000 - s));
+  if (d < 60) return "just now";
+  if (d < 3600) return `${Math.floor(d / 60)}m ago`;
+  if (d < 86400) return `${Math.floor(d / 3600)}h ago`;
+  return `${Math.floor(d / 86400)}d ago`;
+}
+function displayTimeSec(item, pv = null) {
+  if (!item && !pv) return 0;
+  const preferPv = pv && !item?.hasRealStat;
+  const mt = Number(preferPv ? (pv.mtimeSec || item?.mtimeSec) : (item?.mtimeSec || pv?.mtimeSec)) || 0;
+  if (mt > 0) return Math.floor(mt);
+  const ct = Number(preferPv ? (pv.createdAtSec || item?.createdAtSec) : (item?.createdAtSec || pv?.createdAtSec)) || 0;
+  if (ct > 0) return Math.floor(ct);
+  const fc = Number(preferPv ? (pv.firstCachedAt || item?.firstCachedAt) : (item?.firstCachedAt || pv?.firstCachedAt)) || 0;
+  if (fc > 0) return Math.floor(fc / 1000);
+  return 0;
+}
+function fmtDateTime(sec) {
+  const s = Number(sec) || 0;
+  if (s <= 0 || typeof Date !== "function") return null;
+  const d = new Date(s * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+function formatItemTooltip(item, pv = null) {
+  if (!item) return "";
+  const path = item.displayPath || item.pathOrUrl || "";
+  const w = pv?.width || item.width || 0;
+  const h = pv?.height || item.height || 0;
+  const fmt = String(pv?.format || item.format || "").toUpperCase();
+  const dimPart = w && h ? `${w}x${h}${fmt ? ` ${fmt}` : ""}` : (fmt || "Unknown size");
+  const bytes = pv?.bytes || item.bytes || 0;
+  const src = item.sourceTag || item.source || (item.kind === "url" ? "url" : "file");
+  const where = item.machine ? `${src} · remote:${item.machine}` : `${src} · local`;
+  const lines = [
+    baseName(path) || path,
+    path,
+    `${dimPart} · ${bytes ? fmtBytes(bytes) : "size unknown"} · ${where}`,
+  ];
+  const preferPv = pv && !item.hasRealStat;
+  const created = fmtDateTime(preferPv ? (pv.createdAtSec || item.createdAtSec) : (item.createdAtSec || pv?.createdAtSec));
+  const modified = fmtDateTime(preferPv ? (pv.mtimeSec || item.mtimeSec) : (item.mtimeSec || pv?.mtimeSec));
+  const viewedMs = Math.max(Number(item.lastAccessedAt) || 0, Number(pv?.lastAccessedAt) || 0);
+  const viewed = fmtDateTime(viewedMs > 0 ? Math.floor(viewedMs / 1000) : 0);
+  if (created) lines.push(`Created: ${created}`);
+  if (modified) lines.push(`Modified: ${modified}`);
+  if (viewed) lines.push(`Last viewed: ${viewed}`);
+  return lines.join("\n");
 }
 function baseName(p) {
   const s = String(p || "").replace(/[?#].*$/, "");
@@ -107,12 +154,14 @@ function localPlatform() {
 }
 
 /** A small text button used by the floating window's top bar. */
-function barButton(t, id, txt, act) {
-  return div().id(id).h(26).min_w(30).px(8).rounded(6).flex_none()
+function barButton(t, id, txt, act, tip = "") {
+  const el = div().id(id).h(26).min_w(30).px(8).rounded(6).flex_none()
     .flex().items_center().justify_center().text_size(12).text_color(t.foreground)
     .cursor_pointer().hover((s) => s.bg(t.hover))
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
     .on_click((_e, cx) => act(cx)).child(txt);
+  if (tip) el.tooltip(tip).accessibility_label(tip);
+  return el;
 }
 
 function keyName(e) {
@@ -145,13 +194,291 @@ function arrowDir(e) {
 }
 
 /** A small icon button used in both modes. */
-function iconButton(id, iconName, tip, onClick, t) {
-  return div().id(id).size(26).rounded(6).flex_none()
+function iconButton(id, iconName, tip, onClick, t, opts = null) {
+  const size = opts?.size || 26;
+  const iconSize = opts?.iconSize || 15;
+  const color = opts?.color || t.muted;
+  const hoverColor = opts?.hoverColor || t.foreground;
+  const el = div().id(id).size(size).rounded(opts?.rounded ?? 6).flex_none()
     .flex().items_center().justify_center()
-    .text_color(t.muted).cursor_pointer()
-    .hover((s) => s.bg(t.hover).text_color(t.foreground))
+    .text_color(color).cursor_pointer()
+    .hover((s) => s.bg(t.hover).text_color(hoverColor))
     .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-    .on_click((_e, cx) => onClick(cx)).child(svg(ICON(iconName)).size(15));
+    .on_click((_e, cx) => onClick(cx)).child(svg(ICON(iconName)).size(iconSize));
+  if (tip) el.tooltip(tip).accessibility_label(tip);
+  return el;
+}
+
+function extractAgyConversationId(pathOrUrl) {
+  const m = String(pathOrUrl || "").match(/(?:\/|\\)(?:antigravity-cli|agy-cli)(?:\/|\\)brain(?:\/|\\)([A-Za-z0-9_-]{8,})(?:\/|\\)/i);
+  return m ? m[1] : null;
+}
+
+function revealTooltipFor(item, pv = null) {
+  if (!item) return "Reveal";
+  const target = item.displayPath || item.pathOrUrl || "";
+  const isUrl = item.kind === "url" || /^https?:\/\//i.test(target);
+  if (isUrl) return "Open in browser";
+  const plat = localPlatform();
+  if (item.machine != null) {
+    const hasCache = Boolean(pv?.relPath || item.relPath);
+    if (!hasCache) return "Remote file (preview first to reveal local cache)";
+    return plat === "macos" ? "Reveal cached copy in Finder"
+      : (plat === "windows" ? "Show cached copy in Explorer" : "Open cached copy folder");
+  }
+  return plat === "macos" ? "Reveal in Finder"
+    : (plat === "windows" ? "Show in Explorer" : "Open containing folder");
+}
+
+function parentDirOf(p) {
+  const s = String(p || "").replace(/[\\/]+$/, "");
+  const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
+  if (i < 0) return ".";
+  if (i === 0) return s[0] === "/" ? "/" : ".";
+  if (i === 2 && /^[A-Za-z]:/.test(s)) return s.slice(0, 3);
+  return s.slice(0, i);
+}
+
+async function revealLocalPath(filePath) {
+  const plat = localPlatform();
+  if (plat === "macos") return exec("open", ["-R", filePath], { timeout: 5000 });
+  if (plat === "windows") {
+    const winPath = String(filePath).replace(/\//g, "\\");
+    return exec("explorer.exe", [`/select,${winPath}`], { timeout: 5000 });
+  }
+  return exec("xdg-open", [parentDirOf(filePath)], { timeout: 5000 });
+}
+
+async function revealItem(item, pv, cx) {
+  if (!item || checking?.()) return;
+  try {
+    const target = item.displayPath || item.pathOrUrl || "";
+    const isUrl = item.kind === "url" || /^https?:\/\//i.test(target);
+    if (isUrl) {
+      if (!/^https?:\/\/[^\s]+$/i.test(target) || /[\x00-\x1f]/.test(target)) {
+        notify({ title: "Loupe", body: "Invalid URL", level: "warning" });
+        return;
+      }
+      if (typeof cx?.open_url === "function") {
+        cx.open_url(target);
+        return;
+      }
+      const plat = localPlatform();
+      if (plat === "macos") await exec("open", [target], { timeout: 5000 });
+      else if (plat === "windows") await exec("rundll32.exe", ["url.dll,FileProtocolHandler", target], { timeout: 5000 });
+      else await exec("xdg-open", [target], { timeout: 5000 });
+      return;
+    }
+    const rel = pv?.relPath || item.relPath;
+    const cachedPath = rel ? `${String(appHome()).replace(/\/+$/, "")}/${rel}` : "";
+    if (item.machine != null) {
+      if (cachedPath && typeof fs?.exists === "function" && await fs.exists(cachedPath)) {
+        const res = await revealLocalPath(cachedPath);
+        if (res && res.code !== 0) notify({ title: "Loupe", body: res.stderr || "Could not reveal cached file", level: "warning" });
+      } else {
+        notify({ title: "Loupe", body: "Remote file is not cached locally yet — preview it first to reveal its cached copy", level: "info" });
+      }
+      return;
+    }
+    let revealPath = null;
+    if (target && typeof fs?.exists === "function" && await fs.exists(target)) revealPath = target;
+    else if (cachedPath && typeof fs?.exists === "function" && await fs.exists(cachedPath)) revealPath = cachedPath;
+    else if (target && typeof fs?.exists !== "function") revealPath = target;
+    if (!revealPath) {
+      notify({ title: "Loupe", body: "File not found on disk", level: "warning" });
+      return;
+    }
+    const res = await revealLocalPath(revealPath);
+    if (res && res.code !== 0) {
+      notify({ title: "Loupe", body: res.stderr || "Could not reveal file", level: "warning" });
+    }
+  } catch (e) {
+    notify({ title: "Loupe", body: e && e.message ? e.message : String(e), level: "warning" });
+  }
+}
+
+function searchTerminalRows(terminal, exactNeedles, fallbackNeedles = "", maxRows = 4096) {
+  if (typeof terminalRows !== "function") return { probed: false, match: null };
+  const probe = terminalRows(terminal, 0, 1);
+  if (!probe || !Number.isFinite(probe.total) || probe.total <= 0) return { probed: false, match: null };
+  const fallbacks = (Array.isArray(fallbackNeedles) ? fallbackNeedles : [fallbackNeedles])
+    .filter((s) => typeof s === "string" && s.length > 0);
+  const total = probe.total;
+  const floor = Math.max(0, total - maxRows);
+  const seenStartRows = new Set();
+  let exactMatch = null;
+  let fallbackMatch = null;
+  let bestFallbackIdx = Infinity;
+  let end = total;
+
+  while (end > floor && !exactMatch) {
+    const count = Math.min(128, end - floor);
+    const from = end - count;
+    const res = terminalRows(terminal, from, count);
+    if (!res || !Array.isArray(res.rows) || res.rows.length === 0) break;
+    const lines = [];
+    let cur = null;
+    for (let idx = 0; idx < res.rows.length; idx++) {
+      const r = res.rows[idx];
+      const rowNo = from + idx;
+      const rowText = Array.isArray(r?.cells) ? r.cells.map((c) => c?.text || "").join("") : "";
+      let colCount = rowText.length;
+      if (Array.isArray(r?.cells)) {
+        colCount = 0;
+        for (const c of r.cells) colCount += c?.wide ? 2 : 1;
+      }
+      if (!cur) {
+        cur = { startRow: rowNo, endRow: rowNo, endCol: Math.max(0, colCount - 1), text: rowText };
+      } else {
+        cur.endRow = rowNo;
+        cur.endCol = Math.max(0, colCount - 1);
+        cur.text += rowText;
+      }
+      if (!r?.wrapped) {
+        lines.push(cur);
+        cur = null;
+      }
+    }
+    if (cur) lines.push(cur);
+
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (seenStartRows.has(line.startRow)) continue;
+      seenStartRows.add(line.startRow);
+      for (const needle of exactNeedles) {
+        if (needle && line.text.includes(needle)) {
+          exactMatch = line;
+          break;
+        }
+      }
+      if (exactMatch) break;
+      for (let fi = 0; fi < fallbacks.length && fi < bestFallbackIdx; fi++) {
+        if (line.text.includes(fallbacks[fi])) {
+          bestFallbackIdx = fi;
+          fallbackMatch = line;
+          break;
+        }
+      }
+    }
+    if (from <= floor) break;
+    const step = count > 8 ? count - 8 : count;
+    end -= step;
+  }
+  return { probed: true, match: exactMatch || fallbackMatch };
+}
+
+function buildJumpNeedles(item) {
+  const targetPath = item?.displayPath || item?.pathOrUrl || "";
+  const exact = [];
+  const push = (s) => {
+    if (typeof s !== "string") return;
+    const t = s.trim();
+    if (t && !exact.includes(t)) exact.push(t);
+  };
+  push(item?.raw);
+  push(targetPath);
+  try {
+    const h = home?.() || "";
+    if (h && targetPath.startsWith(h + "/")) push("~" + targetPath.slice(h.length));
+  } catch (_) {}
+  const base = baseName(targetPath);
+  return { exact, fallback: base && !exact.includes(base) ? base : "" };
+}
+
+async function jumpToConversation(item, cx) {
+  if (!item || checking?.()) return;
+  const targetPath = item.displayPath || item.pathOrUrl || "";
+  const convId = extractAgyConversationId(targetPath);
+  const livePanes = (() => { try { return typeof panes === "function" ? (panes() || []) : []; } catch (_) { return []; } })();
+  const liveTerms = (() => { try { return typeof terminals === "function" ? (terminals() || []) : []; } catch (_) { return []; } })();
+  const isLive = (tid) => {
+    if (!tid) return false;
+    if (livePanes.length === 0 && liveTerms.length === 0) return true;
+    return livePanes.some((p) => p && p.terminal === tid) || liveTerms.some((t) => t && t.address === tid);
+  };
+
+  let targetTerminal = null;
+  if (item.terminal && isLive(item.terminal)) {
+    targetTerminal = item.terminal;
+  }
+
+  const { exact, fallback } = buildJumpNeedles(item);
+  if (!targetTerminal && convId) {
+    for (const t of liveTerms) {
+      if (!t?.address) continue;
+      const blob = JSON.stringify([t.address, t.name, t.title, t.argv, t.labels, t.report]);
+      if (blob.includes(convId)) { targetTerminal = t.address; break; }
+    }
+    if (!targetTerminal) {
+      for (const p of livePanes) {
+        if (!p?.terminal) continue;
+        if (`${p.title || ""}\0${p.name || ""}\0${p.cwd || ""}`.includes(convId)) {
+          targetTerminal = p.terminal;
+          break;
+        }
+      }
+    }
+    if (!targetTerminal) {
+      for (const p of livePanes) {
+        if (!p?.terminal) continue;
+        const r = searchTerminalRows(p.terminal, [convId, ...exact], fallback, 256);
+        if (r.match) { targetTerminal = p.terminal; break; }
+      }
+    }
+  }
+
+  if (!targetTerminal && livePanes.length > 0) {
+    const ordered = [...livePanes].filter((p) => p && p.terminal).sort((a, b) => {
+      const aHit = a.cwd && targetPath.startsWith(a.cwd) ? 1 : 0;
+      const bHit = b.cwd && targetPath.startsWith(b.cwd) ? 1 : 0;
+      return bHit - aHit;
+    });
+    for (const p of ordered) {
+      const useFallback = p.cwd && targetPath.startsWith(p.cwd) ? fallback : "";
+      const r = searchTerminalRows(p.terminal, exact, useFallback, 256);
+      if (r.match) { targetTerminal = p.terminal; break; }
+    }
+  }
+
+  if (!targetTerminal) {
+    notify({
+      title: "Loupe",
+      body: item.terminal ? "Original terminal is no longer open" : "No matching conversation terminal found",
+      level: "info",
+    });
+    return;
+  }
+
+  run("pane.focus", { terminal: targetTerminal });
+
+  const fallbackNeedles = convId ? [fallback, convId].filter(Boolean) : fallback;
+  let search = searchTerminalRows(targetTerminal, exact, fallbackNeedles, 4096);
+  for (let retry = 0; !search.probed && retry < 3; retry++) {
+    if (typeof cx?.sleep === "function") await cx.sleep(80);
+    else break;
+    search = searchTerminalRows(targetTerminal, exact, fallbackNeedles, 4096);
+  }
+
+  const targetPane = (() => {
+    try { return (typeof panes === "function" ? panes() || [] : []).find((p) => p && p.terminal === targetTerminal); }
+    catch (_) { return null; }
+  })();
+  if (targetPane && targetPane.scroll === null) {
+    notify({ title: "Loupe", body: "Focused terminal (full-screen TUI active; cannot jump into scrollback)", level: "info" });
+    return;
+  }
+
+  if (search.match) {
+    run("terminal.select", {
+      terminal: targetTerminal,
+      at: { row: search.match.startRow, col: 0 },
+      to: { row: search.match.endRow, col: search.match.endCol },
+      mode: "line",
+    });
+    return;
+  }
+
+  notify({ title: "Loupe", body: "Focused terminal (line is no longer in scrollback history)", level: "info" });
 }
 
 /** Open an item in a floating window (shared by panel and link handler). */
@@ -162,7 +489,14 @@ async function popWindow(item, isStale = null) {
     let full = item;
     if (!full.relPath || !full.width) {
       full = await cacheImageSource(
-        { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source },
+        {
+          kind: item.kind || "file",
+          pathOrUrl: item.pathOrUrl,
+          machine: item.machine ?? null,
+          label: item.source,
+          terminal: item.terminal || null,
+          raw: item.raw || null,
+        },
         { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
         Date.now() + PREVIEW_BUDGET_MS,
       );
@@ -242,6 +576,9 @@ class WindowMode {
     this.loadSeq = 0;   // monotonically increasing load request id
     this.userSelectSeq = 0; // bumped by every USER page()/select() call
     this.targetKey = null;  // identity of the requested or displayed item
+    this.copied = false;
+    this.copySeq = 0;
+    this.copyTimer = null;
   }
 
   close() { closeOverlay(props()?.overlay); }
@@ -293,7 +630,14 @@ class WindowMode {
     const started = this.host.spawn(async () => {
       try {
         const cached = await cacheImageSource(
-          { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source },
+          {
+            kind: item.kind || "file",
+            pathOrUrl: item.pathOrUrl,
+            machine: item.machine ?? null,
+            label: item.source,
+            terminal: item.terminal || null,
+            raw: item.raw || null,
+          },
           { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
           deadlineMs,
         );
@@ -358,7 +702,7 @@ class WindowMode {
     // item that was showing when the scan started.
     const selectSeqAtStart = this.userSelectSeq;
     const ctx = {
-      exec, hc,
+      exec, hc, fs,
       homeDir: home(), appHomeDir: appHome(),
       platform: localPlatform(),
       focusCtx: { terminal: f.terminal || null, machine, cwd: f.cwd || null },
@@ -516,9 +860,43 @@ class WindowMode {
     this.host.cxNotify();
   }
 
-  copyPath() {
-    try { this.host.cxWriteToClipboard(this.item?.displayPath || this.item?.pathOrUrl || ""); }
-    catch (_) { /* clipboard unavailable */ }
+  copyPath(cx) {
+    const text = this.item?.displayPath || this.item?.pathOrUrl || "";
+    try {
+      if (typeof cx?.write_to_clipboard === "function") cx.write_to_clipboard(text);
+      else this.host.cxWriteToClipboard(text);
+    } catch (_) { /* clipboard unavailable */ }
+    this.copied = true;
+    const seq = ++this.copySeq;
+    if (typeof cx?.notify === "function") {
+      try { cx.notify(); } catch (_) {}
+    } else {
+      this.host.cxNotify();
+    }
+    try { this.copyTimer?.cancel?.(); } catch (_) {}
+    try {
+      this.copyTimer = (cx || this.host.cxRef)?.timer?.after?.(1500, (cx2) => {
+        if (this.host.closed || seq !== this.copySeq) return;
+        this.copied = false;
+        if (typeof cx2?.notify === "function") {
+          try { cx2.notify(); } catch (_) {}
+        } else {
+          this.host.cxNotify();
+        }
+      });
+    } catch (_) {}
+  }
+
+  revealCurrent(cx) {
+    if (!this.item || this.host.closed) return;
+    const item = this.item;
+    this.host.spawn(async (cx2) => { await revealItem(item, item, cx2 || cx); }, cx);
+  }
+
+  jumpCurrent(cx) {
+    if (!this.item || this.host.closed) return;
+    const item = this.item;
+    this.host.spawn(async (cx2) => { await jumpToConversation(item, cx2 || cx); }, cx);
   }
 
   /**
@@ -528,18 +906,15 @@ class WindowMode {
    */
   topBar(t) {
     const canPage = this.gallery.length > 1;
-    // Narrow-window guard: a 420px-wide overlay at 125% app zoom is only 336
-    // logical px, and one row of 6 text keys + 3 icon keys + paging + gaps
-    // cannot fit that - the trailing × would be pushed out of the visible
-    // area. With an image, narrow bars split into two rows: row 1 keeps
-    // identity/navigation/close, row 2 holds zoom/copy; both rows have room
-    // for every button. Wide bars keep the original single row.
-    // The measured width (winWidth) is used once reported; otherwise assume
-    // the worst case (overlay opens >= 420px, which at 125% is already narrow).
-    const narrow = (this.winWidth > 0 ? this.winWidth / zoom() : 420) < 520;
+    const narrow = (this.winWidth > 0 ? this.winWidth / zoom() : 420) < 580;
     const title = div().flex_1().min_w(0).overflow_hidden().text_size(13).font_semibold()
       .text_color(t.foreground).truncate()
+      .when(Boolean(this.item), (el) => el.tooltip(formatItemTooltip(this.item)))
       .child(this.item ? baseName(this.item.displayPath || this.item.pathOrUrl) : "Loupe");
+    const copyOpts = this.copied ? { color: t.accent, hoverColor: t.accent } : null;
+    const copyTip = this.copied ? "Copied!" : "Copy path";
+    const copyIcon = this.copied ? "check" : "copy";
+    const revealTip = revealTooltipFor(this.item, this.item);
     if (!narrow) {
       const bar = h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
         .border_b(1).border_color(t.border)
@@ -552,23 +927,25 @@ class WindowMode {
           .child(this.loading ? "Loading..." : `${this.item.width || "?"}x${this.item.height || "?"}`));
       }
       if (canPage) {
-        bar.child(barButton(t, "lp-prev", "\u2190", () => this.page(-1)))
+        bar.child(barButton(t, "lp-prev", "\u2190", () => this.page(-1), "Previous image"))
           .child(div().id("lp-page-index").text_size(11).text_color(t.dim).flex_none()
             .child(`${this.index < 0 ? "-" : this.index + 1}/${this.gallery.length}`))
-          .child(barButton(t, "lp-next", "\u2192", () => this.page(1)));
+          .child(barButton(t, "lp-next", "\u2192", () => this.page(1), "Next image"));
       }
-      bar.child(iconButton("lp-refresh", "refresh", "", (cx) => this.refresh(cx), t));
+      bar.child(iconButton("lp-refresh", "refresh", "Refresh gallery", (cx) => this.refresh(cx), t));
       if (this.item) {
-        bar.child(barButton(t, "lp-minus", "-", () => this.zoomBy(1 / 1.25)))
-          .child(barButton(t, "lp-fit", "Fit", () => this.setFit()))
-          .child(barButton(t, "lp-one", "1:1", () => this.setOneToOne()))
-          .child(barButton(t, "lp-plus", "+", () => this.zoomBy(1.25)))
+        bar.child(barButton(t, "lp-minus", "-", () => this.zoomBy(1 / 1.25), "Zoom out"))
+          .child(barButton(t, "lp-fit", "Fit", () => this.setFit(), "Fit to window"))
+          .child(barButton(t, "lp-one", "1:1", () => this.setOneToOne(), "Actual size (1:1)"))
+          .child(barButton(t, "lp-plus", "+", () => this.zoomBy(1.25), "Zoom in"))
           .child(div().w(1).h(16).bg(t.border).flex_none())
-          .child(iconButton("lp-copy", "copy", "", () => this.copyPath(), t));
+          .child(iconButton("lp-jump", "locate", "Jump to conversation", (cx) => this.jumpCurrent(cx), t))
+          .child(iconButton("lp-reveal", "folder", revealTip, (cx) => this.revealCurrent(cx), t))
+          .child(iconButton("lp-copy", copyIcon, copyTip, (cx) => this.copyPath(cx), t, copyOpts));
         bar.child(div().text_size(11).text_color(t.dim).w(44).flex_none()
           .child(this.mode === "fit" ? "Fit" : `${Math.round(this.scale * 100)}%`));
       }
-      bar.child(iconButton("lp-close", "close", "", () => this.close(), t));
+      bar.child(iconButton("lp-close", "close", "Close window", () => this.close(), t));
       return bar;
     }
     // Row 1: icon + title (flex-truncated) + paging (when a gallery exists) +
@@ -578,24 +955,26 @@ class WindowMode {
       .child(loupeLogo(t, 16))
       .child(title);
     if (canPage) {
-      row1.child(barButton(t, "lp-prev", "\u2190", () => this.page(-1)))
+      row1.child(barButton(t, "lp-prev", "\u2190", () => this.page(-1), "Previous image"))
         .child(div().id("lp-page-index").text_size(11).text_color(t.dim).flex_none()
           .child(`${this.index < 0 ? "-" : this.index + 1}/${this.gallery.length}`))
-        .child(barButton(t, "lp-next", "\u2192", () => this.page(1)));
+        .child(barButton(t, "lp-next", "\u2192", () => this.page(1), "Next image"));
     }
-    row1.child(iconButton("lp-refresh", "refresh", "", (cx) => this.refresh(cx), t))
-      .child(iconButton("lp-close", "close", "", () => this.close(), t));
+    row1.child(iconButton("lp-refresh", "refresh", "Refresh gallery", (cx) => this.refresh(cx), t))
+      .child(iconButton("lp-close", "close", "Close window", () => this.close(), t));
     if (!this.item) return row1;
 
-    // Row 2: the compact action row -, +, Fit, 1:1 and copy path.
-    const row2 = h_flex().flex_none().h(36).px(12).gap(8).items_center()
+    // Row 2: the compact action row -, +, Fit, 1:1, jump, reveal and copy path.
+    const row2 = h_flex().flex_none().h(36).px(12).gap(6).items_center()
       .border_b(1).border_color(t.border)
-      .child(barButton(t, "lp-minus", "-", () => this.zoomBy(1 / 1.25)))
-      .child(barButton(t, "lp-plus", "+", () => this.zoomBy(1.25)))
-      .child(barButton(t, "lp-fit", "Fit", () => this.setFit()))
-      .child(barButton(t, "lp-one", "1:1", () => this.setOneToOne()))
+      .child(barButton(t, "lp-minus", "-", () => this.zoomBy(1 / 1.25), "Zoom out"))
+      .child(barButton(t, "lp-plus", "+", () => this.zoomBy(1.25), "Zoom in"))
+      .child(barButton(t, "lp-fit", "Fit", () => this.setFit(), "Fit to window"))
+      .child(barButton(t, "lp-one", "1:1", () => this.setOneToOne(), "Actual size (1:1)"))
       .child(div().w(1).h(16).bg(t.border).flex_none())
-      .child(iconButton("lp-copy", "copy", "", () => this.copyPath(), t));
+      .child(iconButton("lp-jump", "locate", "Jump to conversation", (cx) => this.jumpCurrent(cx), t))
+      .child(iconButton("lp-reveal", "folder", revealTip, (cx) => this.revealCurrent(cx), t))
+      .child(iconButton("lp-copy", copyIcon, copyTip, (cx) => this.copyPath(cx), t, copyOpts));
     return v_flex().flex_none().child(row1).child(row2);
   }
 
@@ -654,6 +1033,7 @@ class WindowMode {
     return root.child(this.canvas())
       // Bottom bar: full original path/URL + size.
       .child(h_flex().flex_none().h(28).px(12).items_center().border_t(1).border_color(t.border)
+        .tooltip(formatItemTooltip(this.item))
         .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
         .child(div().flex_1().truncate().text_size(11).text_color(t.dim)
           .child(this.item.displayPath || this.item.pathOrUrl || ""))
@@ -684,16 +1064,21 @@ class PanelMode {
     this.previewSeq = 0;    // monotonically increasing preview request id
     this.openSeq = 0;       // monotonically increasing Quick Look open request id
     this.panelWidth = 320;  // overridden by measured width via on_size_change
+    this.copiedFor = null;
+    this.copySeq = 0;
+    this.copyTimer = null;
   }
 
-  close() { run("layout.hide", { id: "loupe" }); }
+  close() {
+    this.host?.notePanelHidden?.();
+    run("layout.hide", { id: "loupe" });
+  }
 
   itemKey(item) {
     return item ? `${item.machine ?? ""}|${item.pathOrUrl || ""}` : "";
   }
 
-  refresh(cx) {
-    if (checking?.() || this.host.closed || !panelVisible()) return;
+  currentFocusCtx() {
     const f = focused?.() || {};
     const machine = focusedMachine();
     let focusCtx;
@@ -706,13 +1091,38 @@ class PanelMode {
       focusCtx = { terminal: null, machine, cwd: null };
     }
     const focusKey = `${focusCtx.terminal || ""}|${focusCtx.cwd || ""}|${focusCtx.machine || ""}`;
+    return { focusCtx, focusKey };
+  }
+
+  syncOnRender(cx) {
+    if (checking?.() || this.host.closed) return;
+    if (!panelVisible()) {
+      if (this.host.panelWasVisible) this.host.notePanelHidden();
+      return;
+    }
+    const becameVisible = !this.host.panelWasVisible;
+    this.host.panelWasVisible = true;
+    const { focusKey } = this.currentFocusCtx();
+    const focusChanged = Boolean(this.lastFocusKey) && focusKey !== this.lastFocusKey;
+    const coldEmpty = !this.lastFocusKey && this.items.length === 0 && this.scanGen === 0;
+    if (becameVisible || focusChanged || coldEmpty) {
+      this.refresh(cx, { fromRender: true });
+    } else if (!this.lastFocusKey && this.items.length > 0) {
+      // Seed focus key when items were externally populated without an initial scan.
+      this.lastFocusKey = focusKey;
+    }
+  }
+
+  refresh(cx, opts = null) {
+    if (checking?.() || this.host.closed || !panelVisible()) return;
+    const { focusCtx, focusKey } = this.currentFocusCtx();
     // Merge in-flight scans: one task per focus generation, never overlap.
     if (this.scanInFlight > 0 && focusKey === this.lastFocusKey) return;
     const gen = ++this.scanGen;
     this.lastFocusKey = focusKey;
     this.scanInFlight++;
     this.loading = true;
-    cx?.notify?.();
+    if (!opts?.fromRender) cx?.notify?.();
     const ctx = {
       exec, hc, fs,
       homeDir: home(), appHomeDir: appHome(),
@@ -747,7 +1157,7 @@ class PanelMode {
         this.host.cxNotify();
         if (gen === this.scanGen && !this.host.closed && panelVisible()) this.ensurePreview();
       }
-    });
+    }, cx);
     if (!started) {
       // cx.spawn did not schedule (or threw synchronously): undo the slot and
       // loading state we just set, or future refreshes would be wedged.
@@ -776,8 +1186,43 @@ class PanelMode {
     const deadlineMs = Date.now() + PREVIEW_BUDGET_MS;
     const started = this.host.spawn(async () => {
       try {
+        if (item.kind === "url" && item.cacheFile && item.relPath && item.width > 0) {
+          const abs = `${String(appHome()).replace(/\/+$/, "")}/${item.relPath}`;
+          if (typeof fs?.exists === "function" && await fs.exists(abs)) {
+            if (!this.host.closed && panelVisible() &&
+                this.previewFor === key && this.previewReqId === reqId) {
+              this.preview = {
+                cacheFile: item.cacheFile,
+                relPath: item.relPath,
+                width: item.width,
+                height: item.height || 0,
+                format: item.format || "png",
+                bytes: item.bytes || 0,
+                createdAtSec: item.createdAtSec || 0,
+                mtimeSec: item.mtimeSec || 0,
+                firstCachedAt: item.firstCachedAt || 0,
+                lastAccessedAt: item.lastAccessedAt || 0,
+                terminal: item.terminal || null,
+                raw: item.raw || null,
+                displayPath: item.pathOrUrl,
+                sourceTag: item.source || "hist",
+                machine: item.machine ?? null,
+              };
+              this.previewError = null;
+            }
+            return;
+          }
+        }
         const cached = await cacheImageSource(
-          { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source, previewOnly: true },
+          {
+            kind: item.kind || "file",
+            pathOrUrl: item.pathOrUrl,
+            machine: item.machine ?? null,
+            label: item.source,
+            previewOnly: true,
+            terminal: item.terminal || null,
+            raw: item.raw || null,
+          },
           { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
           deadlineMs,
         );
@@ -807,8 +1252,14 @@ class PanelMode {
                 relPath: item.relPath,
                 width: item.width || 0,
                 height: item.height || 0,
+                format: item.format || "",
                 bytes: item.bytes || 0,
+                createdAtSec: item.createdAtSec || 0,
                 mtimeSec: item.mtimeSec || 0,
+                firstCachedAt: item.firstCachedAt || 0,
+                lastAccessedAt: item.lastAccessedAt || 0,
+                terminal: item.terminal || null,
+                raw: item.raw || null,
                 displayPath: item.pathOrUrl,
                 sourceTag: "hist",
                 machine: item.machine ?? null,
@@ -852,10 +1303,50 @@ class PanelMode {
     this.host.cxNotify();
   }
 
-  copyPath(cx) {
-    const item = this.items[this.selected];
+  copyItem(item, cx) {
     if (!item) return;
-    this.host.cxWriteToClipboard(item.pathOrUrl || "");
+    const text = item.displayPath || item.pathOrUrl || "";
+    try {
+      if (typeof cx?.write_to_clipboard === "function") cx.write_to_clipboard(text);
+      else this.host.cxWriteToClipboard(text);
+    } catch (_) { /* clipboard unavailable */ }
+    const key = this.itemKey(item);
+    this.copiedFor = key;
+    const seq = ++this.copySeq;
+    if (typeof cx?.notify === "function") {
+      try { cx.notify(); } catch (_) {}
+    } else {
+      this.host.cxNotify();
+    }
+    try { this.copyTimer?.cancel?.(); } catch (_) {}
+    try {
+      this.copyTimer = (cx || this.host.cxRef)?.timer?.after?.(1500, (cx2) => {
+        if (this.host.closed || seq !== this.copySeq) return;
+        this.copiedFor = null;
+        if (typeof cx2?.notify === "function") {
+          try { cx2.notify(); } catch (_) {}
+        } else {
+          this.host.cxNotify();
+        }
+      });
+    } catch (_) {}
+  }
+
+  copyPath(cx) {
+    this.copyItem(this.items[this.selected], cx);
+  }
+
+  revealItem(item, pv, cx) {
+    if (!item || this.host.closed) return;
+    this.host.spawn(async (cx2) => { await revealItem(item, pv, cx2 || cx); }, cx);
+  }
+
+  jumpItem(item, pv, cx) {
+    if (!item || this.host.closed) return;
+    const target = pv && (pv.terminal || pv.raw)
+      ? { ...item, terminal: item.terminal || pv.terminal || null, raw: item.raw || pv.raw || null }
+      : item;
+    this.host.spawn(async (cx2) => { await jumpToConversation(target, cx2 || cx); }, cx);
   }
 
   select(i, cx) {
@@ -934,9 +1425,9 @@ class PanelMode {
       .child(div().text_size(13).font_semibold().text_color(t.foreground).child("Loupe · Recent"))
       .child(div().text_size(11).text_color(t.dim).child(`(${this.items.length})`))
       .child(div().flex_1())
-      .child(iconButton("lp-panel-refresh", "refresh", "", (cx) => this.refresh(cx), t))
-      .child(iconButton("lp-panel-clear", "trash", "", (cx) => this.clearCache(cx), t))
-      .child(iconButton("lp-panel-close", "close", "", () => this.close(), t)));
+      .child(iconButton("lp-panel-refresh", "refresh", "Refresh recent images", (cx) => this.refresh(cx), t))
+      .child(iconButton("lp-panel-clear", "trash", "Clear Loupe cache", (cx) => this.clearCache(cx), t))
+      .child(iconButton("lp-panel-close", "close", "Close Loupe panel", () => this.close(), t)));
 
     if (this.error) body.child(div().flex_none().px(10).py(6).text_size(11).text_color(t.accent).child(this.error));
 
@@ -947,6 +1438,8 @@ class PanelMode {
     } else {
       const item = this.items[this.selected];
       const pv = this.preview;
+      const itemTip = formatItemTooltip(item, pv);
+      const pvCopied = this.copiedFor === this.itemKey(item);
       // Measured via .on_size_change on the stable preview container (logical
       // px); divide by zoom to get image-space width. Never hardcode 320.
       // Keep the preview stage height fixed (PREVIEW_STAGE_H) across images,
@@ -963,7 +1456,8 @@ class PanelMode {
           if (w > 0 && Math.abs(w - this.panelWidth) > 0.5) { this.panelWidth = w; cx2?.notify?.(); }
         });
       const stage = div().id("loupe-preview-stage").h(PREVIEW_STAGE_H).flex_none()
-        .flex().items_center().justify_center().bg(t.raised).rounded(8);
+        .flex().items_center().justify_center().bg(t.raised).rounded(8)
+        .tooltip(itemTip);
       if (pv && pv.relPath) {
         stage.child(image(pv.relPath).w(drawW).h(drawH).flex_none());
       } else if (this.previewPending) {
@@ -973,23 +1467,28 @@ class PanelMode {
         stage.px(10).child(div().text_size(11).text_color(t.muted).truncate().child(msg));
       }
       card.child(stage);
-      card.child(h_flex().gap(6).items_center()
+      card.child(h_flex().gap(4).items_center()
         .child(div().text_size(10).font_semibold().text_color(this.badgeColor(item.source, t))
           .child(this.badgeText(item.source)))
-        .child(div().flex_1().truncate().text_size(11).text_color(t.foreground).child(baseName(item.pathOrUrl)))
-        .child(iconButton("lp-pv-open", "expand", "", () => this.openSelected(), t))
-        .child(iconButton("lp-pv-copy", "copy", "", (cx) => this.copyPath(cx), t))
-        .child(iconButton("lp-pv-del", "trash", "", (cx) => this.deleteOne(cx), t)));
-      card.child(div().text_size(10).text_color(t.dim).truncate()
-        .child(`${pv?.width || "?"}x${pv?.height || "?"} · ${fmtBytes(pv?.bytes || item.bytes)} · ${fmtAgo(item.mtimeSec)}`));
+        .child(div().flex_1().truncate().text_size(11).text_color(t.foreground).tooltip(itemTip).child(baseName(item.pathOrUrl)))
+        .child(iconButton("lp-pv-open", "expand", "Open in floating window", () => this.openSelected(), t))
+        .child(iconButton("lp-pv-jump", "locate", "Jump to conversation", (cx) => this.jumpItem(item, pv, cx), t))
+        .child(iconButton("lp-pv-reveal", "folder", revealTooltipFor(item, pv), (cx) => this.revealItem(item, pv, cx), t))
+        .child(iconButton("lp-pv-copy", pvCopied ? "check" : "copy", pvCopied ? "Copied!" : "Copy path", (cx) => this.copyItem(item, cx), t, pvCopied ? { color: t.accent, hoverColor: t.accent } : null))
+        .child(iconButton("lp-pv-del", "trash", "Remove from Loupe cache", (cx) => this.deleteOne(cx), t)));
+      card.child(div().text_size(10).text_color(t.dim).truncate().tooltip(itemTip)
+        .child(`${pv?.width || item.width || "?"}x${pv?.height || item.height || "?"} · ${fmtBytes(pv?.bytes || item.bytes)} · ${fmtAgo(displayTimeSec(item, pv))}`));
       body.child(card);
     }
 
     // Scrollable list with a paired Scrollbar.
     const rows = this.items.map((item, i) => {
       const active = i === this.selected;
-      let row = h_flex().id(`lp-row-${i}`).px(10).py(6).gap(6).items_center()
-        .cursor_pointer()
+      const pv = active ? this.preview : null;
+      const rowTip = formatItemTooltip(item, pv);
+      const rowCopied = this.copiedFor === this.itemKey(item);
+      const row = h_flex().id(`lp-row-${i}`).px(10).py(6).gap(6).items_center()
+        .cursor_pointer().tooltip(rowTip)
         .on_mouse_down("left", (e, cx) => {
           this.host.handle.focus();
           this.select(i, cx);
@@ -1003,7 +1502,12 @@ class PanelMode {
         .child(v_flex().flex_1().min_w(0)
           .child(div().text_size(11).text_color(t.foreground).truncate().child(baseName(item.pathOrUrl)))
           .child(div().text_size(10).text_color(t.dim).truncate().child(item.pathOrUrl)))
-        .child(div().text_size(10).text_color(t.dim).flex_none().child(fmtAgo(item.mtimeSec)));
+        .when(active, (el) => el.child(h_flex().gap(2).flex_none().items_center()
+          .when(Boolean(item.terminal || extractAgyConversationId(item.pathOrUrl) || item.kind !== "url"),
+            (g) => g.child(iconButton(`lp-row-jump-${i}`, "locate", "Jump to conversation", (cx) => this.jumpItem(item, pv, cx), t, { size: 20, iconSize: 12, rounded: 4 })))
+          .child(iconButton(`lp-row-reveal-${i}`, "folder", revealTooltipFor(item, pv), (cx) => this.revealItem(item, pv, cx), t, { size: 20, iconSize: 12, rounded: 4 }))
+          .child(iconButton(`lp-row-copy-${i}`, rowCopied ? "check" : "copy", rowCopied ? "Copied!" : "Copy path", (cx) => this.copyItem(item, cx), t, { size: 20, iconSize: 12, rounded: 4, color: rowCopied ? t.accent : t.muted, hoverColor: rowCopied ? t.accent : t.foreground }))))
+        .child(div().text_size(10).text_color(t.dim).flex_none().child(fmtAgo(displayTimeSec(item))));
       return row;
     });
     body.child(div().relative().flex_1().min_h(0)
@@ -1056,7 +1560,7 @@ export default class Loupe extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
     this.closed = false;
-    this.panelWasVisible = true; // panel-visibility transition tracker
+    this.panelWasVisible = panelVisible(); // panel-visibility transition tracker
     this.cxRef = cx;
     this.panelWidth = 320;
     this.windowMode = null;
@@ -1131,17 +1635,19 @@ export default class Loupe extends View {
   }
   cxWriteToClipboard(text) { try { this.cxRef?.write_to_clipboard?.(text); } catch (_) { /* unavailable */ } }
   /** @returns {boolean} true only if cx.spawn actually scheduled the task. */
-  spawn(fn) {
-    const cx = this.cxRef;
+  spawn(fn, runCx = null) {
+    const cx = (typeof runCx?.spawn === "function" ? runCx : null) || (typeof this.cxRef?.spawn === "function" ? this.cxRef : null);
     if (typeof cx?.spawn !== "function") return false;
     try {
-      cx.spawn(async (cx2) => { this.cxRef = cx2; await fn(); });
+      cx.spawn(async (cx2) => { this.cxRef = cx2; await fn(cx2); });
       return true;
     } catch (_) { return false; }
   }
   async close() {
     this.closed = true;
     this.timer = null;
+    try { this.panelMode?.copyTimer?.cancel?.(); } catch (_) {}
+    try { this.windowMode?.copyTimer?.cancel?.(); } catch (_) {}
     if (this.panelMode) { this.panelMode.scanGen++; this.panelMode.previewFor = null; }
   }
 
@@ -1151,6 +1657,7 @@ export default class Loupe extends View {
     if (this.triggerMode) return this.triggerMode.render(t);
     if (this.panelMode) {
       this.panelMode.host = this;
+      this.panelMode.syncOnRender(cx);
       return this.panelMode.render(t);
     }
     return div().size_full();

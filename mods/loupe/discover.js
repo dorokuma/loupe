@@ -242,17 +242,34 @@ function isOpenPathPrefix(text) {
   return /(?:file:\/\/|\/|(?:^|[\s(,=])[\w.-]+\/|[A-Za-z]:\\)/.test(t) && !/[\s>)"'`]$/.test(t);
 }
 
-/** GNU find -printf / BSD stat -f tab line -> { mtimeSec, bytes, path }. */
-function parseFindLine(line) {
-  const tab = line.indexOf("\t");
-  if (tab < 0) return null;
-  const tab2 = line.indexOf("\t", tab + 1);
-  if (tab2 < 0) return null;
-  const mtime = Number(line.slice(0, tab));
-  const bytes = Number(line.slice(tab + 1, tab2));
-  const path = line.slice(tab2 + 1);
-  if (!Number.isFinite(mtime) || !Number.isFinite(bytes) || !path) return null;
-  return { mtimeSec: Math.floor(mtime), bytes, path };
+/**
+ * Parse a 4-column (<birth>\t<mtime>\t<size>\t<path>) or legacy 3-column
+ * (<mtime>\t<size>\t<path>) tab-separated stat/find line.
+ */
+export function parseFindLine(line) {
+  const parts = String(line || "").split("\t");
+  if (parts.length >= 4 &&
+      /^(?:-|\?|%W|-?\d+(?:\.\d+)?)$/.test(parts[0]) &&
+      /^\d+(?:\.\d+)?$/.test(parts[1]) &&
+      /^\d+$/.test(parts[2])) {
+    const birth = /^-?\d+(?:\.\d+)?$/.test(parts[0]) ? Number(parts[0]) : 0;
+    const mtime = Number(parts[1]);
+    const bytes = Number(parts[2]);
+    const path = parts.slice(3).join("\t");
+    if (!Number.isFinite(mtime) || !Number.isFinite(bytes) || !path) return null;
+    const mtimeSec = Math.floor(mtime);
+    const createdAtSec = Number.isFinite(birth) && birth > 0 ? Math.floor(birth) : mtimeSec;
+    return { createdAtSec, mtimeSec, bytes, path };
+  }
+  if (parts.length >= 3) {
+    const mtime = Number(parts[0]);
+    const bytes = Number(parts[1]);
+    const path = parts.slice(2).join("\t");
+    if (!Number.isFinite(mtime) || !Number.isFinite(bytes) || !path) return null;
+    const mtimeSec = Math.floor(mtime);
+    return { createdAtSec: mtimeSec, mtimeSec, bytes, path };
+  }
+  return null;
 }
 
 /** The prune group shared by every `find` branch (real argv primitives). */
@@ -271,8 +288,8 @@ const NAME_GROUP = [
  * quotes are real find primitives and never shell syntax. The directory is
  * argv[0] (after `find`), passed verbatim — a directory named `$(touch …)` is
  * inert. `style` picks the metadata emitter:
- *   "gnu"       `find -printf` (GNU/Linux)
- *   "bsd-remote" `-exec stat -f` (remote macOS/BSD; `stat -f` is BSD-only)
+ *   "gnu"        `-exec stat -c` (GNU/Linux: birth, mtime, size, path)
+ *   "bsd-remote" `-exec stat -f` (macOS/BSD: birth, mtime, size, path)
  */
 export function buildFindArgs(dir, maxDepth, days, style = "gnu") {
   const head = [
@@ -283,63 +300,34 @@ export function buildFindArgs(dir, maxDepth, days, style = "gnu") {
     "(", ...NAME_GROUP,
   ];
   if (style === "bsd-remote") {
-    // BSD/macOS find has no -printf. `-exec stat -f '%m\t%s\t%N' {} +` is
-    // valid BSD syntax: the `{}` placeholder is REQUIRED (without it find
-    // passes no filename and stat errors out), and `+` batches matches into
-    // one stat invocation. GNU find never sees this style.
-    return [...head, "-exec", "stat", "-f", "%m\t%s\t%N", "{}", "+"];
+    // BSD/macOS find has no -printf and BSD stat uses %z (bytes) and %B (birth).
+    return [...head, "-exec", "stat", "-f", "%B\t%m\t%z\t%N", "{}", "+"];
   }
-  return [...head, "-printf", "%T@\\t%s\\t%p\\n"];
+  return [...head, "-exec", "stat", "-c", "%W\t%Y\t%s\t%n", "{}", "+"];
 }
 
-/**
- * A COMPLETE option-rejection phrase, and ONLY at the diagnostic position
- * directly after `find:`: `<rejection word> <predicate|primary|option> [--]
- * '-printf'`, or `-printf: <rejection word>`. Anchoring matters because find
- * QUOTES the offending path — GNU find uses curly quotes:
- * `find: ‘/work/invalid option -printf/loop/pics’: Too many levels of symbolic links`.
- * A directory may legitimately spell a rejection word next to a
- * standalone-looking `-printf`, so a line-wide search (or one that only strips
- * two ASCII quote styles) reads that directory error as an option rejection and
- * buys a second scan (#7). The optional `…/` prefix allows an absolute
- * `/usr/bin/find:` diagnostic.
- */
 const PRINTF_REJECTION = /^\s*(?:[^:\n]*\/)?find:\s*(?:(?:unknown|invalid|illegal|unrecognized|unexpected|bad)\s+(?:predicate|primary|option)\s+(?:--\s*)?['"‘’`]?-printf['"‘’`]?|-printf:\s*(?:unknown|invalid|illegal|not supported|unsupported))/i;
+const STAT_C_REJECTION = /^\s*(?:[^:\n]*\/)?stat:\s*(?:(?:illegal|invalid|unknown|unrecognized|bad)\s+option\b|(?:-c|['"‘’`]-c['"‘’`]):\s*(?:illegal|invalid|unknown|unrecognized|not supported|unsupported))|^\s*usage:\s+stat\b/i;
 
 /**
- * True ONLY when the target's find explicitly rejects `-printf` (GNU-only).
- * A plain `No such file or directory`, permission error, or any unrelated
- * failure must NOT trigger a BSD retry: that would run `find` twice and could
- * double-report or mask the real error. Requiring a STANDALONE `-printf` token
- * keeps a missing directory like `/work/-printf-invalid` (whose path merely
- * contains the letters) on the single-scan path (#7).
+ * True ONLY when the target rejects GNU `stat -c` or `-printf`.
+ * A plain `No such file or directory`, permission error, or any path-level
+ * failure must NOT trigger a BSD retry (#7).
  */
-function printfUnsupported(res) {
+function statOptionUnsupported(res) {
   if (!res || res.code === 0) return false;
-  // Judge ONE diagnostic line at a time. A path may contain both a
-  // standalone-looking "-printf" token and a rejection word ("invalid"), so a
-  // whole-stderr scan would read a plain missing directory such as
-  // `find: '/work/invalid -printf': No such file or directory` as an option
-  // rejection and issue a second find. A line that reports a FILE or I/O
-  // problem (missing, permission, `Input/output error`, `Not a directory`) is
-  // never an option rejection — the I/O error must not buy a second scan (#7).
   const lines = String(res.stderr || "").split(/\r?\n/);
   for (const line of lines) {
     if (/no such file or directory|permission denied|input\/output error|not a directory/i.test(line)) continue;
-    // PRINTF_REJECTION is anchored after `find:`, so the quoted path itself can
-    // never be read as a rejection: a path-level failure such as
-    // `find: ‘/work/invalid option -printf/loop/pics’: Too many levels of symbolic links`
-    // (GNU curly quotes included) is a directory error, not an option rejection,
-    // and must not buy a second scan (#5, #7).
-    if (PRINTF_REJECTION.test(line)) return true;
+    if (PRINTF_REJECTION.test(line) || STAT_C_REJECTION.test(line)) return true;
   }
   return false;
 }
 
 /**
  * Run one find scan, choosing the metadata emitter by target capability.
- * Remote: try GNU -printf via direct argv first (zero sh -c), and fall back to
- * BSD `-exec stat -f … {} +` only when the target's find rejects -printf.
+ * Remote: try GNU `-exec stat -c` first, and fall back to BSD `-exec stat -f`
+ * only when the target rejects `-c` or `-printf`.
  * Local: fixed by platform (linux -> GNU, macos -> BSD).
  */
 async function runFind(exec, dir, depth, days, { on, isRemote, platform }) {
@@ -348,37 +336,31 @@ async function runFind(exec, dir, depth, days, { on, isRemote, platform }) {
     return exec("find", buildFindArgs(dir, depth, days, platform === "macos" ? "bsd-remote" : "gnu"), opts);
   }
   const gnu = await exec("find", buildFindArgs(dir, depth, days, "gnu"), opts);
-  if (gnu.code === 0 || !printfUnsupported(gnu)) return gnu;
-  // Target find has no -printf: retry with the valid BSD form.
+  if (gnu.code === 0 || !statOptionUnsupported(gnu)) return gnu;
   return exec("find", buildFindArgs(dir, depth, days, "bsd-remote"), opts);
 }
 
-async function scanDirs(exec, dirs, { maxDepth, days, on = null, homeDir, appHomeDir, scanHomeDir = null, platform = "linux", tmpDirs = null }) {
+async function scanDirs(exec, dirs, { maxDepth, days, on = null, fs = null, homeDir, appHomeDir, scanHomeDir = null, platform = "linux", tmpDirs = null }) {
   const results = [];
   const isRemote = on != null;
   for (const rawDir of dirs) {
     if (!rawDir) continue;
-    // Windows drive paths: scan via THIS machine's PowerShell (never POSIX
-    // find) — and ONLY when the target IS this machine. A remote focus
-    // (on != null) has no local enumeration that could stand in for its drive
-    // path: running PowerShell here would report this box's files as the
-    // remote machine's, so an unsupported remote drive path is skipped (#4).
     if (/^[A-Za-z]:[\\/]/.test(rawDir)) {
       if (isRemote) continue;
+      if (fs && typeof fs.exists === "function") {
+        try { if (!(await fs.exists(rawDir))) continue; } catch (_) { /* probe failed: attempt scan */ }
+      }
       const win = await scanDirsWindows(exec, [rawDir], { maxDepth, days, homeDir, appHomeDir });
       for (const e of win) results.push(e);
       continue;
     }
-    // Normalize first: trailing slashes produce equivalent paths, and the
-    // root/home guards below must compare canonical forms. Use the TARGET
-    // machine's home when scanning remote, never the local one.
     const dir = normalizePath(rawDir);
     if (!dir || dir === "/" || dir.indexOf("\u0000") >= 0) continue;
-    // Reject '~' placeholders that were never expanded against the right host.
     if (dir.indexOf(HOME_PLACEHOLDER) >= 0) continue;
-    // Never scan inside the app cache dir (originals/user files live there too).
     if (appHomeDir && dir.indexOf(normalizePath(appHomeDir) + "/") === 0) continue;
-    // scanHomeDir actually drives depth: the home root itself is depth 1.
+    if (!isRemote && fs && typeof fs.exists === "function") {
+      try { if (!(await fs.exists(dir))) continue; } catch (_) { /* probe failed: attempt scan */ }
+    }
     const depth = scanHomeDir != null && dir === normalizePath(scanHomeDir) ? 1 : maxDepth;
     try {
       const res = await runFind(exec, dir, depth, days, { on, isRemote, platform });
@@ -393,13 +375,13 @@ async function scanDirs(exec, dirs, { maxDepth, days, on = null, homeDir, appHom
       // A missing dir or unsupported find is not fatal; skip to next source.
     }
   }
-  // /tmp on local macOS also lives under /private/tmp (same files via the
-  // firmlink, but a BSD box may only expose one of the two). The extra scan
-  // runs only when tmpDirs is non-empty (callers pass null to suppress it).
   if (!isRemote && platform === "macos" && Array.isArray(tmpDirs)) {
     for (const alt of tmpDirs) {
       const dir = normalizePath(alt);
       if (appHomeDir && dir.indexOf(normalizePath(appHomeDir) + "/") === 0) continue;
+      if (fs && typeof fs.exists === "function") {
+        try { if (!(await fs.exists(dir))) continue; } catch (_) { /* probe failed: attempt scan */ }
+      }
       try {
         const res = await exec("find", buildFindArgs(dir, 2, days, "bsd-remote"), { timeout: 15000 });
         if (res.code !== 0) continue;
@@ -452,12 +434,9 @@ function psQuote(s) {
 /**
  * Local Windows scan: one `powershell.exe -NoProfile -NonInteractive` call per
  * directory, with the payload handed over as Base64 (no quoting games, UTF-8
- * safe). Output is one tab-separated line per hit: mtime\tsize\tpath.
+ * safe). Output is one tab-separated line per hit: birth\tmtime\tsize\tpath.
  */
 export function buildWindowsScanCommand(dirs, days, maxDepth) {
-  // Every runtime value (dirs, days, depth) crosses as ONE Base64 block so no
-  // quoting or escaping rule of powershell.exe can be tripped; $env:TEMP and
-  // $env:USERPROFILE expand inside the host itself.
   const payload = utf8ToBase64(JSON.stringify({ dirs, days, depth: maxDepth }));
   return [
     "[Console]::OutputEncoding=[Text.Encoding]::UTF8;",
@@ -479,11 +458,81 @@ export function buildWindowsScanCommand(dirs, days, maxDepth) {
     "        ($ext -contains $_.Extension.ToLower()) -and",
     "        ($_.LastWriteTime -ge $cut)",
     "      }|ForEach-Object{",
-    "        '{0}\t{1}\t{2}' -f [Math]::Floor(($_.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds),$_.Length,$_.FullName",
+    "        '{0}\t{1}\t{2}\t{3}' -f [Math]::Floor(($_.CreationTimeUtc-[DateTime]'1970-01-01').TotalSeconds),[Math]::Floor(($_.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds),$_.Length,$_.FullName",
     "      };",
     "  }catch{ }",
     "}",
   ].join("\n");
+}
+
+function buildWindowsStatCommand(paths) {
+  const payload = utf8ToBase64(JSON.stringify(paths));
+  return [
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;",
+    `$a=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(payload)}'));`,
+    "$paths=@();try{$paths=$a|ConvertFrom-Json}catch{$paths=@()};",
+    "foreach($p in $paths){",
+    "  try{",
+    "    $f=[IO.FileInfo]::new($p);",
+    "    if($f.Exists -and $f.Length -gt 0){",
+    "      '{0}\t{1}\t{2}\t{3}' -f [Math]::Floor(($f.CreationTimeUtc-[DateTime]'1970-01-01').TotalSeconds),[Math]::Floor(($f.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds),$f.Length,$f.FullName",
+    "    }",
+    "  }catch{ }",
+    "}",
+  ].join("\n");
+}
+
+const BATCH_STAT_MACOS =
+  'n=$#; while [ "$n" -gt 0 ]; do p=$1; shift; n=$((n - 1)); [ -f "$p" ] && [ -s "$p" ] && set -- "$@" "$p"; done; ' +
+  '[ "$#" -gt 0 ] || exit 0; ' +
+  'stat -f "%B\t%m\t%z\t%N" -- "$@" 2>/dev/null';
+
+const BATCH_STAT_POSIX =
+  'n=$#; while [ "$n" -gt 0 ]; do p=$1; shift; n=$((n - 1)); [ -f "$p" ] && [ -s "$p" ] && set -- "$@" "$p"; done; ' +
+  '[ "$#" -gt 0 ] || exit 0; ' +
+  'if stat -c "%Y" -- "$1" >/dev/null 2>&1; then stat -c "%W\t%Y\t%s\t%n" -- "$@" 2>/dev/null; ' +
+  'else stat -f "%B\t%m\t%z\t%N" -- "$@" 2>/dev/null; fi';
+
+/**
+ * Batch-stat candidate files in one invocation. Returns Map<path, meta|null> on
+ * success, or null if the probe failed or exec is unavailable.
+ */
+export async function batchStatFiles(exec, paths, { on = null, platform = "linux" } = {}) {
+  const list = (Array.isArray(paths) ? paths : []).filter((p) => typeof p === "string" && p.length > 0);
+  if (list.length === 0) return new Map();
+  if (typeof exec !== "function") return null;
+  const isRemote = on != null;
+  try {
+    let res;
+    if (!isRemote && platform === "windows") {
+      res = await exec("powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", buildWindowsStatCommand(list)],
+        { timeout: 10000 });
+    } else {
+      const script = !isRemote && platform === "macos" ? BATCH_STAT_MACOS : BATCH_STAT_POSIX;
+      const opts = isRemote ? { on, timeout: 8000 } : { timeout: 8000 };
+      res = await exec("sh", ["-c", script, "loupe-term-stat", ...list], opts);
+    }
+    if (!res || res.code !== 0) return null;
+    const out = new Map();
+    for (const line of String(res.stdout || "").split(/\r?\n/)) {
+      if (!line) continue;
+      const entry = parseFindLine(line);
+      if (entry) {
+        out.set(entry.path, {
+          createdAtSec: entry.createdAtSec,
+          mtimeSec: entry.mtimeSec,
+          bytes: entry.bytes,
+        });
+      } else if (line.indexOf("\t") < 0) {
+        // Legacy mock fallback echoing plain existing paths.
+        out.set(line, null);
+      }
+    }
+    return out;
+  } catch (_) {
+    return null;
+  }
 }
 
 async function scanDirsWindows(exec, dirs, { maxDepth, days, homeDir, appHomeDir }) {
@@ -514,145 +563,197 @@ export async function discoverRecentImages({
 } = {}) {
   const out = [];
   const seen = new Set();
+  const byKey = new Map();
   const machine = focusCtx.machine ?? null;
   const isWindows = machine === null && platform === "windows";
-  const dedupeKey = (m, p) => `${m ?? "local"}|${/^[A-Za-z]:[\\/]/.test(p) ? p : normalizePath(p)}`;
+  const foldPath = (p) => (/^[A-Za-z]:[\\/]/.test(p) ? p.replace(/\\/g, "/") : normalizePath(p));
+  const dedupeKey = (m, p) => `${m ?? "local"}|${foldPath(p)}`;
+
+  let remoteHomePromise = null;
+  const getTargetHome = () => {
+    if (!machine) return Promise.resolve(homeDir);
+    if (!remoteHomePromise) remoteHomePromise = resolveHomeFor(exec, machine, null);
+    return remoteHomePromise;
+  };
 
   const add = (entry) => {
     if (!entry || !entry.pathOrUrl) return;
     const key = dedupeKey(entry.machine ?? null, entry.pathOrUrl);
     if (seen.has(key)) {
-      const existing = out.find((x) => dedupeKey(x.machine ?? null, x.pathOrUrl) === key);
+      const existing = byKey.get(key);
       if (existing) {
-        // Prefer terminal label when a path also came from a directory or history scan.
         if (entry.source === "terminal" && existing.source !== "terminal") {
           existing.source = "terminal";
+        }
+        if (!existing.terminal && entry.terminal) existing.terminal = entry.terminal;
+        if (!existing.raw && entry.raw) existing.raw = entry.raw;
+        // Never overwrite real filesystem timestamps/size with synthetic TERM fallbacks.
+        if (entry.hasRealStat && !existing.hasRealStat) {
+          existing.hasRealStat = true;
+          if (entry.createdAtSec) existing.createdAtSec = entry.createdAtSec;
           if (entry.mtimeSec) existing.mtimeSec = entry.mtimeSec;
+          if (entry.bytes) existing.bytes = entry.bytes;
+        } else {
+          if (!existing.createdAtSec && entry.createdAtSec) existing.createdAtSec = entry.createdAtSec;
+          if (!existing.mtimeSec && entry.mtimeSec) existing.mtimeSec = entry.mtimeSec;
+          if (!existing.bytes && entry.bytes) existing.bytes = entry.bytes;
+          // Cached URL has no filesystem mtime: adopt persisted firstCachedAt over volatile termFirstSeen.
+          if (existing.kind === "url" && existing.source === "terminal" && entry.source === "hist" && entry.firstCachedAt) {
+            const cachedSec = Math.floor(entry.firstCachedAt / 1000);
+            if (cachedSec > 0) {
+              existing.mtimeSec = cachedSec;
+              if (!existing.createdAtSec) existing.createdAtSec = cachedSec;
+            }
+          }
         }
         // Carry cached preview metadata when history matches an active item.
         if (!existing.relPath && entry.relPath) {
           existing.relPath = entry.relPath;
           existing.cacheFile = entry.cacheFile;
-          if (!existing.width && entry.width) existing.width = entry.width;
-          if (!existing.height && entry.height) existing.height = entry.height;
-          if (!existing.bytes && entry.bytes) existing.bytes = entry.bytes;
         }
+        if (!existing.width && entry.width) existing.width = entry.width;
+        if (!existing.height && entry.height) existing.height = entry.height;
+        if (!existing.format && entry.format) existing.format = entry.format;
+        if (!existing.firstCachedAt && entry.firstCachedAt) existing.firstCachedAt = entry.firstCachedAt;
+        if (!existing.lastAccessedAt && entry.lastAccessedAt) existing.lastAccessedAt = entry.lastAccessedAt;
       }
       return;
     }
     seen.add(key);
+    byKey.set(key, entry);
     out.push(entry);
   };
 
-  // Source 1: focused terminal via `hc read <tid> --lines 150`.
-  // Any path printed in the terminal (including /tmp/... or URLs) is captured here.
-  if (focusCtx.terminal && typeof hc === "function") {
+  // Source 1: focused terminal via `hc read <tid> --lines 150` + batch stat.
+  const discoverTerm = async () => {
+    const items = [];
+    if (!focusCtx.terminal || typeof hc !== "function") return items;
     try {
       const res = await hc(["read", focusCtx.terminal, "--lines", "150"]);
-      if (res.code === 0 && res.stdout) {
-        const refsHome = await resolveHomeFor(exec, machine, homeDir);
-        const refs = extractTerminalImageRefs(res.stdout, {
-          cwd: focusCtx.cwd, homeDir: refsHome ?? "", appHomeDir,
-        });
-        // Filter out ghost file paths mentioned in prose/logs/code that do not
-        // actually exist on disk (URLs pass straight through).
-        let existingSet = null;
-        const fileRefs = refs.filter((r) => r && r.kind !== "url" && r.pathOrUrl);
-        if (fileRefs.length > 0) {
-          if (machine == null && fs && typeof fs.exists === "function") {
-            existingSet = new Set();
-            await Promise.all(fileRefs.map(async (r) => {
-              try { if (await fs.exists(r.pathOrUrl)) existingSet.add(r.pathOrUrl); }
-              catch (_) { /* treat unreadable as absent */ }
-            }));
-          } else if (machine != null && typeof exec === "function") {
-            try {
-              const checkRes = await exec(
-                "sh",
-                ["-c", 'for p in "$@"; do [ -f "$p" ] && [ -s "$p" ] && printf "%s\n" "$p"; done', "loupe-exists", ...fileRefs.map((r) => r.pathOrUrl)],
-                { on: machine, timeout: 5000 },
-              );
-              if (checkRes && checkRes.code === 0) {
-                existingSet = new Set(String(checkRes.stdout || "").split(/\r?\n/).filter(Boolean));
-              }
-            } catch (_) { /* probe failed: skip filtering rather than dropping valid remote refs */ }
+      if (res.code !== 0 || !res.stdout) return items;
+      const refsHome = await getTargetHome();
+      const refs = extractTerminalImageRefs(res.stdout, {
+        cwd: focusCtx.cwd, homeDir: refsHome ?? "", appHomeDir,
+      });
+      const fileRefs = refs.filter((r) => r && r.kind !== "url" && r.pathOrUrl);
+      let existingSet = null;
+      let statMap = null;
+      if (fileRefs.length > 0) {
+        if (machine == null && fs && typeof fs.exists === "function") {
+          existingSet = new Set();
+          await Promise.all(fileRefs.map(async (r) => {
+            try { if (await fs.exists(r.pathOrUrl)) existingSet.add(r.pathOrUrl); }
+            catch (_) { /* treat unreadable as absent */ }
+          }));
+          const livePaths = [...existingSet];
+          if (livePaths.length > 0) {
+            statMap = await batchStatFiles(exec, livePaths, { on: null, platform });
           }
-        }
-        const nowSec = Math.floor(Date.now() / 1000);
-        for (const ref of refs) {
-          if (ref.kind !== "url" && existingSet && !existingSet.has(ref.pathOrUrl)) continue;
-          const k = dedupeKey(machine, ref.pathOrUrl);
-          let ts = nowSec;
-          if (termFirstSeen && typeof termFirstSeen.get === "function") {
-            if (termFirstSeen.has(k)) ts = termFirstSeen.get(k);
-            else termFirstSeen.set(k, nowSec);
-          }
-          add({
-            ...ref,
-            machine: machine,
-            source: "terminal",
-            mtimeSec: ts,
-            bytes: 0,
-          });
+        } else if (machine == null) {
+          statMap = await batchStatFiles(exec, fileRefs.map((r) => r.pathOrUrl), { on: null, platform });
+        } else {
+          statMap = await batchStatFiles(exec, fileRefs.map((r) => r.pathOrUrl), { on: machine, platform });
+          if (statMap !== null) existingSet = new Set(statMap.keys());
         }
       }
+      const lookupStat = (p) => {
+        if (!statMap) return null;
+        if (statMap.has(p)) return statMap.get(p);
+        const folded = foldPath(p);
+        for (const [k, v] of statMap) {
+          if (foldPath(k) === folded) return v;
+        }
+        return null;
+      };
+      const nowSec = Math.floor(Date.now() / 1000);
+      for (const ref of refs) {
+        if (ref.kind !== "url" && existingSet && !existingSet.has(ref.pathOrUrl)) continue;
+        const st = ref.kind !== "url" ? lookupStat(ref.pathOrUrl) : null;
+        if (st && st.mtimeSec > 0) {
+          items.push({
+            ...ref,
+            machine,
+            source: "terminal",
+            terminal: focusCtx.terminal || null,
+            raw: ref.raw || null,
+            createdAtSec: st.createdAtSec || st.mtimeSec,
+            mtimeSec: st.mtimeSec,
+            bytes: st.bytes || 0,
+            hasRealStat: true,
+          });
+          continue;
+        }
+        const k = dedupeKey(machine, ref.pathOrUrl);
+        let ts = nowSec;
+        if (termFirstSeen && typeof termFirstSeen.get === "function") {
+          if (termFirstSeen.has(k)) ts = termFirstSeen.get(k);
+          else termFirstSeen.set(k, nowSec);
+        }
+        items.push({
+          ...ref,
+          machine,
+          source: "terminal",
+          terminal: focusCtx.terminal || null,
+          raw: ref.raw || null,
+          createdAtSec: ts,
+          mtimeSec: ts,
+          bytes: 0,
+          hasRealStat: false,
+        });
+      }
     } catch (_) { /* terminal gone: skip */ }
-  }
+    return items;
+  };
 
-  // Source 2: local Antigravity brain dirs (skipped cleanly when absent).
-  const home = homeDir || "";
-  const brains = isWindows
-    ? [
-        `${home}\\AppData\\Roaming\\antigravity-cli\\brain`,
-        `${home}\\AppData\\Roaming\\agy-cli\\brain`,
-      ]
-    : [
-        `${home}/.gemini/antigravity-cli/brain`,
-        `${home}/.agy-pro-home/.gemini/antigravity-cli/brain`,
-        `${home}/.agy-pro-jp-home/.gemini/antigravity-cli/brain`,
-      ].filter((p) => p.length > 6);
-  const localDirs = await scanDirs(exec, brains, { maxDepth: 3, days: 14, homeDir, appHomeDir, platform });
-  for (const e of localDirs) add({ ...e, kind: "file", pathOrUrl: e.path, machine: null, source: "agy" });
+  // Source 2: local Antigravity brain dirs (skipped cleanly when absent via fs.exists).
+  const discoverAgy = async () => {
+    const home = homeDir || "";
+    const brains = isWindows
+      ? [
+          `${home}\\AppData\\Roaming\\antigravity-cli\\brain`,
+          `${home}\\AppData\\Roaming\\agy-cli\\brain`,
+        ]
+      : [
+          `${home}/.gemini/antigravity-cli/brain`,
+          `${home}/.agy-pro-home/.gemini/antigravity-cli/brain`,
+          `${home}/.agy-pro-jp-home/.gemini/antigravity-cli/brain`,
+        ].filter((p) => p.length > 6);
+    const localDirs = await scanDirs(exec, brains, { maxDepth: 3, days: 14, fs, homeDir, appHomeDir, platform });
+    return localDirs.map((e) => ({ ...e, kind: "file", pathOrUrl: e.path, machine: null, source: "agy", hasRealStat: true }));
+  };
 
-  // Source 3: focused workspace (cwd, last 7 days). /tmp is NOT blindly scanned
-  // because system temp folders contain unrelated tool/test fixtures; explicit
-  // /tmp paths printed in the terminal are still captured by Source 1 (TERM).
-  const remoteHome = machine ? await resolveHomeFor(exec, machine, null) : homeDir;
-  // Canonical cwd BEFORE the root/tmp guards: trailing slashes and lexical
-  // '.', '..' must not smuggle '/' or '/tmp/' past the skip rule.
-  const cwd = focusCtx.cwd
-    ? (/^[A-Za-z]:[\\/]/.test(focusCtx.cwd) ? focusCtx.cwd.replace(/\\/g, "/") : normalizePath(focusCtx.cwd))
-    : null;
-  const cwdIsRootish = cwd && (cwd === "/" || /^([A-Za-z]:\/)?$/.test(cwd));
-  if (cwd && !cwdIsRootish && cwd !== "/tmp") {
-    // scanHomeDir determines depth (1 at home itself, 3 elsewhere) inside
-    // scanDirs; pass the target machine's home, never the local one.
+  // Source 3: focused workspace (cwd, last 7 days).
+  const discoverCwd = async () => {
+    const cwd = focusCtx.cwd
+      ? (/^[A-Za-z]:[\\/]/.test(focusCtx.cwd) ? focusCtx.cwd.replace(/\\/g, "/") : normalizePath(focusCtx.cwd))
+      : null;
+    const cwdIsRootish = cwd && (cwd === "/" || /^([A-Za-z]:\/)?$/.test(cwd));
+    if (!cwd || cwdIsRootish || cwd === "/tmp") return [];
+    const remoteHome = await getTargetHome();
     const cwdDirs = await scanDirs(exec, [cwd], {
-      maxDepth: 3, days: 7, on: machine, homeDir, appHomeDir,
+      maxDepth: 3, days: 7, on: machine, fs, homeDir, appHomeDir,
       scanHomeDir: remoteHome, platform, tmpDirs: [],
     });
-    for (const e of cwdDirs) add({ ...e, kind: "file", pathOrUrl: e.path, machine, source: "cwd" });
-  }
+    return cwdDirs.map((e) => ({ ...e, kind: "file", pathOrUrl: e.path, machine, source: "cwd", hasRealStat: true }));
+  };
 
-  // Source 4: Loupe viewing history from data/loupe/index.json (cross-terminal,
-  // cross-machine, and web URLs previously opened in Loupe).
-  if (fs && typeof fs.readFile === "function" && appHomeDir) {
+  // Source 4: Loupe viewing history from data/loupe/index.json.
+  const discoverHist = async () => {
+    const items = [];
+    if (!fs || typeof fs.readFile !== "function" || !appHomeDir) return items;
     try {
       const cacheDir = cacheDirOf(appHomeDir);
       const idxPath = `${cacheDir}/index.json`;
       const raw = await fs.readFile(idxPath, "utf8");
       const parsed = JSON.parse(raw);
       const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
-      // One readdir up front answers every cache-presence question without a
-      // per-entry probe. A failed or unavailable readdir falls back to the
-      // per-entry fs.exists probes (legacy hosts included).
       let cacheNames = null;
       if (typeof fs.readdir === "function") {
         try { cacheNames = new Set(await fs.readdir(cacheDir)); } catch (_) { cacheNames = null; }
       }
       const probeExists = async (p) => {
-        if (typeof fs.exists !== "function") return true; // host without probes: trust the index
-        try { return !!(await fs.exists(p)); } catch (_) { return false; } // one bad path must not kill the whole list
+        if (typeof fs.exists !== "function") return true;
+        try { return !!(await fs.exists(p)); } catch (_) { return false; }
       };
       for (const e of entries) {
         if (!e || e.previewOnly === true || typeof e.original !== "string" || !e.original) continue;
@@ -660,33 +761,53 @@ export async function discoverRecentImages({
         const isUrl = /^https?:\/\//i.test(e.original);
         if (!isUrl && isExcludedAgentImage(e.original, { homeDir, appHomeDir })) continue;
         const hasCache = cacheNames ? cacheNames.has(e.cacheFile) : await probeExists(`${cacheDir}/${e.cacheFile}`);
-        // Only local originals can rescue a missing copy; remote paths and
-        // URLs need the local cache to remain usable viewing history.
         const rescue = !hasCache && !isUrl && !e.machine ? await probeExists(e.original) : false;
         if (!hasCache && !rescue) continue;
+        const firstCachedAt = Number(e.firstCachedAt) > 0 ? Number(e.firstCachedAt) : 0;
+        const lastAccessedAt = Number(e.lastAccessedAt) > 0 ? Number(e.lastAccessedAt) : 0;
+        const rawMtime = Number(e.mtimeSec) > 0 ? Math.floor(Number(e.mtimeSec)) : 0;
+        const rawCreated = Number(e.createdAtSec) > 0 ? Math.floor(Number(e.createdAtSec)) : 0;
+        const mtimeSec = rawMtime || rawCreated ||
+          (firstCachedAt > 0 ? Math.floor(firstCachedAt / 1000) : 0) ||
+          (lastAccessedAt > 0 ? Math.floor(lastAccessedAt / 1000) : 0);
+        const createdAtSec = rawCreated || mtimeSec;
         const item = {
           kind: isUrl ? "url" : "file",
           pathOrUrl: e.original,
           machine: e.machine ?? null,
           source: "hist",
-          mtimeSec: Math.floor((Number(e.lastAccessedAt) || 0) / 1000),
+          createdAtSec,
+          mtimeSec,
+          firstCachedAt: firstCachedAt || lastAccessedAt || 0,
+          lastAccessedAt,
           bytes: Number(e.bytes) || 0,
           width: Number(e.width) || 0,
           height: Number(e.height) || 0,
+          format: typeof e.format === "string" ? e.format : "",
+          terminal: typeof e.terminal === "string" && e.terminal ? e.terminal : null,
+          raw: typeof e.raw === "string" && e.raw ? e.raw : null,
+          hasRealStat: rawMtime > 0 || rawCreated > 0,
         };
-        // A rescued entry points at an original whose cached copy is GONE:
-        // attaching a dead cacheFile/relPath would make popWindow skip the
-        // re-cache (broken image) and let add() merge the stale pointer into
-        // a live TERM/CWD/AGY entry at the same path.
         if (hasCache) {
           item.cacheFile = e.cacheFile;
           item.relPath = `data/loupe/${e.cacheFile}`;
         }
-        add(item);
+        items.push(item);
       }
     } catch (_) { /* missing or unreadable index: skip */ }
+    return items;
+  };
+
+  const [termList, agyList, cwdList, histList] = await Promise.all([
+    discoverTerm(),
+    discoverAgy(),
+    discoverCwd(),
+    discoverHist(),
+  ]);
+  for (const list of [termList, agyList, cwdList, histList]) {
+    for (const item of list) add(item);
   }
 
-  out.sort((a, b) => (b.mtimeSec || 0) - (a.mtimeSec || 0));
+  out.sort((a, b) => ((b.mtimeSec || b.createdAtSec || 0) - (a.mtimeSec || a.createdAtSec || 0)));
   return out.slice(0, 40);
 }

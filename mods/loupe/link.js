@@ -57,7 +57,12 @@ export async function handleLink(click) {
     if (!pathOrUrl) throw new Error("no image target");
 
     const item = await cacheImageSource(
-      { kind, pathOrUrl, machine, label: machine ? `remote:${machine}` : "terminal" },
+      {
+        kind, pathOrUrl, machine,
+        label: machine ? `remote:${machine}` : "terminal",
+        terminal: source.terminal || null,
+        raw: typeof link.raw === "string" && link.raw ? link.raw : null,
+      },
       { exec, fs, appHomeDir: appHome(), platform, writeTextFile },
       deadlineMs,
     );
