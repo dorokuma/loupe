@@ -667,6 +667,37 @@ export async function discoverRecentImages({
   const foldPath = (p) => (/^[A-Za-z]:[\\/]/.test(p) ? p.replace(/\\/g, "/") : normalizePath(p));
   const dedupeKey = (m, p) => `${m ?? "local"}|${foldPath(p)}`;
 
+  const cwdMap = new Map();
+  if (machine === null && Array.isArray(liveTerminals)) {
+    for (const t of liveTerminals) {
+      if (!t || typeof t.address !== "string" || !t.address || t.machine != null) continue;
+      if (t.state === "exited" || t.state === "finished" || t.state === "stopped") continue;
+      if (typeof t.cwd !== "string" || !t.cwd) continue;
+      const norm = foldPath(t.cwd);
+      if (!norm || norm === "/" || /^[A-Za-z]:\/$/.test(norm)) continue;
+      let list = cwdMap.get(norm);
+      if (!list) { list = []; cwdMap.set(norm, list); }
+      list.push(t);
+    }
+  }
+  const matchUniqueCwdTerminal = (filePath) => {
+    if (machine !== null || cwdMap.size === 0 || typeof filePath !== "string" || !filePath) return null;
+    const folded = foldPath(filePath);
+    let bestDir = null;
+    let bestList = null;
+    for (const [dir, list] of cwdMap) {
+      if (folded === dir || folded.startsWith(dir + "/")) {
+        if (!bestDir || dir.length > bestDir.length) {
+          bestDir = dir;
+          bestList = list;
+        }
+      }
+    }
+    if (!bestList || bestList.length !== 1) return null;
+    const owner = bestList[0];
+    return { terminal: owner.address, program: owner.program || null };
+  };
+
   let remoteHomePromise = null;
   const getTargetHome = () => {
     if (!machine) return Promise.resolve(homeDir);
@@ -879,7 +910,19 @@ export async function discoverRecentImages({
       maxDepth: 3, days: 7, on: machine, fs, homeDir, appHomeDir,
       scanHomeDir: remoteHome, platform, tmpDirs: [],
     });
-    return cwdDirs.map((e) => ({ ...e, kind: "file", pathOrUrl: e.path, machine, source: "cwd", hasRealStat: true }));
+    return cwdDirs.map((e) => {
+      const owner = machine === null ? matchUniqueCwdTerminal(e.path) : null;
+      return {
+        ...e,
+        kind: "file",
+        pathOrUrl: e.path,
+        machine,
+        source: "cwd",
+        terminal: owner?.terminal || null,
+        program: owner?.program || null,
+        hasRealStat: true,
+      };
+    });
   };
 
   // Source 4: Loupe viewing history from data/loupe/index.json.

@@ -137,13 +137,11 @@ function renderBadgeIcon(badge, item, t, size = 14) {
       ? svg(badge.program.icon).size(size).flex_none().text_color(badge.isCurrent ? t.accent : t.muted)
       : image(badge.program.icon).size(size).flex_none();
   }
-  if (item?.kind === "url") return svg(ICON("globe")).size(size).flex_none().text_color(t.muted);
-  if (item?.source === "cwd") return svg(ICON("folder")).size(size).flex_none().text_color(t.muted);
-  if (badge?.terminal || item?.source === "terminal") {
-    return svg(ICON("locate")).size(size).flex_none().text_color(badge?.isCurrent ? t.accent : t.muted);
-  }
-  if (item?.source === "hist") return svg(ICON("history")).size(size).flex_none().text_color(t.muted);
-  return svg(ICON("gallery")).size(size).flex_none().text_color(t.muted);
+  if (item?.kind === "url") return image(ICON("src-url")).size(size).flex_none();
+  if (item?.source === "cwd") return image(ICON("src-cwd")).size(size).flex_none();
+  if (badge?.terminal || item?.source === "terminal") return image(ICON("src-term")).size(size).flex_none();
+  if (item?.source === "hist") return image(ICON("src-hist")).size(size).flex_none();
+  return image(ICON("src-cwd")).size(size).flex_none();
 }
 function formatItemTooltip(item, pv = null, badge = null) {
   if (!item) return "";
@@ -1228,11 +1226,16 @@ class PanelMode {
     if (!opts?.fromRender) cx?.notify?.();
     const liveCtx = liveTerminalContext();
     const liveTerminals = liveCtx.liveTerms.map((term) => {
-      const mergedProg = term?.program || liveCtx.byAddr.get(term?.address)?.program || null;
-      return mergedProg && !term?.program ? { ...term, program: mergedProg } : term;
+      const info = liveCtx.byAddr.get(term?.address);
+      const mergedProg = term?.program || info?.program || null;
+      const mergedCwd = term?.cwd || info?.pane?.cwd || null;
+      if ((mergedProg && !term?.program) || (mergedCwd && !term?.cwd)) {
+        return { ...term, program: mergedProg, cwd: mergedCwd };
+      }
+      return term;
     });
     for (const [addr, info] of liveCtx.byAddr) {
-      if (!info.terminal && info.pane) liveTerminals.push({ address: addr, program: info.program, state: "live" });
+      if (!info.terminal && info.pane) liveTerminals.push({ address: addr, cwd: info.pane.cwd || null, program: info.program, state: "live" });
     }
     const ctx = {
       exec, hc, fs,
@@ -1654,9 +1657,9 @@ class PanelMode {
         })
         .when(active, (el) => el.bg(t.hover))
         .when(item.kind !== "url" && item.machine === null, (el) => el.drag_paths([item.pathOrUrl]))
-        .child(v_flex().w(36).flex_none().items_center().justify_center().gap(2)
+        .child(h_flex().w(46).flex_none().items_center().gap(4)
           .child(renderBadgeIcon(rowBadge, item, t, 14))
-          .child(div().text_size(9).max_w(36).truncate()
+          .child(div().min_w(0).truncate().text_size(10)
             .when(rowBadge.isCurrent, (el) => el.font_semibold())
             .text_color(rowBadge.color)
             .child(rowBadge.label)))

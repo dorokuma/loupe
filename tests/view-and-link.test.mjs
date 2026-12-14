@@ -2621,6 +2621,8 @@ test("main.js PanelMode: list rows render native App icons + terminal ID badges 
     { kind: "file", pathOrUrl: "/proj/c.png", source: "cwd", mtimeSec: 300, bytes: 10 },
     { kind: "file", pathOrUrl: "/root/.gemini/antigravity-cli/brain/closed-conv-1234/d.png", source: "agy", mtimeSec: 200, bytes: 10 },
     { kind: "url", pathOrUrl: "https://example.com/e.png", source: "hist", mtimeSec: 100, bytes: 10 },
+    { kind: "file", pathOrUrl: "/work/h.png", source: "hist", mtimeSec: 90, bytes: 10 },
+    { kind: "file", pathOrUrl: "/tmp/raw.png", source: "terminal", mtimeSec: 80, bytes: 10 },
   ];
   inst.panelMode.selected = 0;
   inst.render(cx);
@@ -2628,13 +2630,16 @@ test("main.js PanelMode: list rows render native App icons + terminal ID badges 
   assert.ok(tr.calls.some(([m, v]) => m === "image" && v === "icons/antigravity.svg"), "renders Antigravity native icon");
   assert.ok(tr.calls.some(([m, v]) => m === "image" && v === "icons/codex.svg"), "renders Codex native icon");
   assert.ok(tr.calls.some(([m, v]) => m === "svg" && v === "icons/shell.svg"), "renders tinted Shell svg");
-  assert.ok(tr.calls.some(([m, v]) => m === "svg" && v === "mods/loupe/icons/folder.svg"), "renders folder.svg for CWD");
-  assert.ok(tr.calls.some(([m, v]) => m === "svg" && v === "mods/loupe/icons/globe.svg"), "renders globe.svg for URL");
+  assert.ok(tr.calls.some(([m, v]) => m === "image" && v === "mods/loupe/icons/src-cwd.svg"), "renders colored src-cwd.svg for CWD");
+  assert.ok(tr.calls.some(([m, v]) => m === "image" && v === "mods/loupe/icons/src-url.svg"), "renders colored src-url.svg for URL");
+  assert.ok(tr.calls.some(([m, v]) => m === "image" && v === "mods/loupe/icons/src-hist.svg"), "renders colored src-hist.svg for HIST");
+  assert.ok(tr.calls.some(([m, v]) => m === "image" && v === "mods/loupe/icons/src-term.svg"), "renders colored src-term.svg for fallback terminal");
 
   assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "t1q"), "shows focused terminal id t1q");
   assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "t11"), "shows other terminal id t11");
   assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "t2"), "shows shell terminal id t2");
   assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "CWD"), "shows CWD fallback label");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "HIST"), "shows HIST fallback label");
   assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "AGY"), "shows AGY fallback label for closed conversation");
 
   const row0Calls = tr.findById("lp-row-0");

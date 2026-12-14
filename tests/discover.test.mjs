@@ -1012,3 +1012,55 @@ test("discoverRecentImages: scope='all' annotates live AGY terminals and scope='
   assert.ok(!curPaths.includes("/proj/cwd-shot.png"), "excludes shared CWD files");
   assert.ok(!curPaths.includes("https://example.com/other.png"), "excludes other terminal HIST");
 });
+
+test("discoverRecentImages: attributes CWD files when cwd uniquely belongs to one live terminal, keeps shared cwd anonymous, and skips CWD in current scope", async () => {
+  const progCodex = { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false };
+  const progAgy = { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false };
+  const liveTerminals = [
+    { address: "t11", state: "live", cwd: "/work/unique-proj", program: progCodex },
+    { address: "t4", state: "live", cwd: "/work/shared", program: progAgy },
+    { address: "t12", state: "live", cwd: "/work/shared", program: progAgy },
+    { address: "t-old", state: "exited", cwd: "/work/unique-proj", program: progAgy },
+  ];
+  const present = new Set(["/work/unique-proj", "/work/shared"]);
+  const fsStub = { async exists(p) { return present.has(p); } };
+  const hc = async () => ({ code: 0, stdout: "", stderr: "" });
+  const exec = async (cmd, args) => {
+    if (cmd === "find" && args[0] === "/work/unique-proj") {
+      return { code: 0, stdout: "1700000100\t1700000100\t42\t/work/unique-proj/out.png\n", stderr: "" };
+    }
+    if (cmd === "find" && args[0] === "/work/shared") {
+      return { code: 0, stdout: "1700000200\t1700000200\t42\t/work/shared/pic.png\n", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  // Unique live owner: t11 owns /work/unique-proj (exited terminal ignored)
+  const uniqItems = plain(await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: "",
+    focusCtx: { terminal: "t11", machine: null, cwd: "/work/unique-proj" },
+    scope: "all", liveTerminals,
+  }));
+  assert.equal(uniqItems.length, 1);
+  assert.equal(uniqItems[0].terminal, "t11");
+  assert.deepEqual(uniqItems[0].program, progCodex);
+
+  // Shared cwd: both t4 and t12 live on /work/shared -> remains CWD (terminal null)
+  const sharedItems = plain(await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: "",
+    focusCtx: { terminal: "t4", machine: null, cwd: "/work/shared" },
+    scope: "all", liveTerminals,
+  }));
+  assert.equal(sharedItems.length, 1);
+  assert.equal(sharedItems[0].source, "cwd");
+  assert.equal(sharedItems[0].terminal, null);
+  assert.equal(sharedItems[0].program, null);
+
+  // Current scope skips discoverCwd even when cwd is unique so unrelated repo images don't leak
+  const curItems = plain(await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: "",
+    focusCtx: { terminal: "t11", machine: null, cwd: "/work/unique-proj" },
+    scope: "current", liveTerminals,
+  }));
+  assert.equal(curItems.length, 0);
+});
