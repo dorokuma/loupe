@@ -9,6 +9,8 @@
 //   local windows        `powershell.exe -NoProfile -NonInteractive -Command`
 //                        with Base64-encoded scan parameters (no quoting games).
 
+import { cacheDirOf, isGeneratedCacheName } from "./cache.js";
+
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg)$/i;
 
 /** Windows temp-dir sentinel; expanded by the PowerShell host via $env:TEMP. */
@@ -166,7 +168,7 @@ export function isExcludedAgentImage(absPath, { homeDir = "", appHomeDir = "" } 
   for (const seg of ["\\.system_generated\\", "\\.user_uploaded\\", "\\node_modules\\", "\\.git\\"]) {
     if (p.indexOf(seg) >= 0) return true;
   }
-  if (p.indexOf("/tmp/herdr-") === 0 || p.indexOf("/tmp/dispatch-") === 0 || p.indexOf("/tmp/hm-") === 0) return true;
+  if (p.indexOf("/tmp/herdr-") === 0 || p.indexOf("/tmp/dispatch-") === 0 || p.indexOf("/tmp/hm-") === 0 || p.indexOf("/tmp/lp-") === 0) return true;
   if (homeDir && p.indexOf(normalizePath(homeDir) + "/.local/state/herdr-core/") === 0) return true;
   if (appHomeDir && (p === normalizePath(appHomeDir) || p.indexOf(normalizePath(appHomeDir) + "/") === 0)) return true;
   return false;
@@ -636,16 +638,33 @@ export async function discoverRecentImages({
   // cross-machine, and web URLs previously opened in Loupe).
   if (fs && typeof fs.readFile === "function" && appHomeDir) {
     try {
-      const idxPath = `${String(appHomeDir).replace(/\/+$/, "")}/data/loupe/index.json`;
+      const cacheDir = cacheDirOf(appHomeDir);
+      const idxPath = `${cacheDir}/index.json`;
       const raw = await fs.readFile(idxPath, "utf8");
       const parsed = JSON.parse(raw);
       const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+      // One readdir up front answers every cache-presence question without a
+      // per-entry probe. A failed or unavailable readdir falls back to the
+      // per-entry fs.exists probes (legacy hosts included).
+      let cacheNames = null;
+      if (typeof fs.readdir === "function") {
+        try { cacheNames = new Set(await fs.readdir(cacheDir)); } catch (_) { cacheNames = null; }
+      }
+      const probeExists = async (p) => {
+        if (typeof fs.exists !== "function") return true; // host without probes: trust the index
+        try { return !!(await fs.exists(p)); } catch (_) { return false; } // one bad path must not kill the whole list
+      };
       for (const e of entries) {
-        if (!e || typeof e.original !== "string" || !e.original) continue;
-        if (typeof e.cacheFile !== "string" || !e.cacheFile || /[/\\]|\.\./.test(e.cacheFile) || e.cacheFile.startsWith(".")) continue;
+        if (!e || e.previewOnly === true || typeof e.original !== "string" || !e.original) continue;
+        if (!isGeneratedCacheName(e.cacheFile)) continue;
         const isUrl = /^https?:\/\//i.test(e.original);
         if (!isUrl && isExcludedAgentImage(e.original, { homeDir, appHomeDir })) continue;
-        add({
+        const hasCache = cacheNames ? cacheNames.has(e.cacheFile) : await probeExists(`${cacheDir}/${e.cacheFile}`);
+        // Only local originals can rescue a missing copy; remote paths and
+        // URLs need the local cache to remain usable viewing history.
+        const rescue = !hasCache && !isUrl && !e.machine ? await probeExists(e.original) : false;
+        if (!hasCache && !rescue) continue;
+        const item = {
           kind: isUrl ? "url" : "file",
           pathOrUrl: e.original,
           machine: e.machine ?? null,
@@ -654,9 +673,16 @@ export async function discoverRecentImages({
           bytes: Number(e.bytes) || 0,
           width: Number(e.width) || 0,
           height: Number(e.height) || 0,
-          cacheFile: e.cacheFile,
-          relPath: `data/loupe/${e.cacheFile}`,
-        });
+        };
+        // A rescued entry points at an original whose cached copy is GONE:
+        // attaching a dead cacheFile/relPath would make popWindow skip the
+        // re-cache (broken image) and let add() merge the stale pointer into
+        // a live TERM/CWD/AGY entry at the same path.
+        if (hasCache) {
+          item.cacheFile = e.cacheFile;
+          item.relPath = `data/loupe/${e.cacheFile}`;
+        }
+        add(item);
       }
     } catch (_) { /* missing or unreadable index: skip */ }
   }

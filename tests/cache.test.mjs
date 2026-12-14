@@ -128,6 +128,44 @@ test("local cache: bounded sh copy, header validation, index update and delete o
   assert.equal(await clearAllCache({ exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }), 0);
 });
 
+test("previewOnly: indexed cache creation, legacy history preservation and active-open promotion", async () => {
+  const { cacheImageSource, makeCacheFileName } = await loadCache();
+  const target = { kind: "file", pathOrUrl: "/work/preview.png" };
+  const legacy = { kind: "file", pathOrUrl: "/work/legacy.png" };
+  const legacyName = makeCacheFileName({ ...legacy, mtimeSec: 1000, size: PNG.length });
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const { fs, store } = memFs({
+    [target.pathOrUrl]: PNG, [legacy.pathOrUrl]: PNG,
+    [`${APP}/data/loupe/${legacyName}`]: PNG,
+    [idxPath]: JSON.stringify({ entries: [{ cacheFile: legacyName, original: legacy.pathOrUrl, bytes: PNG.length, lastAccessedAt: 1 }] }),
+  });
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+  const [preview] = await Promise.all([
+    cacheImageSource({ ...target, previewOnly: true }, deps),
+    cacheImageSource({ ...legacy, previewOnly: true }, deps),
+  ]);
+  const records = () => JSON.parse(store.get(idxPath)).entries;
+  const record = () => records().find((e) => e.cacheFile === preview.cacheFile);
+  assert.equal(record().previewOnly, true, "a new automatic preview is tracked but is not history");
+  assert.notEqual(records().find((e) => e.cacheFile === legacyName).previewOnly, true, "legacy history is never downgraded by a preview");
+  await cacheImageSource({ ...target, previewOnly: true }, deps);
+  assert.equal(record().previewOnly, true, "another preview keeps it preview-only");
+  await cacheImageSource(target, deps);
+  assert.notEqual(record().previewOnly, true, "an active open promotes the same cache key");
+  await cacheImageSource({ ...target, previewOnly: true }, deps);
+  assert.notEqual(record().previewOnly, true, "a later preview cannot downgrade promoted history");
+  assert.equal(records().length, 2, "concurrent commits and subsequent hits neither lose nor duplicate entries");
+  const files = [...store.keys()].filter((p) => p.startsWith(`${APP}/data/loupe/`) && p !== idxPath).sort();
+  assert.deepEqual(files, records().map((e) => `${APP}/data/loupe/${e.cacheFile}`).sort(), "every copy is indexed and no private temp survives");
+  assert.ok(records().every((e) => e.lastAccessedAt > 1));
+  assert.ok(store.has(target.pathOrUrl) && store.has(legacy.pathOrUrl), "originals are untouched");
+});
+
 test("remote cache: <=4MiB one-shot base64; >4MiB 4MiB dd chunks reassembled (exact length)", async () => {
   const { cacheImageSource, CHUNK_BYTES } = await loadCache();
   const { fs } = memFs();
@@ -466,7 +504,7 @@ test("malicious index via evictIfNeeded: traversal entry is never deleted", asyn
 });
 
 test("host writeTextFile: consecutive commits + multi-save eviction chain expected, no rawText leak (#4)", async () => {
-  const { cacheImageSource, MAX_CACHE_FILES, makeCacheFileName } = await loadCache();
+  const { cacheImageSource, MAX_CACHE_FILES, makeCacheFileName, promoteCachedEntry } = await loadCache();
   // Seed the index at capacity so each new commit triggers a real eviction
   // save INSIDE the same serial transaction (multi-save), then a second
   // commit is a CONSECUTIVE commit on the updated index.
@@ -488,7 +526,7 @@ test("host writeTextFile: consecutive commits + multi-save eviction chain expect
   });
   const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
   await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/n1.png" }, deps);
-  await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/n2.png" }, deps);
+  const preview = await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/n2.png", previewOnly: true }, deps);
   assert.ok(writes.length >= 3, "multiple saves occurred (commit + eviction + next commit)");
   // The first save's expected is the SEEDED index text; each later save's
   // expected must equal the immediately preceding write's text.
@@ -501,6 +539,46 @@ test("host writeTextFile: consecutive commits + multi-save eviction chain expect
   const idx = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
   assert.equal(Object.prototype.hasOwnProperty.call(idx, "rawText"), false, "rawText never leaks into index.json");
   assert.ok(idx.entries.length <= MAX_CACHE_FILES, "eviction kept the cache at capacity");
+  assert.equal(idx.entries.find((e) => e.cacheFile === preview.cacheFile)?.previewOnly, true, "preview commits retain the same LRU close-out");
+  assert.equal(await promoteCachedEntry(preview.cacheFile, deps), true, "promote succeeds once the copy exists");
+  assert.equal(idx.entries.find((e) => e.cacheFile === preview.cacheFile).previewOnly, true, "in-flight snapshot unchanged: the promotion writes its own transaction");
+  assert.equal(JSON.parse(store.get(`${APP}/data/loupe/index.json`)).entries.find((e) => e.cacheFile === preview.cacheFile).previewOnly, false, "the promotion committed previewOnly=false");
+});
+
+test("promoteCachedEntry: missing copy and illegal names return false without touching the index", async () => {
+  const { promoteCachedEntry, cacheImageSource, makeCacheFileName } = await loadCache();
+  const target = { kind: "file", pathOrUrl: "/work/promote.png" };
+  const idxPath = `${APP}/data/loupe/index.json`;
+  const { fs, store } = memFs({
+    [target.pathOrUrl]: PNG,
+    [idxPath]: JSON.stringify({ entries: [] }),
+  });
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n` }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+  assert.equal(await promoteCachedEntry("../../escape.png", deps), false, "illegal name is rejected");
+  const ghostName = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: "/work/ghost.png", mtimeSec: 1000, size: PNG.length });
+  store.set(idxPath, JSON.stringify({ entries: [{ cacheFile: ghostName, original: "/work/ghost.png", previewOnly: true, lastAccessedAt: 5 }] }));
+  assert.equal(await promoteCachedEntry(ghostName, deps), false, "indexed-but-absent copy is rejected");
+  const preview = await cacheImageSource({ ...target, previewOnly: true }, deps);
+  const rec = () => JSON.parse(store.get(idxPath)).entries.find((e) => e.cacheFile === preview.cacheFile);
+  assert.equal(rec().previewOnly, true);
+  const before = store.get(idxPath);
+  assert.equal(await promoteCachedEntry(preview.cacheFile, deps), true, "present copy promotes");
+  assert.equal(rec().previewOnly, false, "index now says viewing history");
+  assert.ok(rec().lastAccessedAt >= 1, "lastAccessedAt refreshed on promotion");
+  const promotedText = store.get(idxPath);
+  const writesBefore = exec.calls.length;
+  assert.equal(await promoteCachedEntry(preview.cacheFile, deps), true, "already-promoted entry stays true");
+  assert.equal(store.get(idxPath), promotedText, "no redundant rewrite for an already-promoted entry");
+  assert.equal(exec.calls.length, writesBefore, "promotion issues zero exec transfers");
+  await fs.unlink(`${APP}/data/loupe/${preview.cacheFile}`);
+  assert.equal(await promoteCachedEntry(preview.cacheFile, deps), false, "removed copy fails promotion");
+  assert.ok(store.has("/work/promote.png"), "original never touched by promotion");
+  assert.ok(before !== promotedText, "promotion actually committed a new index");
 });
 
 test("61st commit that crosses the deadline in the index write still finishes the quota eviction (#3)", async () => {

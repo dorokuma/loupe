@@ -869,12 +869,18 @@ test("main.js: focused panel navigates and opens Quick Look; Space closes the wi
   key({ key: "ArrowDown" }, cx);
   await Promise.all(tasks.splice(0));
   assert.equal(pm.preview?.displayPath, WINDOW_B.pathOrUrl, "arrow selection loads B's preview");
+  const records = () => JSON.parse(store.get("/root/.config/herdr-app/data/loupe/index.json")).entries;
+  assert.ok(records().every((e) => e.previewOnly === true), "automatic panel previews are not viewing history");
   const opened = () => herdr.calls.filter(([m]) => m === "openOverlay").map(([, spec]) => spec.props.item.displayPath);
   for (const mod of ["control", "alt", "platform"]) key({ key: "space", modifiers: { [mod]: true } }, cx);
   assert.deepEqual(opened(), [], "chords with Space do not open Quick Look");
   key({ key: "space" }, cx);
+  await flushWindow();
   key({ key: "enter" }, cx);
+  await flushWindow();
   assert.deepEqual(opened(), [WINDOW_B.pathOrUrl, WINDOW_B.pathOrUrl]);
+  assert.notEqual(records().find((e) => e.original === WINDOW_B.pathOrUrl)?.previewOnly, true, "Quick Look promotes the cached preview through promoteCachedEntry");
+  assert.equal(records().find((e) => e.original === WINDOW_A.pathOrUrl)?.previewOnly, true, "the un-opened preview remains outside history");
 
   const window = await canvasView();
   const windowKey = recordedHandler(window.render(), "on_key_down");
@@ -882,6 +888,137 @@ test("main.js: focused panel navigates and opens Quick Look; Space closes the wi
   assert.ok(!window.herdr.calls.some(([m]) => m === "closeOverlay"));
   windowKey({ key: "space" }, window.cx);
   assert.deepEqual(window.herdr.calls.filter(([m]) => m === "closeOverlay"), [["closeOverlay", "ov1"]]);
+});
+
+test("main.js: Quick Look of an already-previewed entry opens locally with zero re-fetch", async () => {
+  const { store, fs } = fsMock();
+  const herdr = herdrMock({ exec: execWithPng(store) }, store);
+  const calls = [];
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui(calls) }, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, write_to_clipboard() {}, stop_propagation() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+  const inst = new main.default();
+  inst.init({}, cx);
+  await Promise.all(tasks.splice(0));
+  const pm = inst.panelMode;
+  pm.items = [WINDOW_B];
+  pm.selected = 0;
+  pm.ensurePreview(cx);
+  await Promise.all(tasks.splice(0));
+  assert.ok(pm.preview?.cacheFile && pm.preview?.relPath && pm.preview?.width, "the panel preview is fully cached locally");
+  // The original disappears and every transfer exec would fail: opening must
+  // still succeed purely from the already-downloaded preview copy.
+  store.delete(WINDOW_B.pathOrUrl);
+  const execCount = () => herdr.calls.filter(([c]) => c === "exec").length;
+  const before = execCount();
+  pm.openSelected();
+  await flushWindow();
+  const opens = herdr.calls.filter(([m]) => m === "openOverlay");
+  assert.equal(opens.length, 1, "exactly one Quick Look window");
+  assert.equal(opens[0][1].props.item.displayPath, WINDOW_B.pathOrUrl);
+  assert.equal(opens[0][1].props.item.relPath, pm.preview.relPath, "opens the local preview copy, not a fresh cache result");
+  assert.equal(execCount(), before, "no re-fetch: zero exec while the preview is cached");
+  const rec = () => JSON.parse(store.get("/root/.config/herdr-app/data/loupe/index.json")).entries.find((e) => e.original === WINDOW_B.pathOrUrl);
+  assert.notEqual(rec().previewOnly, true, "the opened preview became viewing history");
+});
+
+test("main.js: an invalidateOpen() while the promotion is suspended drops the stale open - no overlay, no exec", async () => {
+  const { store, fs } = fsMock();
+  const pngExec = execWithPng(store);
+  const execLog = [];
+  const herdr = herdrMock({ exec: async (cmd, args, o) => { execLog.push([cmd, args]); return pngExec(cmd, args, o); } }, store);
+  // Suspend promoteCachedEntry INSIDE its queued transaction. The gate MUST be
+  // installed BEFORE loadModule: main.js captures the herdr bindings at link
+  // time, so mutating herdr.writeTextFile afterwards is never seen by the
+  // module. It fires on every index.json save that carries a text snapshot
+  // (expected !== null): the preview commit writes with expected===null and
+  // never blocks, while the promotion's previewOnly flip always saves against
+  // the preview's snapshot.
+  const baseWtf = herdr.writeTextFile;
+  let gate = null;
+  herdr.writeTextFile = async (p, text, expected) => {
+    if (p.endsWith("/data/loupe/index.json") && expected !== null && gate) await gate.promise;
+    return baseWtf(p, text, expected);
+  };
+  const calls = [];
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui(calls) }, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, write_to_clipboard() {}, stop_propagation() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+  const inst = new main.default();
+  inst.init({}, cx);
+  await Promise.all(tasks.splice(0));
+  const pm = inst.panelMode;
+  pm.items = [WINDOW_B];
+  pm.selected = 0;
+  pm.ensurePreview(cx);
+  await Promise.all(tasks.splice(0));
+  assert.ok(pm.preview?.cacheFile && pm.preview?.width, "the panel preview is fully cached locally");
+  const opens = () => herdr.calls.filter(([m]) => m === "openOverlay");
+
+  // Arm the gate BEFORE the first open: its promotion suspends on the gate.
+  gate = Promise.withResolvers();
+  const execBefore = execLog.length;
+  const opening = pm.openSelected();
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(opens().length, 0, "the open is suspended inside the promotion");
+  pm.invalidateOpen(); // The panel hid / a newer request invalidates it.
+  gate.resolve();
+  await opening;
+  for (let i = 0; i < 20; i++) await flushWindow();
+  assert.equal(opens().length, 0, "the invalidated open never pops a window");
+  assert.equal(execLog.length, execBefore, "the invalidated open triggers no exec either");
+});
+
+test("main.js: a vanished preview cache falls back to a re-cached open with the dead pointer stripped", async () => {
+  const { store, fs } = fsMock();
+  store.set(WINDOW_B.pathOrUrl, PNG);
+  // execWithPng does NOT record into herdr.calls (only the default mock exec
+  // does): wrap it so the transfer markers are observable for the assertions.
+  const pngExec = execWithPng(store);
+  const execLog = [];
+  const herdr = herdrMock({ exec: async (cmd, args, o) => { execLog.push([cmd, args]); return pngExec(cmd, args, o); } }, store);
+  const calls = [];
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui(calls) }, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, write_to_clipboard() {}, stop_propagation() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+  const inst = new main.default();
+  inst.init({}, cx);
+  await Promise.all(tasks.splice(0));
+  const pm = inst.panelMode;
+  pm.items = [WINDOW_B];
+  pm.selected = 0;
+  pm.ensurePreview(cx);
+  await Promise.all(tasks.splice(0));
+  assert.ok(pm.preview?.cacheFile && pm.preview?.width, "the panel preview is fully cached locally");
+  // Make the strip load-bearing: a HIST/HIST merge puts the preview's cache
+  // pointer and size ON the list item itself. With the dead relPath/cacheFile
+  // present, openSelected must strip them or popWindow would pop a dead copy.
+  pm.items = [{ ...WINDOW_B, cacheFile: pm.preview.cacheFile, relPath: pm.preview.relPath, width: pm.preview.width, height: pm.preview.height }];
+  // The cached preview copy vanishes (delete/evict) while the ORIGINAL stays:
+  // promoteCachedEntry must return false and the fallback must not pop the
+  // item through its now-dead relPath/cacheFile pointer.
+  store.delete(`/root/.config/herdr-app/data/loupe/${pm.preview.cacheFile}`);
+  // The preview's OWN transfer already ran during ensurePreview; only exec
+  // AFTER the open counts as the fallback's re-fetch.
+  const execAfterPreview = execLog.length;
+  pm.openSelected();
+  await Promise.all(tasks.splice(0));
+  for (let i = 0; i < 20; i++) await flushWindow();
+  const opens = herdr.calls.filter(([m]) => m === "openOverlay");
+  assert.equal(opens.length, 1, "exactly one Quick Look window");
+  const openedItem = opens[0][1].props.item;
+  assert.equal(openedItem.displayPath, WINDOW_B.pathOrUrl);
+  assert.ok(openedItem.cacheFile && openedItem.relPath, "the fallback re-cached a fresh copy before popping");
+  // The re-cache transfer ran (loupe-stat/alloc/copy): without the pointer
+  // strip, popWindow would have popped the dead relPath with zero exec.
+  assert.ok(execLog.slice(execAfterPreview).some(([cmd, args]) => cmd === "sh" && args?.[2] === "loupe-copy"), "the fallback re-fetched from the source (exec ran after the open)");
+  assert.ok(store.has(`/root/.config/herdr-app/data/loupe/${openedItem.cacheFile}`), "the re-cached copy exists on disk again");
+  const rec = () => JSON.parse(store.get("/root/.config/herdr-app/data/loupe/index.json"))
+    .entries.find((e) => e.original === WINDOW_B.pathOrUrl);
+  assert.notEqual(rec().previewOnly, true, "the re-cached open became viewing history");
 });
 
 const windowWarnings = (herdr) => herdr.calls.filter(([c, n]) => c === "notify" && n.level === "warning").map(([, n]) => [n.title, n.body]);

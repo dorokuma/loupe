@@ -9,7 +9,7 @@ import {
 } from "herdr";
 import * as fs from "fs/promises";
 import { discoverRecentImages } from "./discover.js";
-import { cacheImageSource, deleteCachedEntry, clearAllCache } from "./cache.js";
+import { cacheImageSource, deleteCachedEntry, clearAllCache, promoteCachedEntry } from "./cache.js";
 import { computeFitBox } from "./image-meta.js";
 
 const ICON = (name) => `mods/loupe/icons/${name}.svg`;
@@ -777,7 +777,7 @@ class PanelMode {
     const started = this.host.spawn(async () => {
       try {
         const cached = await cacheImageSource(
-          { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source },
+          { kind: item.kind || "file", pathOrUrl: item.pathOrUrl, machine: item.machine ?? null, label: item.source, previewOnly: true },
           { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
           deadlineMs,
         );
@@ -864,7 +864,7 @@ class PanelMode {
     this.ensurePreview(cx);
   }
 
-  openSelected() {
+  async openSelected() {
     const item = this.items[this.selected];
     if (!item) return;
     // Request generation: only the LATEST open request may pop. A slow image
@@ -872,7 +872,28 @@ class PanelMode {
     // newer window, nor re-open one the user already closed, under the shared
     // key "loupe".
     const seq = ++this.openSeq;
-    popWindow(this.preview || item, () => seq !== this.openSeq || this.host.closed || !panelVisible());
+    const stale = () => seq !== this.openSeq || this.host.closed || !panelVisible();
+    // Already-previewed entry: promote it to viewing history and pop the LOCAL
+    // cached copy instantly — no re-download, no remote pull, works offline.
+    const pv = this.preview;
+    const pvKey = pv && pv.cacheFile && pv.relPath && pv.width
+      ? `${item.machine ?? ""}|${item.pathOrUrl}` : null;
+    if (pvKey && this.previewFor === pvKey) {
+      const promoted = await promoteCachedEntry(pv.cacheFile, { fs, appHomeDir: appHome(), writeTextFile }, Date.now() + PREVIEW_BUDGET_MS).catch(() => false);
+      // The promotion is async: invalidateOpen() (or a newer openSelected)
+      // while it was suspended must early-return HERE too — an expired request
+      // may never fall through to the popWindow below.
+      if (stale()) return;
+      if (promoted) { popWindow(pv, stale); return; }
+      // The preview's cached copy is gone (deleted/evicted): strip the dead
+      // pointer so popWindow re-caches from the source instead of popping a
+      // broken cached item.
+      popWindow({ ...item, relPath: null, cacheFile: null }, stale);
+      return;
+    }
+    // Otherwise open the source: the active cache commit promotes a
+    // preview-only copy into viewing history before opening it.
+    popWindow(item, stale);
   }
 
   /** Bump the open generation so EVERY in-flight Quick Look request turns
