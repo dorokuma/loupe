@@ -55,6 +55,11 @@ test("isExcludedAgentImage filters agent-internal and app-home paths", () => {
   assert.equal(isExcludedAgentImage("/root/.local/state/herdr-core/default/files/a.png", opts), true);
   assert.equal(isExcludedAgentImage("/tmp/herdr-foo/x.png", opts), true);
   assert.equal(isExcludedAgentImage("/tmp/dispatch-x/y.png", opts), true);
+  for (const raw of ["/tmp/lp-test/x.png", "/tmp/work/../lp-test/x.png", "file:///tmp/lp-test/x.png"]) {
+    assert.equal(isExcludedAgentImage(parseRawLinkTarget(raw), opts), true, raw);
+  }
+  assert.equal(isExcludedAgentImage(parseRawLinkTarget("C:\\tmp\\lp-test\\x.png"), opts), false, "Windows drive path is not the POSIX /tmp prefix");
+  assert.equal(isExcludedAgentImage("/tmp/lp.png", opts), false, "only lp- directories are excluded");
   assert.equal(isExcludedAgentImage("/tmp/draw.png", opts), false);
 });
 
@@ -467,7 +472,7 @@ test("buildWindowsScanCommand: UTF-8 output, day cutoff, exclusion list, TEMP ex
 });
 
 test("REAL find: special-char cwd itself holds new/old/excluded images; sentinel inert", { skip: process.platform !== "linux" ? "GNU find on Linux only" : false }, async () => {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "lp-find-real-"));
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "loupe-find-real-"));
   // The cwd passed to find is ITSELF a shell command-substitution payload.
   // A bare filename (no '/') keeps it one path segment. If any code path ever
   // shell-evaluated the find argument, 'touch <name>' would create sentinel
@@ -584,6 +589,15 @@ test("discoverRecentImages: includes HIST from data/loupe/index.json, dedupes wi
     ],
   });
   const fsStub = {
+    async readdir(p) {
+      assert.equal(p, "/root/.config/herdr-app/data/loupe");
+      return ["aaaaaaaaaaaa-remote_chart.png", "cccccccccccc-web.png"];
+    },
+    async exists(p) {
+      return p === "/tmp/explicit_term.png" ||
+        p === "/root/.config/herdr-app/data/loupe/aaaaaaaaaaaa-remote_chart.png" ||
+        p === "/root/.config/herdr-app/data/loupe/cccccccccccc-web.png";
+    },
     async readFile(p) {
       if (p === "/root/.config/herdr-app/data/loupe/index.json") return indexJson;
       throw new Error("ENOENT");
@@ -603,9 +617,103 @@ test("discoverRecentImages: includes HIST from data/loupe/index.json, dedupes wi
   const byPath = new Map(items.map((x) => [`${x.machine ?? "local"}|${x.pathOrUrl}`, x]));
   assert.equal(byPath.get("hive|/tmp/remote_chart.png")?.source, "hist", "cross-machine cached history appears");
   assert.equal(byPath.get("local|https://example.com/web.png")?.kind, "url", "cached web URL appears as url");
-  assert.equal(byPath.get("local|/proj/cwd.png")?.source, "cwd", "active CWD keeps cwd label while inheriting cached relPath");
-  assert.equal(byPath.get("local|/proj/cwd.png")?.relPath, "data/loupe/bbbbbbbbbbbb-cwd.png");
+  assert.equal(byPath.get("local|/proj/cwd.png")?.source, "cwd", "active CWD keeps cwd label");
+  assert.equal(byPath.get("local|/proj/cwd.png")?.relPath, undefined, "a HIST entry whose cached copy is missing cannot pollute the CWD merge");
   assert.equal(byPath.get("local|/tmp/explicit_term.png")?.mtimeSec, 1700000100, "TERM reuses stable first-seen timestamp");
+});
+
+test("discoverRecentImages: HIST hygiene filters dead, unsafe, preview-only and lp-test entries", async () => {
+  const app = "/root/.config/herdr-app", probes = [];
+  const entries = [
+    { original: "/work/gone.png", cacheFile: "aaaaaaaaaaaa-gone.png" },
+    { original: "/remote/gone.png", machine: "hive", cacheFile: "bbbbbbbbbbbb-remote.png" },
+    { original: "https://example.com/gone.png", cacheFile: "cccccccccccc-url.png" },
+    { original: "/work/live.png", cacheFile: "dddddddddddd-live.png" },
+    { original: "/work/cached.png", cacheFile: "eeeeeeeeeeee-cached.png" },
+    { original: "/remote/cached.png", machine: "hive", cacheFile: "ffffffffffff-remote.png" },
+    { original: "https://example.com/cached.png", cacheFile: "000000000000-url.png" },
+    { original: "/work/preview.png", cacheFile: "111111111111-preview.png", previewOnly: true },
+    { original: "/tmp/other/../lp-test/fixture.png", cacheFile: "222222222222-fixture.png" },
+    ...["../../escape.png", "bad.png", "AAAAAAAAAAAA-upper.png", "333333333333-wrong.txt", "index.json", "333333333333-a\\b.png"]
+      .map((cacheFile) => ({ original: "/work/unsafe.png", cacheFile })),
+  ];
+  const cacheDir = `${app}/data/loupe`;
+  // Present on disk: cached copies 4-8 plus the live/unsafe local originals.
+  const present = new Set([...entries.slice(4, 9).map((e) => `${cacheDir}/${e.cacheFile}`), "/work/live.png", "/work/unsafe.png"]);
+  const fsStub = {
+    async readFile(p) {
+      assert.equal(p, `${cacheDir}/index.json`);
+      return JSON.stringify({ entries });
+    },
+    async readdir(p) {
+      assert.equal(p, cacheDir);
+      return entries.slice(4, 9).map((e) => e.cacheFile);
+    },
+    async exists(p) { probes.push(p); return present.has(p); },
+  };
+  const scan = (fs) => discoverRecentImages({
+    fs, exec: async () => ({ code: 0, stdout: "", stderr: "" }), homeDir: "/root", appHomeDir: app,
+  });
+  const items = plain(await scan(fsStub));
+  assert.deepEqual(items.map((e) => e.pathOrUrl), entries.slice(3, 7).map((e) => e.original),
+    "only live local originals or present local cache copies survive, including legacy entries");
+  const hist = (p) => items.find((e) => e.pathOrUrl === p);
+  assert.ok(hist("/work/cached.png").relPath === `data/loupe/${entries[4].cacheFile}` && hist("/remote/cached.png").relPath && hist("https://example.com/cached.png").relPath,
+    "entries with a present cached copy carry cacheFile and relPath");
+  assert.equal(hist("/work/live.png").relPath, undefined, "rescued live original carries no dead cacheFile/relPath");
+  assert.ok(!probes.includes("/remote/gone.png") && !probes.includes("https://example.com/gone.png"), "no local probes of remote originals or URLs");
+  assert.ok(!probes.includes("/work/cached.png"), "cache presence is sufficient even if the original is gone");
+  assert.ok(!probes.some((p) => p.includes("escape") || p.includes("bad.png") || p.includes("preview.png")), "unsafe and preview-only entries never reach exists");
+  // A rescued local original (no cached copy) must NOT carry a dead cacheFile
+  // and must NOT pollute a live active entry at the same path.
+  const rescueEntries = [
+    { original: "/work/dirty.png", cacheFile: "999999999999-dirty.png", bytes: 42, width: 640, height: 480, lastAccessedAt: 1700000900000 },
+    { original: "/work/dead.png", cacheFile: "888888888888-dead.png", bytes: 7, lastAccessedAt: 1700000800000 },
+  ];
+  const rescueFs = {
+    async readFile(p) { assert.equal(p, `${cacheDir}/index.json`); return JSON.stringify({ entries: rescueEntries }); },
+    async readdir(p) { assert.equal(p, cacheDir); return []; },
+    async exists(p) { return p === "/work/dirty.png"; },
+  };
+  const rescued = plain(await discoverRecentImages({
+    fs: rescueFs, exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    homeDir: "/root", appHomeDir: app, focusCtx: { terminal: "t1", machine: null, cwd: null },
+    hc: async () => ({ code: 0, stdout: "see /work/dirty.png\n", stderr: "" }),
+  }));
+  const dirty = rescued.find((e) => e.pathOrUrl === "/work/dirty.png");
+  assert.ok(dirty, "live local original survives as history");
+  assert.equal(dirty.source, "terminal", "active TERM label wins");
+  assert.equal(dirty.cacheFile, undefined, "rescued entry never carries a dead cacheFile");
+  assert.equal(dirty.relPath, undefined, "rescued entry never carries a dead relPath");
+  assert.equal(rescued.filter((e) => e.pathOrUrl === "/work/dead.png").length, 0, "dead local original without cache is dropped");
+  // Hosts without readdir/exists keep the fully backward-compatible behavior:
+  // every non-excluded entry passes and carries its cacheFile/relPath.
+  const noProbe = plain(await scan({ readFile: fsStub.readFile }));
+  assert.deepEqual(noProbe.map((e) => e.pathOrUrl), entries.slice(0, 7).map((e) => e.original));
+  assert.ok(noProbe.every((e) => e.relPath === `data/loupe/${e.cacheFile}`), "backward-compat entries keep cacheFile/relPath");
+});
+
+test("discoverRecentImages: one throwing HIST probe (dead mount) never truncates the rest", async () => {
+  const app = "/root/.config/herdr-app", cacheDir = `${app}/data/loupe`;
+  const entries = [
+    { original: "/mnt/dead.png", cacheFile: "aaaaaaaaaaaa-dead.png", lastAccessedAt: 1700000300000 },
+    { original: "/work/ok.png", cacheFile: "bbbbbbbbbbbb-ok.png", lastAccessedAt: 1700000200000 },
+  ];
+  const fsStub = {
+    // No readdir (or it failed): the per-entry fs.exists fallback path is used.
+    async readFile(p) { assert.equal(p, `${cacheDir}/index.json`); return JSON.stringify({ entries }); },
+    async exists(p) {
+      if (p === `${cacheDir}/aaaaaaaaaaaa-dead.png`) throw new Error("EIO: disconnected mount");
+      return p === "/mnt/dead.png" || p === `${cacheDir}/bbbbbbbbbbbb-ok.png`;
+    },
+  };
+  const items = plain(await discoverRecentImages({
+    fs: fsStub, exec: async () => ({ code: 0, stdout: "", stderr: "" }), homeDir: "/root", appHomeDir: app,
+  }));
+  assert.deepEqual(items.map((e) => e.pathOrUrl), ["/mnt/dead.png", "/work/ok.png"],
+    "the throwing probe is treated as absent, the next entry still returns");
+  assert.equal(items[0].relPath, undefined, "throwing-cache entry with live original rescues without relPath");
+  assert.equal(items[1].relPath, `data/loupe/${entries[1].cacheFile}`, "healthy entry keeps its cache pointer");
 });
 
 test("discoverRecentImages: TERM drops non-existent ghost file paths while keeping real files and URLs", async () => {

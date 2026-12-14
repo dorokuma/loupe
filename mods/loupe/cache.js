@@ -457,6 +457,10 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     }
 
     const i = index.entries.findIndex((e2) => e2.cacheFile === name);
+    // Preview copies stay indexed for LRU/cleanup, but never downgrade an
+    // existing viewing-history entry. Resolve this against the queued snapshot
+    // so an active open promotes the key even when previews commit alongside it.
+    rec.previewOnly = target.previewOnly === true && (i < 0 || index.entries[i].previewOnly === true);
     if (i >= 0) Object.assign(index.entries[i], rec);
     else index.entries.push(rec);
     let expected = index.rawText;
@@ -998,6 +1002,31 @@ export function deleteCachedEntry(cacheFile, deps, deadlineMs = null) {
       return deleted;
     }, deadline);
     return deleted;
+  })();
+}
+
+/**
+ * Promote a preview-only index entry into viewing history WITHOUT any transfer:
+ * the cached copy must still exist, so the caller can open it instantly instead
+ * of re-downloading (remote SSH pull, Windows PowerShell copy) or failing when
+ * the original is gone. Returns true when the entry is (now) real history.
+ */
+export function promoteCachedEntry(cacheFile, deps, deadlineMs = null) {
+  const deadline = deadlineMs == null ? defaultDeadline() : deadlineMs;
+  return (async () => {
+    if (!deps || !deps.appHomeDir || !isGeneratedCacheName(cacheFile)) return false;
+    return await serialTx(deps, async (fs2, ctx) => {
+      if (!(await fs2.exists(`${ctx.dir}/${cacheFile}`))) return false;
+      const index = await readIndex(fs2, ctx.indexPath);
+      const entry = index.entries.find((x) => x.cacheFile === cacheFile);
+      if (!entry) return false;
+      if (entry.previewOnly === true) {
+        entry.previewOnly = false;
+        entry.lastAccessedAt = Date.now();
+        await ctx.save(index, index.rawText);
+      }
+      return true;
+    }, deadline);
   })();
 }
 
