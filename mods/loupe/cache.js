@@ -162,6 +162,17 @@ function sameBytes(a, b) {
 function errText(e) {
   return e && e.message ? String(e.message) : String(e);
 }
+function sanitizeProgram(p) {
+  if (!p || typeof p !== "object") return null;
+  const key = typeof p.key === "string" ? p.key.slice(0, 64) : "";
+  const name = typeof p.name === "string" ? p.name.slice(0, 64) : "";
+  const rawIcon = typeof p.icon === "string" ? p.icon.trim() : "";
+  const icon = rawIcon && !rawIcon.includes("..") && !rawIcon.startsWith("/") && /^[A-Za-z0-9._/-]+\.svg$/i.test(rawIcon)
+    ? rawIcon
+    : null;
+  if (!key && !icon) return null;
+  return { key, name, icon, tint: p.tint === true };
+}
 
 let TMP_SEQ = 0;
 /**
@@ -477,6 +488,8 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     if (termId) rec.terminal = termId;
     const rawStr = target.raw || existingEntry?.raw || null;
     if (rawStr) rec.raw = rawStr;
+    const prog = sanitizeProgram(target.program) || sanitizeProgram(existingEntry?.program);
+    if (prog) rec.program = prog;
     // Preview copies stay indexed for LRU/cleanup, but never downgrade an
     // existing viewing-history entry. Resolve this against the queued snapshot
     // so an active open promotes the key even when previews commit alongside it.
@@ -1002,6 +1015,7 @@ export function cacheImageSource(target, deps, deadlineMs = null) {
         if (target.previewOnly !== true && idx.previewOnly === true) return true;
         if (target.terminal && target.terminal !== idx.terminal) return true;
         if (target.raw && target.raw !== idx.raw) return true;
+        if (sanitizeProgram(target.program) && !idx.program) return true;
         if (hit.info?.createdAtSec > 0 && !idx.createdAtSec) return true;
         if (Date.now() - (Number(idx.lastAccessedAt) || 0) >= ACCESS_TOUCH_INTERVAL_MS) return true;
         return false;
@@ -1018,6 +1032,7 @@ export function cacheImageSource(target, deps, deadlineMs = null) {
             lastAccessedAt: Number(idx.lastAccessedAt) || 0,
             terminal: idx.terminal || target.terminal || null,
             raw: idx.raw || target.raw || null,
+            program: sanitizeProgram(idx.program) || sanitizeProgram(target.program) || null,
             bytes: staged.meta.bytes || 0,
             ...staged.meta,
             displayPath: target.pathOrUrl,
@@ -1059,6 +1074,7 @@ export function cacheImageSource(target, deps, deadlineMs = null) {
         lastAccessedAt: record?.lastAccessedAt || Date.now(),
         terminal: record?.terminal || null,
         raw: record?.raw || null,
+        program: sanitizeProgram(record?.program) || sanitizeProgram(target.program) || null,
         bytes: meta.bytes || 0,
         ...meta,
         displayPath: target.pathOrUrl,

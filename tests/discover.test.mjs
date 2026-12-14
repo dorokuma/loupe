@@ -12,6 +12,7 @@ const {
   extractTerminalImageRefs, discoverRecentImages, resolveHomeFor, buildFindArgs,
   normalizeWindowsPath, buildWindowsScanCommand, TEMP_PLACEHOLDER,
   parseFindLine, batchStatFiles,
+  extractAgyConversationId, extractTerminalConversationIds, buildTerminalConvMap,
 } = mod.namespace;
 const plain = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)));
 
@@ -884,4 +885,130 @@ test("discoverRecentImages: HIST uses real file/firstCachedAt timestamps, unaffe
   assert.equal(fileItem.terminal, "term-7");
   assert.equal(urlItem.mtimeSec, 1692000000, "URL falls back to firstCachedAt, not bumped by lastAccessedAt");
   assert.equal(items[0].pathOrUrl, "https://example.com/cached.png", "newer URL ranks before older file regardless of lastAccessedAt");
+});
+
+test("extractTerminalConversationIds and buildTerminalConvMap map live terminals across argv, agent-resume, and alma.session", () => {
+  const c1 = "7446f78b-cc22-4fab-a1ac-e23e922884bb";
+  const c2 = "01a1f767-7243-7691-ac6b-0097a87f4daa";
+  const c3 = "81273295-19be-47a4-bc09-bada762b2a78";
+  const terms = [
+    {
+      address: "t4", state: "live",
+      foreground: { argv: ["agy", "--conversation", c1] },
+      program: { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
+    },
+    {
+      address: "t11", state: "live",
+      foreground: { argv: ["codex", "resume", c2] },
+      labels: { "alma.session": `codex:id:${c2}` },
+      program: { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false },
+    },
+    {
+      address: "t1q", state: "live",
+      labels: { "agent-resume": JSON.stringify({ agent: "agy", session: c3, transcript: `/home/u/.gemini/antigravity-cli/brain/${c3}/.system_generated/logs/transcript_full.jsonl` }) },
+    },
+    {
+      address: "t-old", state: "finished",
+      foreground: { argv: ["agy", "--conversation", c1] },
+    },
+  ];
+  assert.deepEqual(plain(extractTerminalConversationIds(terms[0])), [c1]);
+  assert.deepEqual(plain(extractTerminalConversationIds(terms[2])), [c3]);
+  const { convToTerminal, terminalToConvs } = buildTerminalConvMap(terms);
+  assert.equal(convToTerminal.get(c1), "t4", "live terminal preferred over finished duplicate");
+  assert.equal(convToTerminal.get(c2), "t11");
+  assert.equal(convToTerminal.get(c3), "t1q");
+  assert.equal(terminalToConvs.get("t1q")?.has(c3), true);
+  assert.equal(extractAgyConversationId(`/home/u/.gemini/antigravity-cli/brain/${c3}/fig.png`), c3);
+});
+
+test("discoverRecentImages: scope='all' annotates live AGY terminals and scope='current' isolates the focused conversation", async () => {
+  const cActive = "81273295-19be-47a4-bc09-bada762b2a78";
+  const cOther = "7446f78b-cc22-4fab-a1ac-e23e922884bb";
+  const cDead = "deadbeef-1111-2222-3333-444455556666";
+  const brain = "/root/.gemini/antigravity-cli/brain";
+  const app = "/root/.config/herdr-app";
+  const cacheDir = `${app}/data/loupe`;
+  const progAgy = { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false };
+  const progCodex = { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false };
+
+  const liveTerminals = [
+    { address: "t1q", state: "live", foreground: { argv: ["agy", "--conversation", cActive] }, program: progAgy },
+    { address: "t4", state: "live", foreground: { argv: ["agy", "--conversation", cOther] }, program: progAgy },
+    { address: "t11", state: "live", program: progCodex },
+  ];
+  const entries = [
+    { cacheFile: "aaaaaaaaaaaa-curr_hist.png", original: "https://example.com/cur.png", terminal: "t1q", program: progAgy, firstCachedAt: 1700000100000, bytes: 100 },
+    { cacheFile: "bbbbbbbbbbbb-other_hist.png", original: "https://example.com/other.png", terminal: "t11", program: progCodex, firstCachedAt: 1700000200000, bytes: 100 },
+  ];
+  const present = new Set([
+    brain, `${brain}/${cActive}`, "/proj", "/tmp/cur-term.png",
+    `${cacheDir}/aaaaaaaaaaaa-curr_hist.png`, `${cacheDir}/bbbbbbbbbbbb-other_hist.png`,
+  ]);
+  const fsStub = {
+    async exists(p) { return present.has(p); },
+    async readdir() { return ["aaaaaaaaaaaa-curr_hist.png", "bbbbbbbbbbbb-other_hist.png"]; },
+    async readFile() { return JSON.stringify({ entries }); },
+  };
+  const hc = async (args) => {
+    assert.equal(args[1], "t1q");
+    return { code: 0, stdout: "see /tmp/cur-term.png\n", stderr: "" };
+  };
+  const findDirs = [];
+  const exec = async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-term-stat") {
+      return { code: 0, stdout: "1700000000\t1700000300\t222\t/tmp/cur-term.png\n", stderr: "" };
+    }
+    if (cmd === "find") {
+      findDirs.push(args[0]);
+      if (args[0] === brain) {
+        return {
+          code: 0,
+          stdout: [
+            `1700000050\t1700000050\t10\t${brain}/${cActive}/active.png`,
+            `1700000060\t1700000060\t10\t${brain}/${cOther}/other-live.png`,
+            `1700000070\t1700000070\t10\t${brain}/${cDead}/dead.png`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (args[0] === `${brain}/${cActive}`) {
+        return { code: 0, stdout: `1700000050\t1700000050\t10\t${brain}/${cActive}/active.png\n`, stderr: "" };
+      }
+      if (args[0] === "/proj") {
+        return { code: 0, stdout: "1700000080\t1700000080\t10\t/proj/cwd-shot.png\n", stderr: "" };
+      }
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  // scope = "all": live AGY items annotated with terminal t1q/t4, dead AGY keeps terminal null
+  const allItems = plain(await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: app,
+    focusCtx: { terminal: "t1q", machine: null, cwd: "/proj" },
+    scope: "all", liveTerminals,
+  }));
+  const byAll = new Map(allItems.map((x) => [x.pathOrUrl, x]));
+  assert.equal(byAll.get(`${brain}/${cActive}/active.png`).terminal, "t1q");
+  assert.equal(byAll.get(`${brain}/${cOther}/other-live.png`).terminal, "t4");
+  assert.equal(byAll.get(`${brain}/${cDead}/dead.png`).terminal, null);
+  assert.ok(byAll.has("/proj/cwd-shot.png"), "CWD included in all scope");
+  assert.ok(byAll.has("https://example.com/other.png"), "other terminal HIST included in all scope");
+
+  // scope = "current": only focused TERM + focused AGY conv dir + focused HIST; CWD and unrelated AGY dirs skipped
+  findDirs.length = 0;
+  const curItems = plain(await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: app,
+    focusCtx: { terminal: "t1q", machine: null, cwd: "/proj" },
+    scope: "current", liveTerminals,
+  }));
+  const curPaths = curItems.map((x) => x.pathOrUrl);
+  assert.deepEqual(findDirs, [`${brain}/${cActive}`], "current scope scans only focused convId brain dir and skips /proj CWD");
+  assert.ok(curPaths.includes("/tmp/cur-term.png"), "keeps focused TERM item");
+  assert.ok(curPaths.includes(`${brain}/${cActive}/active.png`), "keeps focused AGY conv image");
+  assert.ok(curPaths.includes("https://example.com/cur.png"), "keeps focused HIST item");
+  assert.ok(!curPaths.includes(`${brain}/${cOther}/other-live.png`), "excludes other live conversation");
+  assert.ok(!curPaths.includes(`${brain}/${cDead}/dead.png`), "excludes closed conversation");
+  assert.ok(!curPaths.includes("/proj/cwd-shot.png"), "excludes shared CWD files");
+  assert.ok(!curPaths.includes("https://example.com/other.png"), "excludes other terminal HIST");
 });

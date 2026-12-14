@@ -37,7 +37,7 @@ function herdrMock(overrides = {}, textStore = null) {
     home: () => "/root",
     checking: () => false,
     theme: () => ({
-      background: "#111", popover: "#222", raised: "#333", hover: "#444",
+      background: "#111", popover: "#222", raised: "#333", hover: "#444", selected: "#383838",
       border: "#555", foreground: "#eee", muted: "#aaa", dim: "#888",
       accent: "#07f", solid: "#fff", solid_foreground: "#000",
     }),
@@ -50,6 +50,7 @@ function herdrMock(overrides = {}, textStore = null) {
     panes: () => [],
     terminals: () => [],
     terminalRows: () => null,
+    nextCommand: () => Promise.resolve(null),
     layout: () => null,
     window: () => ({ visible: true, platform: "linux" }),
     ...overrides,
@@ -2061,7 +2062,13 @@ function makeTrackers() {
         nodeCalls.set(node, own);
         return node;
       },
-      image: makeNode("image"),
+      image: (src) => {
+        calls.push(["image", src]);
+        const own = [["image", src]];
+        const node = makeEl({ push(c) { calls.push(c); own.push(c); } });
+        nodeCalls.set(node, own);
+        return node;
+      },
     },
     "gpui-base": {
       v_flex: makeNode("v_flex"),
@@ -2468,5 +2475,246 @@ test("main.js & link.js: jumpToConversation handles link persistence, wrapped CJ
     const runs = JSON.parse(JSON.stringify(herdr.calls.filter(([c]) => c === "run").map(([, cmd, payload]) => [cmd, payload])));
     assert.deepEqual(runs[0], ["pane.focus", { terminal: "t-agy" }]);
     assert.deepEqual(runs[1], ["terminal.select", { terminal: "t-agy", at: { row: 1, col: 0 }, to: { row: 1, col: `Session ID: ${convId}`.length - 1 }, mode: "line" }]);
+  }
+});
+
+test("handleLink persists terminal program metadata into index.json", async () => {
+  const { store, fs } = fsMock();
+  const codexProg = { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false };
+  const herdr = herdrMock({
+    exec: execWithPng(store),
+    panes: () => [{ id: "p11", terminal: "t11", program: codexProg }],
+  }, store);
+  const link = (await loadModule("link.js", makeContext(), { herdr, "fs/promises": fs }, { fresh: true })).namespace;
+  await link.handleLink({
+    link: { kind: "file", raw: "/tmp/codex-shot.png", path: "/tmp/codex-shot.png" },
+    source: { terminal: "t11", machine: null, cwd: "/work", pane: "p11", tab: null, space: null },
+  });
+  const idx = JSON.parse(store.get("/root/.config/herdr-app/data/loupe/index.json"));
+  assert.deepEqual(idx.entries[0].program, codexProg);
+});
+
+test("main.js PanelMode: one-click scope toggle defaults to All, switches to Current, handles empty state and nextCommand", async () => {
+  const cCur = "81273295-19be-47a4-bc09-bada762b2a78";
+  const brain = "/root/.gemini/antigravity-cli/brain";
+  const app = "/root/.config/herdr-app";
+  const agyProg = { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false };
+  const { store, fs } = fsMock();
+  store.set("/tmp/cur.png", PNG);
+  store.set(`${brain}`, true);
+  store.set(`${brain}/${cCur}`, true);
+  store.set("/proj", true);
+
+  let savedScope = null;
+  let cmdQueue = [];
+  let cmdWaiter = null;
+  const herdr = herdrMock({
+    props: () => ({}),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+    focused: () => ({ space: "s1", terminal: "t1q", cwd: "/proj" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    terminals: () => [{ address: "t1q", state: "live", foreground: { argv: ["agy", "--conversation", cCur] }, program: agyProg }],
+    shared: (k) => (k === "loupe.scope" ? savedScope : null),
+    setShared: (k, v) => { herdr.calls.push(["setShared", k, v]); if (k === "loupe.scope") savedScope = v; },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    exec: async (cmd, args) => {
+      if (cmd === "find" && args[0] === "/proj") return { code: 0, stdout: "1700000100\t1700000100\t10\t/proj/other.png\n", stderr: "" };
+      if (cmd === "find" && args[0] === `${brain}/${cCur}`) return { code: 0, stdout: `1700000200\t1700000200\t10\t${brain}/${cCur}/fig.png\n`, stderr: "" };
+      if (cmd === "find" && args[0] === brain) return { code: 0, stdout: `1700000200\t1700000200\t10\t${brain}/${cCur}/fig.png\n`, stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    nextCommand: () => {
+      if (cmdQueue.length) return Promise.resolve(cmdQueue.shift());
+      return new Promise((resolve) => { cmdWaiter = resolve; });
+    },
+  }, store);
+  const tr = makeTrackers();
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...tr.ui }, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); }, write_to_clipboard() {} };
+  const inst = new main.default();
+  inst.init({}, cx);
+  try {
+    assert.equal(inst.panelMode.scope, "all", "scope defaults to all");
+
+    // Initial render triggers scan in "all" scope -> includes CWD + AGY
+    inst.render(cx);
+    assert.ok(tasks.length >= 2, "init command loop and render refresh spawned");
+    await tasks[1];
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+    assert.equal(inst.panelMode.items.length, 2, "All mode shows both AGY and CWD images");
+
+    tr.reset();
+    inst.render(cx);
+    const toggleBtn = tr.findById("lp-scope-toggle");
+    assert.ok(toggleBtn?.some(([m, v]) => m === "child" && v === "All"), "All pill displayed");
+    const clickToggle = toggleBtn.find(([m]) => m === "on_click")[1];
+    clickToggle({}, cx);
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+
+    assert.equal(inst.panelMode.scope, "current");
+    assert.equal(savedScope, "current");
+    assert.equal(inst.panelMode.items.length, 1, "Current mode filters out shared /proj CWD image");
+    assert.equal(inst.panelMode.items[0].pathOrUrl, `${brain}/${cCur}/fig.png`);
+
+    tr.reset();
+    inst.render(cx);
+    const activeBtn = tr.findById("lp-scope-toggle");
+    assert.ok(activeBtn?.some(([m, v]) => m === "child" && v === "t1q"), "Current pill shows focused terminal id");
+    assert.ok(tr.calls.some(([m, v]) => m === "image" && v === "icons/antigravity.svg"), "Current pill renders active terminal icon");
+
+    // Empty state in current mode shows dedicated message + Show all button
+    inst.panelMode.items = [];
+    inst.panelMode.loading = false;
+    tr.reset();
+    inst.render(cx);
+    assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "No images in this conversation"));
+    const showAllBtn = tr.findById("lp-scope-show-all");
+    assert.ok(showAllBtn, "Show all recovery button rendered in empty current mode");
+    showAllBtn.find(([m]) => m === "on_click")[1]({}, cx);
+    assert.equal(inst.panelMode.scope, "all");
+
+    // nextCommand toggles back to current, then closes loop cleanly
+    assert.ok(cmdWaiter, "nextCommand loop waiting for command");
+    const deliver = cmdWaiter;
+    cmdWaiter = null;
+    deliver("scope_current");
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+    assert.equal(inst.panelMode.scope, "current");
+  } finally {
+    await inst.close();
+    if (cmdWaiter) {
+      const w = cmdWaiter;
+      cmdWaiter = null;
+      w(null);
+    }
+    if (tasks[0]) await tasks[0];
+  }
+});
+
+test("main.js PanelMode: list rows render native App icons + terminal ID badges with accent highlight on current terminal", async () => {
+  const cActive = "81273295-19be-47a4-bc09-bada762b2a78";
+  const agyProg = { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false };
+  const codexProg = { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false };
+  const shellProg = { key: "shell", name: "zsh", icon: "icons/shell.svg", tint: true };
+  const herdr = herdrMock({
+    checking: () => true,
+    props: () => ({}),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+    focused: () => ({ space: "s1", terminal: "t1q", cwd: "/proj" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    terminals: () => [
+      { address: "t1q", state: "live", foreground: { argv: ["agy", "--conversation", cActive] }, labels: { where: "Coding / Herdr-Plugins" }, program: agyProg },
+      { address: "t11", state: "live", program: codexProg },
+      { address: "t2", state: "live", program: shellProg },
+    ],
+  });
+  const tr = makeTrackers();
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock().fs, ...tr.ui }, { fresh: true })).namespace;
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn() {}, write_to_clipboard() {} };
+  const inst = new main.default();
+  inst.init({}, cx);
+  inst.panelMode.items = [
+    { kind: "file", pathOrUrl: `/root/.gemini/antigravity-cli/brain/${cActive}/a.png`, source: "agy", terminal: "t1q", convId: cActive, program: agyProg, mtimeSec: 500, bytes: 10 },
+    { kind: "file", pathOrUrl: "/tmp/b.png", source: "terminal", terminal: "t11", program: codexProg, mtimeSec: 400, bytes: 10 },
+    { kind: "file", pathOrUrl: "/tmp/s.png", source: "terminal", terminal: "t2", program: shellProg, mtimeSec: 350, bytes: 10 },
+    { kind: "file", pathOrUrl: "/proj/c.png", source: "cwd", mtimeSec: 300, bytes: 10 },
+    { kind: "file", pathOrUrl: "/root/.gemini/antigravity-cli/brain/closed-conv-1234/d.png", source: "agy", mtimeSec: 200, bytes: 10 },
+    { kind: "url", pathOrUrl: "https://example.com/e.png", source: "hist", mtimeSec: 100, bytes: 10 },
+  ];
+  inst.panelMode.selected = 0;
+  inst.render(cx);
+
+  assert.ok(tr.calls.some(([m, v]) => m === "image" && v === "icons/antigravity.svg"), "renders Antigravity native icon");
+  assert.ok(tr.calls.some(([m, v]) => m === "image" && v === "icons/codex.svg"), "renders Codex native icon");
+  assert.ok(tr.calls.some(([m, v]) => m === "svg" && v === "icons/shell.svg"), "renders tinted Shell svg");
+  assert.ok(tr.calls.some(([m, v]) => m === "svg" && v === "mods/loupe/icons/folder.svg"), "renders folder.svg for CWD");
+  assert.ok(tr.calls.some(([m, v]) => m === "svg" && v === "mods/loupe/icons/globe.svg"), "renders globe.svg for URL");
+
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "t1q"), "shows focused terminal id t1q");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "t11"), "shows other terminal id t11");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "t2"), "shows shell terminal id t2");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "CWD"), "shows CWD fallback label");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "AGY"), "shows AGY fallback label for closed conversation");
+
+  const row0Calls = tr.findById("lp-row-0");
+  const row0Tip = row0Calls.find(([m]) => m === "tooltip")?.[1] || "";
+  assert.ok(row0Tip.includes("App: Antigravity"), "tooltip includes app name");
+  assert.ok(row0Tip.includes("Terminal: t1q (Coding / Herdr-Plugins)"), "tooltip includes terminal id & space context");
+});
+
+test("main.js PanelMode: explicit refresh and scope commands work when window is locked while background polling pauses and hidden panel stays gated", async () => {
+  const { store, fs } = fsMock();
+  store.set("/proj", true);
+  store.set("/proj/pic.png", PNG);
+  const exec = execWithPng(store, PNG, {
+    custom: async (cmd, args) => {
+      if (cmd === "find" && args[0] === "/proj") return { code: 0, stdout: "1700000100\t1700000100\t26\t/proj/pic.png\n", stderr: "" };
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  });
+  let winVisible = false;
+  let panelHidden = false;
+  let hcCount = 0;
+  let cmdWaiter = null;
+  const herdr = herdrMock({
+    props: () => ({}),
+    window: () => ({ visible: winVisible, platform: "linux" }),
+    layout: () => ({ id: "loupe", type: "block", hidden: panelHidden, content: { mod: "loupe" } }),
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "/proj" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    hc: async () => { hcCount++; return { code: 0, stdout: "", stderr: "" }; },
+    exec,
+    nextCommand: () => new Promise((resolve) => { cmdWaiter = resolve; }),
+  }, store);
+  const tr = makeTrackers();
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...tr.ui }, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); }, write_to_clipboard() {} };
+  const inst = new main.default();
+  inst.init({}, cx);
+  try {
+    // 1) Header title is "Loupe" (never "Loupe · Recent"), and passive syncOnRender pauses when window.visible=false.
+    inst.render(cx);
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "Loupe"), "short Loupe header prevents truncation");
+    assert.ok(!tr.calls.some(([m, v]) => m === "child" && v === "Loupe · Recent"), "legacy long header removed");
+    assert.equal(hcCount, 0, "passive syncOnRender stays paused while window is occluded/locked");
+    assert.equal(inst.panelMode.items.length, 0);
+
+    // 2) Explicit Refresh button click scans and loads preview even while window.visible=false.
+    const refreshBtn = tr.findById("lp-panel-refresh");
+    refreshBtn.find(([m]) => m === "on_click")[1]({}, cx);
+    for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(hcCount >= 1, "explicit lp-panel-refresh runs while window.visible=false");
+    assert.equal(inst.panelMode.items.length, 1);
+    assert.equal(inst.panelMode.preview?.width, 3, "preview also loads on forced refresh");
+
+    // 3) CLI nextCommand("refresh") and nextCommand("scope_all") also scan while window.visible=false.
+    const prevHc = hcCount;
+    assert.ok(cmdWaiter, "nextCommand loop waiting");
+    const send1 = cmdWaiter; cmdWaiter = null;
+    send1("refresh");
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(hcCount > prevHc, "nextCommand refresh scans while window.visible=false");
+
+    const prevHc2 = hcCount;
+    assert.ok(cmdWaiter, "nextCommand loop waiting for scope_all");
+    const send2 = cmdWaiter; cmdWaiter = null;
+    send2("scope_all");
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(hcCount > prevHc2, "nextCommand scope_all scans even when already in 'all'");
+
+    // 4) Layout node hidden=true blocks even forced refreshes.
+    panelHidden = true;
+    winVisible = true;
+    const prevHc3 = hcCount;
+    inst.panelMode.refresh(cx, { force: true });
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+    assert.equal(hcCount, prevHc3, "hidden layout node blocks even forced refresh");
+  } finally {
+    await inst.close();
+    if (cmdWaiter) { const w = cmdWaiter; cmdWaiter = null; w(null); }
+    if (tasks[0]) await tasks[0];
   }
 });

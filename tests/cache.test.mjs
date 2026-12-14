@@ -1641,4 +1641,31 @@ test("fast cache-hit path skips full-file read and throttles index.json writes w
   assert.equal(indexWrites, 2, "past 60s updates lastAccessedAt in index.json");
 });
 
+test("persist and sanitize program metadata in index.json; reject unsafe icon paths", async () => {
+  const { cacheImageSource } = await loadCache();
+  const { fs, store } = memFs({ "/tmp/prog1.png": PNG, "/tmp/prog2.png": PNG });
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1700000100\t${PNG.length}\t1700000050\n`, stderr: "" };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+
+  const validProg = { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false };
+  const r1 = await cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/prog1.png", machine: null, terminal: "t11", program: validProg },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(r1.program)), validProg);
+  const idx = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
+  assert.deepEqual(idx.entries[0].program, validProg);
+
+  const evilProg = { key: "evil", name: "Evil", icon: "../../etc/passwd.svg", tint: true };
+  const r2 = await cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/prog2.png", machine: null, terminal: "t12", program: evilProg },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(r2.program.icon, null, "traversal icon path rejected");
+  assert.equal(r2.program.key, "evil");
+});
+
 

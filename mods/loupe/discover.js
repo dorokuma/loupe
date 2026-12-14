@@ -12,6 +12,94 @@
 import { cacheDirOf, isGeneratedCacheName } from "./cache.js";
 
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg)$/i;
+const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+
+export function extractAgyConversationId(pathOrUrl) {
+  const m = String(pathOrUrl || "").match(/(?:\/|\\)(?:antigravity-cli|agy-cli)(?:\/|\\)brain(?:\/|\\)([A-Za-z0-9_-]{8,})(?:\/|\\)/i);
+  return m ? m[1] : null;
+}
+
+/**
+ * Extract conversation / session IDs from a Herdr terminal metadata object
+ * (`terminals()` / `hc ls --json`).
+ */
+export function extractTerminalConversationIds(term) {
+  if (!term || typeof term !== "object") return [];
+  const ids = [];
+  const add = (val) => {
+    if (typeof val !== "string") return;
+    const s = val.trim();
+    if (s.length >= 8 && !s.startsWith("-") && !ids.includes(s)) ids.push(s);
+  };
+  const scanText = (txt) => {
+    if (typeof txt !== "string" || !txt) return;
+    const agy = extractAgyConversationId(txt);
+    if (agy) add(agy);
+    const ms = txt.match(UUID_RE);
+    if (ms) for (const m of ms) add(m);
+  };
+  const scanArgv = (argv) => {
+    if (!Array.isArray(argv)) return;
+    for (let i = 0; i < argv.length; i++) {
+      const a = String(argv[i] ?? "");
+      if (!a) continue;
+      scanText(a);
+      const eq = a.match(/^--?(?:conversation|resume|session(?:-id)?)=([^=\s]+)$/i);
+      if (eq) { add(eq[1]); continue; }
+      if (/^(?:--?(?:conversation|resume|session(?:-id)?)|-c|resume)$/i.test(a) && i + 1 < argv.length) {
+        add(String(argv[i + 1] ?? ""));
+      }
+    }
+  };
+
+  if (term.labels && typeof term.labels === "object") {
+    const ar = term.labels["agent-resume"];
+    if (typeof ar === "string" && ar.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(ar);
+        if (parsed && typeof parsed === "object") {
+          add(parsed.session);
+          if (parsed.transcript) scanText(String(parsed.transcript));
+        }
+      } catch (_) {}
+    }
+    for (const v of Object.values(term.labels)) {
+      if (typeof v !== "string") continue;
+      scanText(v);
+      const alma = v.match(/(?:^|:)id:([A-Za-z0-9._-]{8,})/);
+      if (alma) add(alma[1]);
+    }
+  }
+  scanArgv(term.foreground?.argv);
+  scanArgv(term.argv);
+  if (typeof term.title === "string") scanText(term.title);
+  if (term.report != null) scanText(typeof term.report === "string" ? term.report : JSON.stringify(term.report));
+  return ids;
+}
+
+/**
+ * Map between conversation/session IDs and terminal addresses from `terminals()`.
+ * Prefers `state === "live"` entries if multiple share the same conversation ID.
+ */
+export function buildTerminalConvMap(liveTerms) {
+  const convToTerminal = new Map();
+  const terminalToConvs = new Map();
+  if (!Array.isArray(liveTerms)) return { convToTerminal, terminalToConvs };
+  const ordered = [...liveTerms].sort((a, b) => ((b?.state === "live" ? 1 : 0) - (a?.state === "live" ? 1 : 0)));
+  for (const term of ordered) {
+    const addr = term?.address;
+    if (typeof addr !== "string" || !addr) continue;
+    const convIds = extractTerminalConversationIds(term);
+    if (convIds.length === 0) continue;
+    let set = terminalToConvs.get(addr);
+    if (!set) { set = new Set(); terminalToConvs.set(addr, set); }
+    for (const cid of convIds) {
+      set.add(cid);
+      if (!convToTerminal.has(cid)) convToTerminal.set(cid, addr);
+    }
+  }
+  return { convToTerminal, terminalToConvs };
+}
 
 /** Windows temp-dir sentinel; expanded by the PowerShell host via $env:TEMP. */
 export const TEMP_PLACEHOLDER = "$env:TEMP";
@@ -559,11 +647,21 @@ async function scanDirsWindows(exec, dirs, { maxDepth, days, homeDir, appHomeDir
  * platform: "linux" (default) | "macos" | "windows" — only affects LOCAL scans.
  */
 export async function discoverRecentImages({
-  exec, hc, fs = null, homeDir = "", appHomeDir = "", focusCtx = {}, platform = "linux", termFirstSeen = null,
+  exec, hc, fs = null, homeDir = "", appHomeDir = "", focusCtx = {}, platform = "linux", termFirstSeen = null, scope = "all", liveTerminals = null,
 } = {}) {
   const out = [];
   const seen = new Set();
   const byKey = new Map();
+  const currentOnly = scope === "current";
+  const { convToTerminal, terminalToConvs } = buildTerminalConvMap(liveTerminals);
+  const focusTerm = focusCtx.terminal || null;
+  const focusConvSet = focusTerm ? (terminalToConvs.get(focusTerm) || new Set()) : new Set();
+  const termByAddr = new Map();
+  if (Array.isArray(liveTerminals)) {
+    for (const t of liveTerminals) {
+      if (t?.address) termByAddr.set(t.address, t);
+    }
+  }
   const machine = focusCtx.machine ?? null;
   const isWindows = machine === null && platform === "windows";
   const foldPath = (p) => (/^[A-Za-z]:[\\/]/.test(p) ? p.replace(/\\/g, "/") : normalizePath(p));
@@ -587,6 +685,8 @@ export async function discoverRecentImages({
         }
         if (!existing.terminal && entry.terminal) existing.terminal = entry.terminal;
         if (!existing.raw && entry.raw) existing.raw = entry.raw;
+        if (!existing.convId && entry.convId) existing.convId = entry.convId;
+        if (!existing.program && entry.program) existing.program = entry.program;
         // Never overwrite real filesystem timestamps/size with synthetic TERM fallbacks.
         if (entry.hasRealStat && !existing.hasRealStat) {
           existing.hasRealStat = true;
@@ -635,6 +735,7 @@ export async function discoverRecentImages({
       const refs = extractTerminalImageRefs(res.stdout, {
         cwd: focusCtx.cwd, homeDir: refsHome ?? "", appHomeDir,
       });
+      const focusProg = termByAddr.get(focusCtx.terminal)?.program || null;
       const fileRefs = refs.filter((r) => r && r.kind !== "url" && r.pathOrUrl);
       let existingSet = null;
       let statMap = null;
@@ -669,6 +770,7 @@ export async function discoverRecentImages({
       for (const ref of refs) {
         if (ref.kind !== "url" && existingSet && !existingSet.has(ref.pathOrUrl)) continue;
         const st = ref.kind !== "url" ? lookupStat(ref.pathOrUrl) : null;
+        const convId = ref.kind !== "url" ? extractAgyConversationId(ref.pathOrUrl) : null;
         if (st && st.mtimeSec > 0) {
           items.push({
             ...ref,
@@ -676,6 +778,8 @@ export async function discoverRecentImages({
             source: "terminal",
             terminal: focusCtx.terminal || null,
             raw: ref.raw || null,
+            convId,
+            program: focusProg,
             createdAtSec: st.createdAtSec || st.mtimeSec,
             mtimeSec: st.mtimeSec,
             bytes: st.bytes || 0,
@@ -695,6 +799,8 @@ export async function discoverRecentImages({
           source: "terminal",
           terminal: focusCtx.terminal || null,
           raw: ref.raw || null,
+          convId,
+          program: focusProg,
           createdAtSec: ts,
           mtimeSec: ts,
           bytes: 0,
@@ -705,7 +811,7 @@ export async function discoverRecentImages({
     return items;
   };
 
-  // Source 2: local Antigravity brain dirs (skipped cleanly when absent via fs.exists).
+  // Source 2: local Antigravity brain dirs (targeted to active convId when scope==="current").
   const discoverAgy = async () => {
     const home = homeDir || "";
     const brains = isWindows
@@ -718,12 +824,51 @@ export async function discoverRecentImages({
           `${home}/.agy-pro-home/.gemini/antigravity-cli/brain`,
           `${home}/.agy-pro-jp-home/.gemini/antigravity-cli/brain`,
         ].filter((p) => p.length > 6);
+    if (currentOnly) {
+      if (!focusTerm || focusConvSet.size === 0) return [];
+      const sep = isWindows ? "\\" : "/";
+      const convDirs = [];
+      for (const b of brains) {
+        for (const cid of focusConvSet) {
+          convDirs.push(`${b}${sep}${cid}`);
+        }
+      }
+      const localDirs = await scanDirs(exec, convDirs, { maxDepth: 2, days: 30, fs, homeDir, appHomeDir, platform });
+      const focusProg = termByAddr.get(focusTerm)?.program || null;
+      return localDirs.map((e) => ({
+        ...e,
+        kind: "file",
+        pathOrUrl: e.path,
+        machine: null,
+        source: "agy",
+        terminal: focusTerm,
+        convId: extractAgyConversationId(e.path),
+        program: focusProg,
+        hasRealStat: true,
+      }));
+    }
     const localDirs = await scanDirs(exec, brains, { maxDepth: 3, days: 14, fs, homeDir, appHomeDir, platform });
-    return localDirs.map((e) => ({ ...e, kind: "file", pathOrUrl: e.path, machine: null, source: "agy", hasRealStat: true }));
+    return localDirs.map((e) => {
+      const convId = extractAgyConversationId(e.path);
+      const tid = convId ? (convToTerminal.get(convId) || null) : null;
+      const prog = tid ? (termByAddr.get(tid)?.program || null) : null;
+      return {
+        ...e,
+        kind: "file",
+        pathOrUrl: e.path,
+        machine: null,
+        source: "agy",
+        terminal: tid,
+        convId,
+        program: prog,
+        hasRealStat: true,
+      };
+    });
   };
 
-  // Source 3: focused workspace (cwd, last 7 days).
+  // Source 3: focused workspace (cwd, last 7 days; skipped in current-conversation scope).
   const discoverCwd = async () => {
+    if (currentOnly) return [];
     const cwd = focusCtx.cwd
       ? (/^[A-Za-z]:[\\/]/.test(focusCtx.cwd) ? focusCtx.cwd.replace(/\\/g, "/") : normalizePath(focusCtx.cwd))
       : null;
@@ -740,6 +885,7 @@ export async function discoverRecentImages({
   // Source 4: Loupe viewing history from data/loupe/index.json.
   const discoverHist = async () => {
     const items = [];
+    if (currentOnly && !focusTerm) return items;
     if (!fs || typeof fs.readFile !== "function" || !appHomeDir) return items;
     try {
       const cacheDir = cacheDirOf(appHomeDir);
@@ -760,6 +906,11 @@ export async function discoverRecentImages({
         if (!isGeneratedCacheName(e.cacheFile)) continue;
         const isUrl = /^https?:\/\//i.test(e.original);
         if (!isUrl && isExcludedAgentImage(e.original, { homeDir, appHomeDir })) continue;
+        const convId = !isUrl ? extractAgyConversationId(e.original) : null;
+        const itemTerm = (typeof e.terminal === "string" && e.terminal)
+          ? e.terminal
+          : (convId ? (convToTerminal.get(convId) || null) : null);
+        if (currentOnly && !(itemTerm === focusTerm || (convId && focusConvSet.has(convId)))) continue;
         const hasCache = cacheNames ? cacheNames.has(e.cacheFile) : await probeExists(`${cacheDir}/${e.cacheFile}`);
         const rescue = !hasCache && !isUrl && !e.machine ? await probeExists(e.original) : false;
         if (!hasCache && !rescue) continue;
@@ -771,6 +922,15 @@ export async function discoverRecentImages({
           (firstCachedAt > 0 ? Math.floor(firstCachedAt / 1000) : 0) ||
           (lastAccessedAt > 0 ? Math.floor(lastAccessedAt / 1000) : 0);
         const createdAtSec = rawCreated || mtimeSec;
+        const storedProg = e.program && typeof e.program === "object"
+          ? {
+              key: typeof e.program.key === "string" ? e.program.key : "",
+              name: typeof e.program.name === "string" ? e.program.name : "",
+              icon: typeof e.program.icon === "string" ? e.program.icon : null,
+              tint: e.program.tint === true,
+            }
+          : null;
+        const liveProg = itemTerm ? (termByAddr.get(itemTerm)?.program || null) : null;
         const item = {
           kind: isUrl ? "url" : "file",
           pathOrUrl: e.original,
@@ -784,7 +944,9 @@ export async function discoverRecentImages({
           width: Number(e.width) || 0,
           height: Number(e.height) || 0,
           format: typeof e.format === "string" ? e.format : "",
-          terminal: typeof e.terminal === "string" && e.terminal ? e.terminal : null,
+          terminal: itemTerm,
+          convId,
+          program: liveProg || (storedProg && (storedProg.icon || storedProg.key) ? storedProg : null),
           raw: typeof e.raw === "string" && e.raw ? e.raw : null,
           hasRealStat: rawMtime > 0 || rawCreated > 0,
         };
