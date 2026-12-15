@@ -1064,3 +1064,130 @@ test("discoverRecentImages: attributes CWD files when cwd uniquely belongs to on
   }));
   assert.equal(curItems.length, 0);
 });
+
+test("extractTerminalConversationIds blocks shell/codex -c and ../ traversal in discoverAgy", async () => {
+  for (const argv of [
+    ["sh", "-c", "../../secret"],
+    ["/bin/bash", "-c", "abcdefgh1234"],
+    ["-zsh", "-c", "session_12345"],
+    ["codex", "-c", "model_reasoning=high"],
+    ["python3", "-c", "import_something"],
+    ["agy", "--conversation", "../../secret"],
+    ["agy", "--resume=../escape1234"],
+  ]) {
+    assert.deepEqual(plain(extractTerminalConversationIds({ address: "t1", foreground: { argv } })), [], `rejected ${argv.join(" ")}`);
+  }
+  assert.deepEqual(
+    plain(extractTerminalConversationIds({ address: "t2", foreground: { argv: ["agy", "-c", "conv-12345678"] } })),
+    ["conv-12345678"],
+  );
+
+  const scannedDirs = [];
+  const items = await discoverRecentImages({
+    exec: async (cmd, args) => { if (cmd === "find") scannedDirs.push(args[0]); return { code: 0, stdout: "", stderr: "" }; },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    fs: { async exists() { return true; }, async readFile() { throw new Error("ENOENT"); } },
+    homeDir: "/root", appHomeDir: "/root/.config/herdr-app",
+    focusCtx: { terminal: "t-sh", machine: null, cwd: "/proj" },
+    scope: "current",
+    liveTerminals: [{ address: "t-sh", state: "live", foreground: { argv: ["sh", "-c", "../../etc"] } }],
+  });
+  assert.equal(items.length, 0);
+  assert.deepEqual(scannedDirs, [], "sh -c argument never triggers AGY brain directory scan");
+});
+
+test("discoverRecentImages: in-place overwrite never grafts stale v1 HIST metadata, deduplicates HIST newest-first, sanitizes dirty icons, and preserves real HIST owner over weak CWD guess", async () => {
+  const app = "/root/.config/herdr-app";
+  const cacheDir = `${app}/data/loupe`;
+  const v1Cache = "111111111111-plot.png";
+  const v2Cache = "222222222222-plot.png";
+  const ownedCache = "333333333333-owned.png";
+  const entries = [
+    // Chronological order in index.json: 10-day-old v1 first, today's v2 second
+    {
+      cacheFile: v1Cache, original: "/proj/plot.png", machine: null,
+      mtimeSec: 1690000000, createdAtSec: 1690000000, bytes: 26, width: 3, height: 5, format: "png",
+      lastAccessedAt: 1690000000000, terminal: "t1",
+      program: { key: "codex", name: "Codex", icon: "../../evil.png" },
+    },
+    {
+      cacheFile: v2Cache, original: "/proj/plot.png", machine: null,
+      mtimeSec: 1700009000, createdAtSec: 1700009000, bytes: 512, width: 64, height: 48, format: "png",
+      lastAccessedAt: 1700009000000, terminal: "t1",
+      program: { key: "codex", name: "Codex", icon: "../../evil.png" },
+    },
+    // Previously created by closed t-orig (Antigravity), now sitting in a unique CWD opened by t-zsh
+    {
+      cacheFile: ownedCache, original: "/proj/owned.png", machine: null,
+      mtimeSec: 1700001000, createdAtSec: 1700001000, bytes: 26, width: 3, height: 5, format: "png",
+      lastAccessedAt: 1700001000000, terminal: "t-orig",
+      program: { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
+    },
+  ];
+  // Disk now holds an even newer v3 of /proj/plot.png (mtime 1700019000, bytes 1024, not cached yet)
+  const fsStub = {
+    async exists(p) { return p === "/proj" || p === "/proj/plot.png" || p === "/proj/owned.png" || p.startsWith(cacheDir + "/"); },
+    async readdir() { return [v1Cache, v2Cache, ownedCache]; },
+    async readFile() { return JSON.stringify({ entries }); },
+  };
+  const liveTerminals = [
+    { address: "t-zsh", state: "live", cwd: "/proj", program: { key: "shell", name: "zsh", icon: "icons/shell.svg", tint: true } },
+  ];
+  const allItems = plain(await discoverRecentImages({
+    exec: async (cmd, args) => {
+      if (cmd === "find" && args[0] === "/proj") {
+        return {
+          code: 0,
+          stdout: "1700019000\t1700019000\t1024\t/proj/plot.png\n1700001000\t1700001000\t26\t/proj/owned.png\n",
+          stderr: "",
+        };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    fs: fsStub, homeDir: "/root", appHomeDir: app,
+    focusCtx: { terminal: "t-zsh", machine: null, cwd: "/proj" },
+    scope: "all", liveTerminals,
+  }));
+
+  const plotAll = allItems.find((x) => x.pathOrUrl === "/proj/plot.png");
+  assert.equal(plotAll.mtimeSec, 1700019000, "All mode uses live v3 mtime, never 10-day-old HIST");
+  assert.equal(plotAll.bytes, 1024);
+  assert.equal(plotAll.cacheFile, undefined, "stale v1/v2 cacheFile is NOT grafted onto overwritten v3 file");
+  assert.equal(plotAll.width, undefined, "stale v1/v2 dimensions are NOT grafted onto overwritten v3 file");
+
+  const ownedAll = allItems.find((x) => x.pathOrUrl === "/proj/owned.png");
+  assert.equal(ownedAll.terminal, "t-orig", "persisted HIST creator beats weak unique-CWD guess");
+  assert.equal(ownedAll.program.key, "antigravity");
+  assert.equal(ownedAll.weakOwner, false);
+  assert.equal(ownedAll.cacheFile, ownedCache, "unchanged mtime+bytes still inherits valid cacheFile");
+
+  // Current scope on t1 (no TERM/CWD): HIST picks newest v2 (never 10-day-old v1) and scrubs dirty icon to null
+  const curItems = plain(await discoverRecentImages({
+    exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    fs: fsStub, homeDir: "/root", appHomeDir: app,
+    focusCtx: { terminal: "t1", machine: null, cwd: "/proj" },
+    scope: "current", liveTerminals,
+  }));
+  assert.equal(curItems.length, 1);
+  assert.equal(curItems[0].mtimeSec, 1700009000);
+  assert.equal(curItems[0].cacheFile, v2Cache);
+  assert.equal(curItems[0].width, 64);
+  assert.equal(curItems[0].program.icon, null, "dirty ../../evil.png icon scrubbed in discoverHist");
+});
+
+test("batchStatFiles chunks >64 paths, drops newline-injected paths, and Windows drive case folds cleanly", async () => {
+  const batches = [];
+  const many = Array.from({ length: 70 }, (_, i) => `/tmp/f${i}.png`).concat(["/tmp/bad\n1\t2\t3\t/tmp/fake.png"]);
+  const map = await batchStatFiles(async (_cmd, args) => {
+    const slice = args.slice(3);
+    batches.push(slice);
+    return { code: 0, stdout: slice.map((p) => `100\t200\t10\t${p}`).join("\n") + "\nunrequested_line\n", stderr: "" };
+  }, many);
+  assert.equal(batches.length, 2, "70 valid paths split into 64 + 6 chunks");
+  assert.equal(batches[0].length, 64);
+  assert.equal(batches[1].length, 6, "newline-injected path filtered out before exec");
+  assert.equal(map.size, 70, "unrequested tabless stdout noise ignored");
+});
+

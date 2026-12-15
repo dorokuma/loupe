@@ -31,7 +31,7 @@ const GENERATED_TMP_RE = /^\.tmp-loupe-(\d{13,})-[0-9a-f]{12}$/;
 export const ALLOWED_EXT = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg"]);
 
 export function cacheDirOf(appHomeDir) {
-  return `${String(appHomeDir).replace(/\/+$/, "")}/data/loupe`;
+  return `${String(appHomeDir).replace(/[\\/]+$/, "")}/data/loupe`;
 }
 export function indexPathOf(appHomeDir) {
   return `${cacheDirOf(appHomeDir)}/index.json`;
@@ -162,12 +162,21 @@ function sameBytes(a, b) {
 function errText(e) {
   return e && e.message ? String(e.message) : String(e);
 }
-function sanitizeProgram(p) {
+export function sanitizeProgram(p) {
   if (!p || typeof p !== "object") return null;
-  const key = typeof p.key === "string" ? p.key.slice(0, 64) : "";
-  const name = typeof p.name === "string" ? p.name.slice(0, 64) : "";
+  const key = typeof p.key === "string" ? p.key.trim().slice(0, 64) : "";
+  const name = typeof p.name === "string" ? p.name.trim().slice(0, 64) : "";
   const rawIcon = typeof p.icon === "string" ? p.icon.trim() : "";
-  const icon = rawIcon && !rawIcon.includes("..") && !rawIcon.startsWith("/") && /^[A-Za-z0-9._/-]+\.svg$/i.test(rawIcon)
+  const icon = (
+    rawIcon.length > 0 &&
+    rawIcon.length <= 128 &&
+    !rawIcon.includes("..") &&
+    !rawIcon.includes("//") &&
+    !rawIcon.includes("\\") &&
+    !rawIcon.startsWith("/") &&
+    !rawIcon.startsWith(".") &&
+    /^[A-Za-z0-9._/-]+\.svg$/i.test(rawIcon)
+  )
     ? rawIcon
     : null;
   if (!key && !icon) return null;
@@ -229,7 +238,7 @@ const QUEUES = new Map(); // appHomeDir -> { tail: Promise }
  * tail is always reset.
  */
 function serialTx(deps, tx, deadlineMs) {
-  const key = String(deps.appHomeDir);
+  const key = String(deps.appHomeDir).replace(/[\\/]+$/, "");
   const fs = deps.fs;
   let q = QUEUES.get(key);
   if (!q) { q = { tail: Promise.resolve(null) }; QUEUES.set(key, q); }
@@ -484,18 +493,29 @@ async function commitIndex(deps, staged, target, deadlineMs) {
     rec.mtimeSec = fileMtime;
     rec.firstCachedAt = firstCachedAt;
     rec.lastAccessedAt = nowMs;
-    const termId = target.terminal || existingEntry?.terminal || null;
+    const weakAttr = target.weakAttribution === true;
+    const termId = weakAttr
+      ? (existingEntry?.terminal || target.terminal || null)
+      : (target.terminal || existingEntry?.terminal || null);
     if (termId) rec.terminal = termId;
-    const rawStr = target.raw || existingEntry?.raw || null;
+    const rawStr = weakAttr
+      ? (existingEntry?.raw || target.raw || null)
+      : (target.raw || existingEntry?.raw || null);
     if (rawStr) rec.raw = rawStr;
-    const prog = sanitizeProgram(target.program) || sanitizeProgram(existingEntry?.program);
+    const prog = weakAttr
+      ? (sanitizeProgram(existingEntry?.program) || sanitizeProgram(target.program))
+      : (sanitizeProgram(target.program) || sanitizeProgram(existingEntry?.program));
     if (prog) rec.program = prog;
     // Preview copies stay indexed for LRU/cleanup, but never downgrade an
     // existing viewing-history entry. Resolve this against the queued snapshot
     // so an active open promotes the key even when previews commit alongside it.
     rec.previewOnly = target.previewOnly === true && (i < 0 || index.entries[i].previewOnly === true);
-    if (i >= 0) Object.assign(index.entries[i], rec);
-    else index.entries.push(rec);
+    if (i >= 0) {
+      Object.assign(index.entries[i], rec);
+      if (!prog && "program" in index.entries[i]) delete index.entries[i].program;
+    } else {
+      index.entries.push(rec);
+    }
     let expected = index.rawText;
     try {
       // The first save's expected is the exact bytes we read; its return is
@@ -563,13 +583,33 @@ function statLine(stdout) {
 
 // Probe: file exists/readable, non-empty, within the limit; mtime, size, and birth time out.
 // `stat -c %Y` (GNU) with a BSD/macOS `stat -f %m` fallback covers both worlds.
+// When `$3` (cacheDir) exists, also emit `#cached` followed by `<name>\t<bytes>`
+// for matching `*$4` files so fast-hit verifies on-disk length with zero fs.readFile.
 const STAT_SCRIPT =
   'src=$1; [ -f "$src" ] && [ -r "$src" ] || exit 2; ' +
   'sz=$(wc -c < "$src" | tr -d " "); [ "$sz" -gt 0 ] || exit 3; [ "$sz" -le "$2" ] || exit 4; ' +
   'mt=$(date -r "$src" +%s 2>/dev/null || stat -c %Y "$src" 2>/dev/null || stat -f %m "$src" 2>/dev/null || echo 0); ' +
   'bt=$(stat -c %W "$src" 2>/dev/null || stat -f %B "$src" 2>/dev/null || echo 0); ' +
   'case "$bt" in ""|0|*[!0-9]*) bt=$mt ;; esac; ' +
-  'printf "%s\\t%s\\t%s\\n" "$mt" "$sz" "$bt"';
+  'printf "%s\\t%s\\t%s\\n" "$mt" "$sz" "$bt"; ' +
+  'if [ -n "$3" ] && [ -d "$3" ]; then printf "#cached\\n"; ' +
+  'for cf in "$3"/*"$4"; do if [ -f "$cf" ]; then printf "%s\\t%s\\n" "${cf##*/}" "$(wc -c < "$cf" | tr -d " ")"; fi; done; fi';
+
+function parseCachedSizes(stdout) {
+  const lines = String(stdout || "").split(/\r?\n/);
+  const marker = lines.indexOf("#cached");
+  if (marker < 0) return null;
+  const map = new Map();
+  for (let i = marker + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line) continue;
+    const tab = line.indexOf("\t");
+    if (tab <= 0) continue;
+    const sz = Number(line.slice(tab + 1).trim());
+    if (Number.isFinite(sz) && sz >= 0) map.set(line.slice(0, tab), sz);
+  }
+  return map;
+}
 
 // Bounded copy: never read more than MAX+1 bytes even if the source grows
 // after the stat probe. We check the staged length BEFORE loading it into RAM.
@@ -625,7 +665,8 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
   const { exec, fs } = deps;
   const src = target.pathOrUrl;
   if (platform === "windows") return stageLocalWindows(target, deps, cacheDir, deadlineMs);
-  const probe = await exec("sh", ["-c", STAT_SCRIPT, "loupe-stat", src, String(MAX_LOCAL_BYTES)],
+  const cacheSuffix = `-${sanitizeStem(src)}.${extOf(src)}`;
+  const probe = await exec("sh", ["-c", STAT_SCRIPT, "loupe-stat", src, String(MAX_LOCAL_BYTES), cacheDir, cacheSuffix],
     { timeout: timeoutFor(deadlineMs, 15000) });
   if (probe.code !== 0) {
     if (probe.code === 4) throw new Error("local image exceeds 25 MiB limit");
@@ -635,17 +676,34 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
   if (!info) throw new Error("could not stat local image");
   const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
   const dest = `${cacheDir}/${cacheFile}`;
+  const cachedSizes = parseCachedSizes(probe.stdout);
   if (await fs.exists(dest)) {
-    const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
-    if (fast) return fast;
-    // A hit must be as LARGE as the source, not merely parseable: a PNG
-    // truncated to its 24-byte signature + IHDR still parses (width and height
-    // live there), so a header-only check returned a broken copy and recorded
-    // its short length. A size mismatch re-stages below and repairs it (#1).
-    try {
-      const hit = await validateImage(fs, dest);
-      if (hit && hit.bytes === info.size) return { cacheFile, info, meta: hit, tmp: null };
-    } catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
+    if (cachedSizes !== null) {
+      // Real POSIX sh reported actual on-disk cached byte lengths: only accept
+      // fast-hit or header validation when the cached file matches info.size.
+      // A 0B or 24B truncated cache copy falls straight through to re-copy below.
+      if (cachedSizes.get(cacheFile) === info.size) {
+        const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
+        if (fast) return fast;
+        try {
+          const hit = await validateImage(fs, dest);
+          if (hit && hit.bytes === info.size) return { cacheFile, info, meta: hit, tmp: null };
+        } catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
+      }
+    } else {
+      if (target.force !== true) {
+        const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
+        if (fast) return fast;
+      }
+      // A hit must be as LARGE as the source, not merely parseable: a PNG
+      // truncated to its 24-byte signature + IHDR still parses (width and height
+      // live there), so a header-only check returned a broken copy and recorded
+      // its short length. A size mismatch re-stages below and repairs it (#1).
+      try {
+        const hit = await validateImage(fs, dest);
+        if (hit && hit.bytes === info.size) return { cacheFile, info, meta: hit, tmp: null };
+      } catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
+    }
   }
   // Private temp allocated by the host kernel; no same-millisecond collision.
   const tmp = await allocTmp(exec, cacheDir, deadlineMs);
@@ -705,7 +763,7 @@ function buildWindowsStageCommand(srcB64, destB64, maxBytes) {
   ].join("\n");
 }
 
-function psQuote(s) {
+export function psQuote(s) {
   // Escape only: callers wrap the result in single quotes themselves.
   return String(s).replace(/'/g, "''");
 }
@@ -780,7 +838,7 @@ async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
 }
 
 /** Pure QuickJS base64 (needed by the Windows staging path too). */
-function utf8ToBase64(str) {
+export function utf8ToBase64(str) {
   const bytes = [];
   for (let i = 0; i < str.length; i++) {
     let cp = str.charCodeAt(i);
@@ -827,13 +885,16 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
     const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
     const dest = `${cacheDir}/${cacheFile}`;
     if (await fs.exists(dest)) {
-      const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
-      if (fast) return fast;
-      // Same FULL-size rule as the local hit: a truncated copy parses but is
-      // not the source, so the chunks must be re-read and the copy repaired (#1).
+      // Same FULL-size rule as the local hit: verify actual on-disk byte length
+      // first so a truncated 0B/24B copy is always re-read and repaired (#1),
+      // then reuse fastHit metadata throttling when the copy is complete.
       try {
         const m = await validateImage(fs, dest);
-        if (m && m.bytes === info.size) return { cacheFile, info, meta: m, tmp: null };
+        if (m && m.bytes === info.size) {
+          const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
+          if (fast) return fast;
+          return { cacheFile, info, meta: m, tmp: null };
+        }
       } catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
     }
     const total = new Uint8Array(info.size);
@@ -1009,20 +1070,30 @@ export function cacheImageSource(target, deps, deadlineMs = null) {
         return stageLocal(target, deps, cacheDir, deadline, platform);
       };
       let staged = await stage();
+      const weakAttr = target.weakAttribution === true;
+      const cleanTargetProg = sanitizeProgram(target.program);
       const needsCommitForFastHit = (hit) => {
         const idx = hit.indexed;
         if (!idx) return true;
         if (target.previewOnly !== true && idx.previewOnly === true) return true;
-        if (target.terminal && target.terminal !== idx.terminal) return true;
-        if (target.raw && target.raw !== idx.raw) return true;
-        if (sanitizeProgram(target.program) && !idx.program) return true;
+        const cleanIdxProg = sanitizeProgram(idx.program);
+        if (weakAttr) {
+          if (target.terminal && !idx.terminal) return true;
+          if (cleanTargetProg && !cleanIdxProg) return true;
+        } else {
+          if (target.terminal && target.terminal !== idx.terminal) return true;
+          if (cleanTargetProg && (!cleanIdxProg || (cleanTargetProg.icon && !cleanIdxProg.icon) || cleanTargetProg.key !== cleanIdxProg.key)) return true;
+        }
+        if (target.raw && (weakAttr ? !idx.raw : target.raw !== idx.raw)) return true;
         if (hit.info?.createdAtSec > 0 && !idx.createdAtSec) return true;
         if (Date.now() - (Number(idx.lastAccessedAt) || 0) >= ACCESS_TOUCH_INTERVAL_MS) return true;
         return false;
       };
       if (staged.fastHit && !needsCommitForFastHit(staged)) {
         if (await deps.fs.exists(`${cacheDir}/${staged.cacheFile}`)) {
+          if (budgetSpent(deadline)) throw new Error("image transfer budget exhausted");
           const idx = staged.indexed;
+          const cleanIdxProg = sanitizeProgram(idx.program);
           return {
             cacheFile: staged.cacheFile,
             relPath: `data/loupe/${staged.cacheFile}`,
@@ -1030,9 +1101,9 @@ export function cacheImageSource(target, deps, deadlineMs = null) {
             mtimeSec: staged.info?.mtimeSec || Number(idx.mtimeSec) || 0,
             firstCachedAt: Number(idx.firstCachedAt) || Number(idx.lastAccessedAt) || 0,
             lastAccessedAt: Number(idx.lastAccessedAt) || 0,
-            terminal: idx.terminal || target.terminal || null,
-            raw: idx.raw || target.raw || null,
-            program: sanitizeProgram(idx.program) || sanitizeProgram(target.program) || null,
+            terminal: weakAttr ? (idx.terminal || target.terminal || null) : (target.terminal || idx.terminal || null),
+            raw: weakAttr ? (idx.raw || target.raw || null) : (target.raw || idx.raw || null),
+            program: weakAttr ? (cleanIdxProg || cleanTargetProg || null) : (cleanTargetProg || cleanIdxProg || null),
             bytes: staged.meta.bytes || 0,
             ...staged.meta,
             displayPath: target.pathOrUrl,
@@ -1074,7 +1145,9 @@ export function cacheImageSource(target, deps, deadlineMs = null) {
         lastAccessedAt: record?.lastAccessedAt || Date.now(),
         terminal: record?.terminal || null,
         raw: record?.raw || null,
-        program: sanitizeProgram(record?.program) || sanitizeProgram(target.program) || null,
+        program: weakAttr
+          ? (sanitizeProgram(record?.program) || cleanTargetProg || null)
+          : (cleanTargetProg || sanitizeProgram(record?.program) || null),
         bytes: meta.bytes || 0,
         ...meta,
         displayPath: target.pathOrUrl,

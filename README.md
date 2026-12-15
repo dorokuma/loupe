@@ -17,10 +17,10 @@ English · [简体中文](README.zh-CN.md)
 </div>
 
 <div align="center">
-  <img src="assets/preview.png" width="100%" alt="Loupe preview: floating image viewer over a herdr-app terminal with the Recent gallery panel on the right" />
+  <img src="assets/preview.png" width="100%" alt="Loupe preview: floating image viewer over a herdr-app terminal with the Loupe recent gallery panel on the right" />
 </div>
 
-Loupe adds two things to Herdr: a floating GPUI window that previews any image link you click in a terminal, and a **Loupe · Recent** side gallery that collects recently generated images from your workspace. Originals stay read-only and untouched, and no Node.js runtime is required.
+Loupe adds two things to Herdr: a floating GPUI window that previews any image link you click in a terminal, and a **Loupe** side gallery that collects recently generated images from your terminals and workspace. Originals stay read-only and untouched, and no Node.js runtime is required.
 
 ## Quick Start
 
@@ -61,29 +61,30 @@ When a running Herdr window is currently using the Magpie layout, both install a
 Three ways to open an image:
 
 1. **Click a link in the terminal.** Click any image path or direct image URL printed in Herdr to open a floating preview window over your terminal.
-2. **Toggle the Recent gallery.** When your layout includes a `sidebar-footer` (such as Magpie), the installer places a gallery icon button beside the settings gear at the bottom of the sidebar. `Ctrl+Shift+I` is also bound if that key is free and no Loupe shortcut exists yet. Click the icon or press `Ctrl+Shift+I` to show or hide the right-side **Loupe · Recent** panel.
+2. **Toggle the Loupe side gallery.** When your layout includes a `sidebar-footer` (such as Magpie), the installer places a gallery icon button beside the settings gear at the bottom of the sidebar. `Ctrl+Shift+I` is also bound if that key is free and no Loupe shortcut exists yet. Click the icon or press `Ctrl+Shift+I` to show or hide the right-side **Loupe** recent gallery.
 3. **Quick Look from the gallery.** Click a row once to focus the panel, then move with `↑` / `↓` and press `Space` or `Enter` (or double-click the row, or click its expand icon) to open the floating window, just like macOS Quick Look.
+
+Gallery controls and item actions:
+
+- **One-click `All` / `Current` scope toggle**: switch the panel header pill between `All` recent images and the focused conversation (`Current`, labeled with the active terminal ID).
+- **Native app icons, badges, and hover details**: each item displays its originating app icon and terminal ID badge (highlighted when active), with a hover tooltip showing dimensions, file size, source, terminal context, and timestamps.
+- **Jump, reveal, and copy**: click **Jump to conversation** to focus the originating terminal and select the matching line in scrollback, reveal the file in Finder / Explorer / your Linux file manager (or open web URLs in your browser), or copy the path with instant `Copied!` confirmation.
 
 Inside the floating window:
 
-- Zoom with `Ctrl` + scroll wheel (`Cmd` + scroll on macOS), centered on your pointer. When an image is larger than the window, drag with the left mouse button or scroll normally to pan.
-- When opened from a single terminal link, the window starts with that image alone. Click Refresh to load the recent list, then use `←` / `→` (or the top-bar arrows) to page through images.
-- The top bar provides `Fit`, `1:1`, `-` / `+` zoom, copy path, `←` / `→` paging, and refresh. Press `Space`, `Esc`, or `×` to close. Refresh and close stay accessible even in narrow windows or empty states.
-
-Additional details:
-
-- **Local, remote, and web images**: works on macOS, Linux, and Windows desktops, and previews images on remote SSH or daemon hosts connected via `herdr-core`.
-- **Read-only, zero Node.js**: runs on Herdr's built-in QuickJS runtime with no `node_modules`. Preview copies are stored in an isolated cache under `data/loupe/`; originals are never modified or deleted.
+- Zoom with `Ctrl` + scroll wheel (`Cmd` + scroll on macOS), centered on your pointer. Drag oversized images with the left mouse button or scroll normally to pan.
+- Top-bar controls include `Fit`, `1:1`, `-` / `+` zoom, `←` / `→` paging (after Refresh loads the gallery), Jump to conversation, Reveal, Copy path (`Copied!`), and Close (`Space`, `Esc`, or `×`).
+- **Local, remote, and web images with zero Node.js**: runs on Herdr's built-in QuickJS runtime across macOS, Linux, and Windows, plus remote `herdr-core` hosts. Preview copies live under `data/loupe/` and never alter originals.
 
 ## Formats and Sources
 
 - **Formats & size limits**: `png`, `jpg` / `jpeg`, `webp`, `gif`, and `svg`. Local files up to **25 MiB**; remote `herdr-core` hosts and `http` / `https` web images up to **20 MiB**.
-- **Terminal link clicks**: handles clickable terminal file links (`file://` URIs, POSIX paths like `/path/to/img.png` or `~/img.png`, Windows drive paths like `C:\path\img.png`, including trailing `#L` anchors) and `http(s)` URLs whose path ends in a supported image extension (such as `https://example.com/plot.png?raw=1`).
-- **`Loupe · Recent` scan sources** (the 40 newest images by modification time, skipping `.git`, `node_modules`, and cache folders):
-  - `TERM`: image links in the last 150 lines of the focused terminal (Markdown image syntax, quoted paths, and soft-wrapped paths), pinned to the top.
-  - `AGY`: local Antigravity / `agy` `brain` directories (last 14 days).
-  - `CWD`: the focused terminal's working directory (last 7 days).
-  - `HIST`: images previously opened in Loupe (stored in local viewing history under `data/loupe/index.json`, across terminals, remote hosts, and web URLs).
+- **Terminal link clicks**: handles clickable terminal file links (`file://` URIs, POSIX paths like `/path/to/img.png` or `~/img.png`, Windows drive paths like `C:\path\img.png`, including trailing `:line` or `#L` anchors) and `http(s)` URLs ending in a supported image extension (such as `https://example.com/plot.png?raw=1`).
+- **`Loupe` gallery scan sources**: merges all sources below, sorts them together by real file timestamp (or first-cached time for web URLs) to keep the **40 newest** images, and skips `.git`, `node_modules`, and cache folders. Viewing an older image again never bumps its sort order:
+  - `TERM`: existing image paths and URLs in the last 150 lines of the focused terminal (Markdown links, quoted paths, and soft-wrapped paths).
+  - `AGY`: local Antigravity / `agy` `brain` directories (last 14 days in `All` scope, or last 30 days for the active conversation in `Current` scope).
+  - `CWD`: the focused terminal's working directory (last 7 days; skipped in `Current` scope so unrelated workspace files stay out).
+  - `HIST`: images previously opened in Loupe from `data/loupe/index.json` (filtered to the active conversation in `Current` scope).
 
 ## Development
 

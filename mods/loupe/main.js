@@ -10,10 +10,14 @@ import {
 } from "herdr";
 import * as fs from "fs/promises";
 import { discoverRecentImages, extractAgyConversationId, buildTerminalConvMap } from "./discover.js";
-import { cacheImageSource, deleteCachedEntry, clearAllCache, promoteCachedEntry } from "./cache.js";
+import { cacheImageSource, deleteCachedEntry, clearAllCache, promoteCachedEntry, sanitizeProgram, utf8ToBase64, psQuote } from "./cache.js";
 import { computeFitBox } from "./image-meta.js";
 
 const ICON = (name) => `mods/loupe/icons/${name}.svg`;
+
+function cleanAppHome() {
+  return String(appHome() ?? "").replace(/[\\/]+$/, "");
+}
 
 function isDarkTheme(t) {
   const hex = String(t?.background || "").trim();
@@ -97,27 +101,44 @@ function liveTerminalContext() {
   const byAddr = new Map();
   for (const term of liveTerms) {
     if (!term?.address) continue;
-    byAddr.set(term.address, { terminal: term, pane: null, program: term.program || null });
+    byAddr.set(term.address, { terminal: term, pane: null, program: sanitizeProgram(term.program) });
   }
   for (const pane of livePanes) {
     if (!pane?.terminal) continue;
+    const paneProg = sanitizeProgram(pane.program);
     const prev = byAddr.get(pane.terminal);
     if (prev) {
       prev.pane = pane;
-      if (!prev.program && pane.program) prev.program = pane.program;
+      if (!prev.program && paneProg) prev.program = paneProg;
     } else {
-      byAddr.set(pane.terminal, { terminal: null, pane, program: pane.program || null });
+      byAddr.set(pane.terminal, { terminal: null, pane, program: paneProg });
     }
   }
-  const { convToTerminal, terminalToConvs } = buildTerminalConvMap(liveTerms);
-  return { liveTerms, livePanes, byAddr, convToTerminal, terminalToConvs };
+  const mergedTerminals = liveTerms.map((term) => {
+    const info = byAddr.get(term?.address);
+    const mergedProg = sanitizeProgram(term?.program) || info?.program || null;
+    const mergedCwd = term?.cwd || info?.pane?.cwd || null;
+    if (mergedProg !== term?.program || mergedCwd !== term?.cwd) {
+      return { ...term, program: mergedProg, cwd: mergedCwd };
+    }
+    return term;
+  });
+  for (const [addr, info] of byAddr) {
+    if (!info.terminal && info.pane) {
+      mergedTerminals.push({ address: addr, cwd: info.pane.cwd || null, program: info.program, state: "live" });
+    }
+  }
+  const { convToTerminal, terminalToConvs } = buildTerminalConvMap(mergedTerminals);
+  return { liveTerms, livePanes, mergedTerminals, byAddr, convToTerminal, terminalToConvs };
 }
 function resolveItemBadge(item, liveCtx, focusTerm, t) {
   const convId = item?.convId || extractAgyConversationId(item?.pathOrUrl || item?.displayPath);
   const terminal = item?.terminal || (convId ? liveCtx.convToTerminal.get(convId) : null) || null;
   const liveInfo = terminal ? liveCtx.byAddr.get(terminal) : null;
-  const program = liveInfo?.program || item?.program
-    || (item?.source === "agy" || convId ? { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false } : null);
+  const fallbackAgy = (item?.source === "agy" || convId)
+    ? { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false }
+    : null;
+  const program = sanitizeProgram(liveInfo?.program) || sanitizeProgram(item?.program) || sanitizeProgram(fallbackAgy);
   const isCurrent = Boolean(terminal && focusTerm && terminal === focusTerm);
   const isLive = Boolean(liveInfo);
   let label;
@@ -304,17 +325,40 @@ function parentDirOf(p) {
   return s.slice(0, i);
 }
 
-async function revealLocalPath(filePath) {
-  const plat = localPlatform();
-  if (plat === "macos") return exec("open", ["-R", filePath], { timeout: 5000 });
-  if (plat === "windows") {
-    const winPath = String(filePath).replace(/\//g, "\\");
-    return exec("explorer.exe", [`/select,${winPath}`], { timeout: 5000 });
-  }
-  return exec("xdg-open", [parentDirOf(filePath)], { timeout: 5000 });
+function buildWindowsRevealCommand(filePath) {
+  const b64 = utf8ToBase64(String(filePath));
+  return [
+    `$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(b64)}')).Replace('/','\\');`,
+    `Start-Process -FilePath 'explorer.exe' -ArgumentList ('/select,"' + $p.Replace('"','') + '"');`,
+    "exit 0",
+  ].join(" ");
 }
 
-async function revealItem(item, pv, cx) {
+function buildWindowsOpenUrlCommand(url) {
+  const b64 = utf8ToBase64(String(url));
+  return [
+    `$u=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(b64)}'));`,
+    "Start-Process $u;",
+    "exit 0",
+  ].join(" ");
+}
+
+async function revealLocalPath(filePath) {
+  const plat = localPlatform();
+  const raw = String(filePath || "");
+  if (plat === "macos") {
+    const safePath = raw.startsWith("-") ? `./${raw}` : raw;
+    return exec("open", ["-R", safePath], { timeout: 5000 });
+  }
+  if (plat === "windows") {
+    return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", buildWindowsRevealCommand(raw)], { timeout: 5000 });
+  }
+  const dir = parentDirOf(raw);
+  const safeDir = dir.startsWith("-") ? `./${dir}` : dir;
+  return exec("xdg-open", [safeDir], { timeout: 5000 });
+}
+
+async function revealItem(item, pv, cx, onMissingCache = null) {
   if (!item || checking?.()) return;
   try {
     const target = item.displayPath || item.pathOrUrl || "";
@@ -330,17 +374,20 @@ async function revealItem(item, pv, cx) {
       }
       const plat = localPlatform();
       if (plat === "macos") await exec("open", [target], { timeout: 5000 });
-      else if (plat === "windows") await exec("rundll32.exe", ["url.dll,FileProtocolHandler", target], { timeout: 5000 });
+      else if (plat === "windows") {
+        await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", buildWindowsOpenUrlCommand(target)], { timeout: 5000 });
+      }
       else await exec("xdg-open", [target], { timeout: 5000 });
       return;
     }
     const rel = pv?.relPath || item.relPath;
-    const cachedPath = rel ? `${String(appHome()).replace(/\/+$/, "")}/${rel}` : "";
+    const cachedPath = rel ? `${cleanAppHome()}/${rel}` : "";
     if (item.machine != null) {
       if (cachedPath && typeof fs?.exists === "function" && await fs.exists(cachedPath)) {
         const res = await revealLocalPath(cachedPath);
         if (res && res.code !== 0) notify({ title: "Loupe", body: res.stderr || "Could not reveal cached file", level: "warning" });
       } else {
+        if (cachedPath && typeof onMissingCache === "function") onMissingCache();
         notify({ title: "Loupe", body: "Remote file is not cached locally yet — preview it first to reveal its cached copy", level: "info" });
       }
       return;
@@ -362,6 +409,47 @@ async function revealItem(item, pv, cx) {
   }
 }
 
+function isNeedleBoundary(text, pos, len) {
+  if (pos > 0 && /[A-Za-z0-9_.-]/.test(text.charAt(pos - 1))) return false;
+  const end = pos + len;
+  if (end < text.length) {
+    const next = text.charAt(end);
+    if (/[A-Za-z0-9_\\/-]/.test(next)) return false;
+    if (next === "." && /[A-Za-z0-9_-]/.test(text.charAt(end + 1) || "")) return false;
+  }
+  return true;
+}
+
+function findBoundedNeedle(text, needle) {
+  if (!text || !needle) return -1;
+  let searchEnd = text.length;
+  while (searchEnd >= needle.length) {
+    const pos = text.lastIndexOf(needle, searchEnd - needle.length);
+    if (pos < 0) return -1;
+    if (isNeedleBoundary(text, pos, needle.length)) return pos;
+    searchEnd = pos + needle.length - 1;
+  }
+  return -1;
+}
+
+function subSpanFor(line, pos, len) {
+  const segs = line.segments;
+  if (!Array.isArray(segs) || segs.length <= 1 || pos < 0 || len <= 0) {
+    return { startRow: line.startRow, endRow: line.endRow, endCol: line.endCol };
+  }
+  const lastChar = pos + len - 1;
+  let startSeg = null;
+  let endSeg = null;
+  for (const seg of segs) {
+    if (!startSeg && pos >= seg.start && pos < seg.end) startSeg = seg;
+    if (lastChar >= seg.start && lastChar < seg.end) { endSeg = seg; break; }
+  }
+  if (!startSeg || !endSeg) {
+    return { startRow: line.startRow, endRow: line.endRow, endCol: line.endCol };
+  }
+  return { startRow: startSeg.row, endRow: endSeg.row, endCol: endSeg.endCol };
+}
+
 function searchTerminalRows(terminal, exactNeedles, fallbackNeedles = "", maxRows = 4096) {
   if (typeof terminalRows !== "function") return { probed: false, match: null };
   const probe = terminalRows(terminal, 0, 1);
@@ -381,23 +469,48 @@ function searchTerminalRows(terminal, exactNeedles, fallbackNeedles = "", maxRow
     const from = end - count;
     const res = terminalRows(terminal, from, count);
     if (!res || !Array.isArray(res.rows) || res.rows.length === 0) break;
+
+    let actualFrom = from;
+    let chunkRows = res.rows;
+    if (from > 0) {
+      const lookback = Math.min(32, from);
+      const pre = terminalRows(terminal, from - lookback, lookback);
+      if (pre && Array.isArray(pre.rows) && pre.rows.length === lookback) {
+        let k = pre.rows.length;
+        while (k > 0 && pre.rows[k - 1]?.wrapped) k--;
+        if (k < pre.rows.length) {
+          actualFrom = from - (pre.rows.length - k);
+          chunkRows = pre.rows.slice(k).concat(res.rows);
+        }
+      }
+    }
+
     const lines = [];
     let cur = null;
-    for (let idx = 0; idx < res.rows.length; idx++) {
-      const r = res.rows[idx];
-      const rowNo = from + idx;
+    for (let idx = 0; idx < chunkRows.length; idx++) {
+      const r = chunkRows[idx];
+      const rowNo = actualFrom + idx;
       const rowText = Array.isArray(r?.cells) ? r.cells.map((c) => c?.text || "").join("") : "";
       let colCount = rowText.length;
       if (Array.isArray(r?.cells)) {
         colCount = 0;
         for (const c of r.cells) colCount += c?.wide ? 2 : 1;
       }
+      const endCol = Math.max(0, colCount - 1);
       if (!cur) {
-        cur = { startRow: rowNo, endRow: rowNo, endCol: Math.max(0, colCount - 1), text: rowText };
+        cur = {
+          startRow: rowNo,
+          endRow: rowNo,
+          endCol,
+          text: rowText,
+          segments: [{ row: rowNo, start: 0, end: rowText.length, endCol }],
+        };
       } else {
+        const startOff = cur.text.length;
         cur.endRow = rowNo;
-        cur.endCol = Math.max(0, colCount - 1);
+        cur.endCol = endCol;
         cur.text += rowText;
+        cur.segments.push({ row: rowNo, start: startOff, end: cur.text.length, endCol });
       }
       if (!r?.wrapped) {
         lines.push(cur);
@@ -411,23 +524,25 @@ function searchTerminalRows(terminal, exactNeedles, fallbackNeedles = "", maxRow
       if (seenStartRows.has(line.startRow)) continue;
       seenStartRows.add(line.startRow);
       for (const needle of exactNeedles) {
-        if (needle && line.text.includes(needle)) {
-          exactMatch = line;
+        const pos = findBoundedNeedle(line.text, needle);
+        if (pos >= 0) {
+          exactMatch = subSpanFor(line, pos, needle.length);
           break;
         }
       }
       if (exactMatch) break;
       for (let fi = 0; fi < fallbacks.length && fi < bestFallbackIdx; fi++) {
-        if (line.text.includes(fallbacks[fi])) {
+        const fb = fallbacks[fi];
+        const pos = findBoundedNeedle(line.text, fb);
+        if (pos >= 0) {
           bestFallbackIdx = fi;
-          fallbackMatch = line;
+          fallbackMatch = subSpanFor(line, pos, fb.length);
           break;
         }
       }
     }
-    if (from <= floor) break;
-    const step = count > 8 ? count - 8 : count;
-    end -= step;
+    if (actualFrom <= floor) break;
+    end = actualFrom < from ? actualFrom : (count > 8 ? end - (count - 8) : from);
   }
   return { probed: true, match: exactMatch || fallbackMatch };
 }
@@ -442,20 +557,55 @@ function buildJumpNeedles(item) {
   };
   push(item?.raw);
   push(targetPath);
+  if (/^[A-Za-z]:[\\/]/.test(targetPath)) {
+    push(targetPath.replace(/\\/g, "/"));
+    push(targetPath.replace(/\//g, "\\"));
+  }
   try {
-    const h = home?.() || "";
-    if (h && targetPath.startsWith(h + "/")) push("~" + targetPath.slice(h.length));
+    const h = String(home?.() || "").replace(/[\\/]+$/, "");
+    const normTarget = targetPath.replace(/\\/g, "/");
+    const normHome = h.replace(/\\/g, "/");
+    if (normHome && normTarget.startsWith(normHome + "/")) push("~" + normTarget.slice(normHome.length));
   } catch (_) {}
   const base = baseName(targetPath);
   return { exact, fallback: base && !exact.includes(base) ? base : "" };
 }
 
+function normJumpPath(s) {
+  if (typeof s !== "string" || !s) return "";
+  let out = s.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (/^[A-Za-z]:(\/|$)/.test(out)) out = out.charAt(0).toLowerCase() + out.slice(1);
+  return out || (s.startsWith("/") ? "/" : "");
+}
+
+function pathWithinCwd(filePath, cwdPath) {
+  const f = normJumpPath(filePath);
+  const c = normJumpPath(cwdPath);
+  if (!f || !c || c === "/" || /^[a-z]:$/.test(c)) return false;
+  return f === c || f.startsWith(c + "/");
+}
+
 async function jumpToConversation(item, cx) {
   if (!item || checking?.()) return;
   const targetPath = item.displayPath || item.pathOrUrl || "";
+  const itemMachine = item.machine ?? null;
   const convId = item.convId || extractAgyConversationId(targetPath);
   const livePanes = (() => { try { return typeof panes === "function" ? (panes() || []) : []; } catch (_) { return []; } })();
   const liveTerms = (() => { try { return typeof terminals === "function" ? (terminals() || []) : []; } catch (_) { return []; } })();
+  const liveSpaces = (() => { try { return typeof spaces === "function" ? (spaces() || []) : []; } catch (_) { return []; } })();
+  const termByAddr = new Map();
+  for (const t of liveTerms) if (t?.address) termByAddr.set(t.address, t);
+  const spaceById = new Map();
+  for (const s of liveSpaces) if (s?.id) spaceById.set(s.id, s);
+  const machineMatches = (pane, term) => {
+    const t = term || (pane?.terminal ? termByAddr.get(pane.terminal) : null);
+    const hasExplicit = (t && "machine" in t) || (pane && "machine" in pane) || (pane?.space && spaceById.has(pane.space));
+    if (!hasExplicit) return true;
+    const m = typeof t?.machine === "string" ? t.machine
+      : (typeof pane?.machine === "string" ? pane.machine
+        : (pane?.space && typeof spaceById.get(pane.space)?.machine === "string" ? spaceById.get(pane.space).machine : null));
+    return m === itemMachine;
+  };
   const { convToTerminal } = buildTerminalConvMap(liveTerms);
   const isLive = (tid) => {
     if (!tid) return false;
@@ -470,17 +620,18 @@ async function jumpToConversation(item, cx) {
 
   const { exact, fallback } = buildJumpNeedles(item);
   if (!targetTerminal && convId) {
-    targetTerminal = convToTerminal.get(convId) || null;
+    const mapped = convToTerminal.get(convId) || null;
+    if (mapped && machineMatches(null, termByAddr.get(mapped))) targetTerminal = mapped;
     if (!targetTerminal) {
       for (const t of liveTerms) {
-        if (!t?.address) continue;
+        if (!t?.address || !machineMatches(null, t)) continue;
         const blob = JSON.stringify([t.address, t.name, t.title, t.argv, t.foreground, t.labels, t.report]);
         if (blob.includes(convId)) { targetTerminal = t.address; break; }
       }
     }
     if (!targetTerminal) {
       for (const p of livePanes) {
-        if (!p?.terminal) continue;
+        if (!p?.terminal || !machineMatches(p, null)) continue;
         if (`${p.title || ""}\0${p.name || ""}\0${p.cwd || ""}`.includes(convId)) {
           targetTerminal = p.terminal;
           break;
@@ -489,7 +640,7 @@ async function jumpToConversation(item, cx) {
     }
     if (!targetTerminal) {
       for (const p of livePanes) {
-        if (!p?.terminal) continue;
+        if (!p?.terminal || !machineMatches(p, null)) continue;
         const r = searchTerminalRows(p.terminal, [convId, ...exact], fallback, 256);
         if (r.match) { targetTerminal = p.terminal; break; }
       }
@@ -497,13 +648,12 @@ async function jumpToConversation(item, cx) {
   }
 
   if (!targetTerminal && livePanes.length > 0) {
-    const ordered = [...livePanes].filter((p) => p && p.terminal).sort((a, b) => {
-      const aHit = a.cwd && targetPath.startsWith(a.cwd) ? 1 : 0;
-      const bHit = b.cwd && targetPath.startsWith(b.cwd) ? 1 : 0;
-      return bHit - aHit;
-    });
+    const paneCwdOf = (p) => p?.cwd || termByAddr.get(p?.terminal)?.cwd || "";
+    const ordered = [...livePanes]
+      .filter((p) => p && p.terminal && machineMatches(p, null))
+      .sort((a, b) => (pathWithinCwd(targetPath, paneCwdOf(b)) ? 1 : 0) - (pathWithinCwd(targetPath, paneCwdOf(a)) ? 1 : 0));
     for (const p of ordered) {
-      const useFallback = p.cwd && targetPath.startsWith(p.cwd) ? fallback : "";
+      const useFallback = pathWithinCwd(targetPath, paneCwdOf(p)) ? fallback : "";
       const r = searchTerminalRows(p.terminal, exact, useFallback, 256);
       if (r.match) { targetTerminal = p.terminal; break; }
     }
@@ -563,11 +713,12 @@ async function popWindow(item, isStale = null) {
           pathOrUrl: item.pathOrUrl,
           machine: item.machine ?? null,
           label: item.source,
+          weakAttribution: item.weakOwner === true,
           terminal: item.terminal || null,
           raw: item.raw || null,
-          program: item.program || null,
+          program: sanitizeProgram(item.program),
         },
-        { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
+        { exec, fs, appHomeDir: cleanAppHome(), platform: localPlatform(), writeTextFile },
         Date.now() + PREVIEW_BUDGET_MS,
       );
       // A newer open request superseded this one (or the panel closed): drop
@@ -663,7 +814,9 @@ class WindowMode {
   itemIdentity(it) {
     if (!it) return null;
     const raw = it.displayPath || it.pathOrUrl || "";
-    const p = !it.machine && /^[A-Za-z]:[\\/]/.test(raw) ? raw.replace(/\\/g, "/") : raw;
+    const p = !it.machine && /^[A-Za-z]:[\\/]/.test(raw)
+      ? raw.charAt(0).toLowerCase() + raw.slice(1).replace(/\\/g, "/")
+      : raw;
     return `${it.machine ?? ""}\u0000${p}`;
   }
 
@@ -693,6 +846,11 @@ class WindowMode {
     // request time would let zooms/drags made on the still-visible old image
     // during the wait be inherited by the new one.
     const keepView = opts?.preserveView === true && this.targetKey === this.itemIdentity(this.item);
+    if (!keepView && this.copied) {
+      this.copied = false;
+      this.copySeq++;
+      try { this.copyTimer?.cancel?.(); } catch (_) {}
+    }
     this.host.cxNotify();
     const seq = ++this.loadSeq;
     const deadlineMs = Date.now() + PREVIEW_BUDGET_MS;
@@ -705,11 +863,12 @@ class WindowMode {
             pathOrUrl: item.pathOrUrl,
             machine: item.machine ?? null,
             label: item.source,
+            weakAttribution: item.weakOwner === true,
             terminal: item.terminal || null,
             raw: item.raw || null,
-            program: item.program || null,
+            program: sanitizeProgram(item.program),
           },
-          { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
+          { exec, fs, appHomeDir: cleanAppHome(), platform: localPlatform(), writeTextFile },
           deadlineMs,
         );
         if (seq !== this.loadSeq || this.host.closed) return; // a newer page won
@@ -727,6 +886,8 @@ class WindowMode {
           this.panX = 0;
           this.panY = 0;
           this.dragging = false;
+          this.copied = false;
+          this.copySeq++;
         }
         this.item = cached;
         this.panTo(this.panX, this.panY);
@@ -772,12 +933,17 @@ class WindowMode {
     // the scan runs, the refresh must respect the NEW choice, not re-select the
     // item that was showing when the scan started.
     const selectSeqAtStart = this.userSelectSeq;
+    const scope = (() => {
+      try { return shared?.("loupe.scope") === "current" ? "current" : "all"; }
+      catch (_) { return "all"; }
+    })();
     const ctx = {
       exec, hc, fs,
-      homeDir: home(), appHomeDir: appHome(),
+      homeDir: home(), appHomeDir: cleanAppHome(),
       platform: localPlatform(),
       focusCtx: { terminal: f.terminal || null, machine, cwd: f.cwd || null },
-      liveTerminals: liveTerminalContext().liveTerms,
+      scope,
+      liveTerminals: liveTerminalContext().mergedTerminals,
     };
     const started = this.host.spawn(async () => {
       try {
@@ -940,23 +1106,44 @@ class WindowMode {
     } catch (_) { /* clipboard unavailable */ }
     this.copied = true;
     const seq = ++this.copySeq;
-    if (typeof cx?.notify === "function") {
-      try { cx.notify(); } catch (_) {}
-    } else {
+    const notifyView = (c) => {
+      if (typeof c?.notify === "function") {
+        try { c.notify(); return; } catch (_) {}
+      }
       this.host.cxNotify();
-    }
+    };
+    const resetCopied = (cx2) => {
+      if (this.host.closed || seq !== this.copySeq) return;
+      this.copied = false;
+      notifyView(cx2);
+    };
+    notifyView(cx);
     try { this.copyTimer?.cancel?.(); } catch (_) {}
-    try {
-      this.copyTimer = (cx || this.host.cxRef)?.timer?.after?.(1500, (cx2) => {
-        if (this.host.closed || seq !== this.copySeq) return;
+    const timerObj = typeof cx?.timer?.after === "function"
+      ? cx.timer
+      : (typeof this.host.cxRef?.timer?.after === "function" ? this.host.cxRef.timer : null);
+    let armed = false;
+    if (timerObj) {
+      try {
+        this.copyTimer = timerObj.after(1500, (cx2) => resetCopied(cx2));
+        armed = true;
+      } catch (_) { armed = false; }
+    }
+    if (!armed) {
+      let ranCallback = false;
+      const started = this.host.spawn(async (cx2) => {
+        ranCallback = true;
+        const sleeper = typeof cx2?.sleep === "function" ? cx2
+          : (typeof cx?.sleep === "function" ? cx : this.host.cxRef);
+        if (typeof sleeper?.sleep === "function") await sleeper.sleep(1500);
+        resetCopied(cx2);
+      }, cx);
+      const hasAnySleep = typeof cx?.sleep === "function" || typeof this.host.cxRef?.sleep === "function";
+      if (!started || (!ranCallback && !hasAnySleep && typeof cx?.spawn === "function" && cx.spawn.length === 0)) {
         this.copied = false;
-        if (typeof cx2?.notify === "function") {
-          try { cx2.notify(); } catch (_) {}
-        } else {
-          this.host.cxNotify();
-        }
-      });
-    } catch (_) {}
+        notifyView(cx);
+      }
+    }
   }
 
   revealCurrent(cx) {
@@ -1135,7 +1322,8 @@ class PanelMode {
     this.lastValidFocus = null; // keep last real terminal focus when sidebar/panel is clicked
     this.termFirstSeen = new Map();
     this.scanGen = 0;       // monotonically increasing focus generation
-    this.scanInFlight = 0;  // merge overlapping scans
+    this.scanInFlight = 0;  // active scan counter
+    this.inFlightGen = 0;   // generation of the latest in-flight scan
     this.previewSeq = 0;    // monotonically increasing preview request id
     this.openSeq = 0;       // monotonically increasing Quick Look open request id
     this.panelWidth = 320;  // overridden by measured width via on_size_change
@@ -1177,7 +1365,13 @@ class PanelMode {
     return item ? `${item.machine ?? ""}|${item.pathOrUrl || ""}` : "";
   }
 
-  currentFocusCtx() {
+  previewKey(item) {
+    if (!item) return "";
+    if (item.hasRealStat) return `${item.machine ?? ""}|${item.pathOrUrl || ""}|${item.mtimeSec || 0}:${item.bytes || 0}`;
+    return `${item.machine ?? ""}|${item.pathOrUrl || ""}`;
+  }
+
+  currentFocusCtx(liveCtx = null) {
     const f = focused?.() || {};
     const machine = focusedMachine();
     let focusCtx;
@@ -1185,7 +1379,12 @@ class PanelMode {
       focusCtx = { terminal: f.terminal || null, machine, cwd: f.cwd || null };
       this.lastValidFocus = focusCtx;
     } else if (this.lastValidFocus) {
-      focusCtx = this.lastValidFocus;
+      const ctx = liveCtx || liveTerminalContext();
+      const prevTerm = this.lastValidFocus.terminal;
+      const termAlive = !prevTerm || ctx.byAddr.size === 0 || ctx.byAddr.has(prevTerm);
+      focusCtx = termAlive
+        ? this.lastValidFocus
+        : { ...this.lastValidFocus, terminal: null };
     } else {
       focusCtx = { terminal: null, machine, cwd: null };
     }
@@ -1199,6 +1398,10 @@ class PanelMode {
       if (this.host.panelWasVisible) this.host.notePanelHidden();
       return;
     }
+    try {
+      const extScope = shared?.("loupe.scope");
+      if (extScope === "current" || extScope === "all") this.scope = extScope;
+    } catch (_) {}
     const becameVisible = !this.host.panelWasVisible;
     this.host.panelWasVisible = true;
     const { focusKey } = this.currentFocusCtx();
@@ -1216,35 +1419,26 @@ class PanelMode {
     const forced = opts?.force === true;
     const canShow = () => (forced ? panelInLayout() : panelVisible());
     if (checking?.() || this.host.closed || !canShow()) return;
-    const { focusCtx, focusKey } = this.currentFocusCtx();
-    // Merge in-flight scans: one task per focus generation, never overlap.
-    if (this.scanInFlight > 0 && focusKey === this.lastFocusKey && !forced) return;
+    const liveCtx = liveTerminalContext();
+    const { focusCtx, focusKey } = this.currentFocusCtx(liveCtx);
+    // Merge in-flight scans for the LATEST generation only: a slow abandoned
+    // remote scan (older gen) must not wedge periodic refreshes on a fast local focus.
+    if (this.inFlightGen > 0 && focusKey === this.lastFocusKey && !forced) return;
     const gen = ++this.scanGen;
+    const prevFocusKey = this.lastFocusKey;
     this.lastFocusKey = focusKey;
     this.scanInFlight++;
+    this.inFlightGen = gen;
     this.loading = true;
     if (!opts?.fromRender) cx?.notify?.();
-    const liveCtx = liveTerminalContext();
-    const liveTerminals = liveCtx.liveTerms.map((term) => {
-      const info = liveCtx.byAddr.get(term?.address);
-      const mergedProg = term?.program || info?.program || null;
-      const mergedCwd = term?.cwd || info?.pane?.cwd || null;
-      if ((mergedProg && !term?.program) || (mergedCwd && !term?.cwd)) {
-        return { ...term, program: mergedProg, cwd: mergedCwd };
-      }
-      return term;
-    });
-    for (const [addr, info] of liveCtx.byAddr) {
-      if (!info.terminal && info.pane) liveTerminals.push({ address: addr, cwd: info.pane.cwd || null, program: info.program, state: "live" });
-    }
     const ctx = {
       exec, hc, fs,
-      homeDir: home(), appHomeDir: appHome(),
+      homeDir: home(), appHomeDir: cleanAppHome(),
       platform: localPlatform(),
       focusCtx,
       termFirstSeen: this.termFirstSeen,
       scope: this.scope,
-      liveTerminals,
+      liveTerminals: liveCtx.mergedTerminals,
     };
     const started = this.host.spawn(async () => {
       try {
@@ -1268,6 +1462,7 @@ class PanelMode {
         // Always release the in-flight slot, even on an early stale/hidden
         // return or an exception, so future refreshes are never wedged.
         this.scanInFlight--;
+        if (gen === this.inFlightGen) this.inFlightGen = 0;
         // Only the current generation owns the loading indicator.
         if (gen === this.scanGen) this.loading = false;
         this.host.cxNotify();
@@ -1275,10 +1470,14 @@ class PanelMode {
       }
     }, cx);
     if (!started) {
-      // cx.spawn did not schedule (or threw synchronously): undo the slot and
-      // loading state we just set, or future refreshes would be wedged.
+      // cx.spawn did not schedule (or threw synchronously): undo the slot,
+      // focus key, and loading state we just set, or future refreshes would wedge.
       this.scanInFlight--;
-      if (gen === this.scanGen) this.loading = false;
+      if (gen === this.inFlightGen) this.inFlightGen = 0;
+      if (gen === this.scanGen) {
+        this.loading = false;
+        this.lastFocusKey = prevFocusKey;
+      }
     }
   }
 
@@ -1289,7 +1488,7 @@ class PanelMode {
     if (!item || this.host.closed || !canShow()) {
       this.preview = null; this.previewFor = null; this.previewError = null; this.previewReqId = 0; return;
     }
-    const key = `${item.machine ?? ""}|${item.pathOrUrl}`;
+    const key = this.previewKey(item);
     if (this.previewFor === key && this.preview) return;
     if (this.previewFor === key && this.previewPending) return; // merge duplicate downloads
     this.previewFor = key;
@@ -1305,7 +1504,7 @@ class PanelMode {
     const started = this.host.spawn(async () => {
       try {
         if (item.kind === "url" && item.cacheFile && item.relPath && item.width > 0) {
-          const abs = `${String(appHome()).replace(/\/+$/, "")}/${item.relPath}`;
+          const abs = `${cleanAppHome()}/${item.relPath}`;
           if (typeof fs?.exists === "function" && await fs.exists(abs)) {
             if (!this.host.closed && canShow() &&
                 this.previewFor === key && this.previewReqId === reqId) {
@@ -1322,7 +1521,7 @@ class PanelMode {
                 lastAccessedAt: item.lastAccessedAt || 0,
                 terminal: item.terminal || null,
                 raw: item.raw || null,
-                program: item.program || null,
+                program: sanitizeProgram(item.program),
                 displayPath: item.pathOrUrl,
                 sourceTag: item.source || "hist",
                 machine: item.machine ?? null,
@@ -1332,7 +1531,8 @@ class PanelMode {
             return;
           }
         }
-        const itemProg = item.program || (item.terminal ? liveTerminalContext().byAddr.get(item.terminal)?.program || null : null);
+        const itemProg = sanitizeProgram(item.program)
+          || (item.terminal ? sanitizeProgram(liveTerminalContext().byAddr.get(item.terminal)?.program) : null);
         const cached = await cacheImageSource(
           {
             kind: item.kind || "file",
@@ -1340,11 +1540,13 @@ class PanelMode {
             machine: item.machine ?? null,
             label: item.source,
             previewOnly: true,
+            force: forced,
+            weakAttribution: item.weakOwner === true,
             terminal: item.terminal || null,
             raw: item.raw || null,
             program: itemProg,
           },
-          { exec, fs, appHomeDir: appHome(), platform: localPlatform(), writeTextFile },
+          { exec, fs, appHomeDir: cleanAppHome(), platform: localPlatform(), writeTextFile },
           deadlineMs,
         );
         if (Date.now() >= deadlineMs) {
@@ -1366,7 +1568,7 @@ class PanelMode {
         let fallback = null;
         if (item.source === "hist" && item.relPath && item.cacheFile) {
           try {
-            const abs = `${String(appHome()).replace(/\/+$/, "")}/${item.relPath}`;
+            const abs = `${cleanAppHome()}/${item.relPath}`;
             if (await fs.exists(abs)) {
               fallback = {
                 cacheFile: item.cacheFile,
@@ -1381,6 +1583,7 @@ class PanelMode {
                 lastAccessedAt: item.lastAccessedAt || 0,
                 terminal: item.terminal || null,
                 raw: item.raw || null,
+                program: sanitizeProgram(item.program),
                 displayPath: item.pathOrUrl,
                 sourceTag: "hist",
                 machine: item.machine ?? null,
@@ -1411,14 +1614,14 @@ class PanelMode {
   }
 
   async clearCache(cx) {
-    try { await clearAllCache({ fs, exec, appHomeDir: appHome(), writeTextFile }); this.preview = null; this.previewFor = null; }
+    try { await clearAllCache({ fs, exec, appHomeDir: cleanAppHome(), writeTextFile }); this.preview = null; this.previewFor = null; }
     catch (e) { this.error = e && e.message ? e.message : String(e); }
     this.host.cxNotify();
   }
 
   async deleteOne(cx) {
     if (!this.preview) return;
-    try { await deleteCachedEntry(this.preview.cacheFile, { fs, exec, appHomeDir: appHome(), writeTextFile }); }
+    try { await deleteCachedEntry(this.preview.cacheFile, { fs, exec, appHomeDir: cleanAppHome(), writeTextFile }); }
     catch (_) { /* ignore */ }
     this.preview = null; this.previewFor = null;
     this.host.cxNotify();
@@ -1434,23 +1637,44 @@ class PanelMode {
     const key = this.itemKey(item);
     this.copiedFor = key;
     const seq = ++this.copySeq;
-    if (typeof cx?.notify === "function") {
-      try { cx.notify(); } catch (_) {}
-    } else {
+    const notifyView = (c) => {
+      if (typeof c?.notify === "function") {
+        try { c.notify(); return; } catch (_) {}
+      }
       this.host.cxNotify();
-    }
+    };
+    const resetCopied = (cx2) => {
+      if (this.host.closed || seq !== this.copySeq) return;
+      this.copiedFor = null;
+      notifyView(cx2);
+    };
+    notifyView(cx);
     try { this.copyTimer?.cancel?.(); } catch (_) {}
-    try {
-      this.copyTimer = (cx || this.host.cxRef)?.timer?.after?.(1500, (cx2) => {
-        if (this.host.closed || seq !== this.copySeq) return;
+    const timerObj = typeof cx?.timer?.after === "function"
+      ? cx.timer
+      : (typeof this.host.cxRef?.timer?.after === "function" ? this.host.cxRef.timer : null);
+    let armed = false;
+    if (timerObj) {
+      try {
+        this.copyTimer = timerObj.after(1500, (cx2) => resetCopied(cx2));
+        armed = true;
+      } catch (_) { armed = false; }
+    }
+    if (!armed) {
+      let ranCallback = false;
+      const started = this.host.spawn(async (cx2) => {
+        ranCallback = true;
+        const sleeper = typeof cx2?.sleep === "function" ? cx2
+          : (typeof cx?.sleep === "function" ? cx : this.host.cxRef);
+        if (typeof sleeper?.sleep === "function") await sleeper.sleep(1500);
+        resetCopied(cx2);
+      }, cx);
+      const hasAnySleep = typeof cx?.sleep === "function" || typeof this.host.cxRef?.sleep === "function";
+      if (!started || (!ranCallback && !hasAnySleep && typeof cx?.spawn === "function" && cx.spawn.length === 0)) {
         this.copiedFor = null;
-        if (typeof cx2?.notify === "function") {
-          try { cx2.notify(); } catch (_) {}
-        } else {
-          this.host.cxNotify();
-        }
-      });
-    } catch (_) {}
+        notifyView(cx);
+      }
+    }
   }
 
   copyPath(cx) {
@@ -1459,7 +1683,17 @@ class PanelMode {
 
   revealItem(item, pv, cx) {
     if (!item || this.host.closed) return;
-    this.host.spawn(async (cx2) => { await revealItem(item, pv, cx2 || cx); }, cx);
+    const key = this.previewKey(item);
+    this.host.spawn(async (cx2) => {
+      await revealItem(item, pv, cx2 || cx, () => {
+        if (item.relPath) { item.relPath = null; item.cacheFile = null; }
+        if (this.previewFor === key) {
+          this.preview = null;
+          this.previewFor = null;
+          this.host.cxNotify();
+        }
+      });
+    }, cx);
   }
 
   jumpItem(item, pv, cx) {
@@ -1489,9 +1723,9 @@ class PanelMode {
     // cached copy instantly — no re-download, no remote pull, works offline.
     const pv = this.preview;
     const pvKey = pv && pv.cacheFile && pv.relPath && pv.width
-      ? `${item.machine ?? ""}|${item.pathOrUrl}` : null;
+      ? this.previewKey(item) : null;
     if (pvKey && this.previewFor === pvKey) {
-      const promoted = await promoteCachedEntry(pv.cacheFile, { fs, appHomeDir: appHome(), writeTextFile }, Date.now() + PREVIEW_BUDGET_MS).catch(() => false);
+      const promoted = await promoteCachedEntry(pv.cacheFile, { fs, appHomeDir: cleanAppHome(), writeTextFile }, Date.now() + PREVIEW_BUDGET_MS).catch(() => false);
       // The promotion is async: invalidateOpen() (or a newer openSelected)
       // while it was suspended must early-return HERE too — an expired request
       // may never fall through to the popWindow below.
@@ -1534,9 +1768,10 @@ class PanelMode {
     if (!this.bare) body.bg(t.background).rounded(10).border_1().border_color(t.border);
 
     const liveCtx = liveTerminalContext();
-    const { focusCtx } = this.currentFocusCtx();
+    const { focusCtx } = this.currentFocusCtx(liveCtx);
     const focusTerm = focusCtx.terminal || null;
     const curInfo = focusTerm ? liveCtx.byAddr.get(focusTerm) : null;
+    const curProg = sanitizeProgram(curInfo?.program);
     const scopeLabel = this.scope === "current"
       ? (focusTerm ? shortTerminalId(focusTerm) : "Current")
       : "All";
@@ -1550,10 +1785,10 @@ class PanelMode {
       .on_click((_e, cx) => this.toggleScope(cx));
     if (this.scope === "current") {
       scopeBtn.bg(t.selected || t.hover).border_color(t.accent).text_color(t.accent).font_semibold();
-      if (curInfo?.program?.icon) {
-        scopeBtn.child(curInfo.program.tint
-          ? svg(curInfo.program.icon).size(12).flex_none().text_color(t.accent)
-          : image(curInfo.program.icon).size(12).flex_none());
+      if (curProg?.icon) {
+        scopeBtn.child(curProg.tint
+          ? svg(curProg.icon).size(12).flex_none().text_color(t.accent)
+          : image(curProg.icon).size(12).flex_none());
       }
       scopeBtn.child(scopeLabel);
     } else {
@@ -1667,7 +1902,7 @@ class PanelMode {
           .child(div().text_size(11).text_color(t.foreground).truncate().child(baseName(item.pathOrUrl)))
           .child(div().text_size(10).text_color(t.dim).truncate().child(item.pathOrUrl)))
         .when(active, (el) => el.child(h_flex().gap(2).flex_none().items_center()
-          .when(Boolean(item.terminal || extractAgyConversationId(item.pathOrUrl) || item.kind !== "url"),
+          .when(Boolean(item.terminal || pv?.terminal || extractAgyConversationId(item.pathOrUrl) || item.kind !== "url"),
             (g) => g.child(iconButton(`lp-row-jump-${i}`, "locate", "Jump to conversation", (cx) => this.jumpItem(item, pv, cx), t, { size: 20, iconSize: 12, rounded: 4 })))
           .child(iconButton(`lp-row-reveal-${i}`, "folder", revealTooltipFor(item, pv), (cx) => this.revealItem(item, pv, cx), t, { size: 20, iconSize: 12, rounded: 4 }))
           .child(iconButton(`lp-row-copy-${i}`, rowCopied ? "check" : "copy", rowCopied ? "Copied!" : "Copy path", (cx) => this.copyItem(item, cx), t, { size: 20, iconSize: 12, rounded: 4, color: rowCopied ? t.accent : t.muted, hoverColor: rowCopied ? t.accent : t.foreground }))))
@@ -1813,19 +2048,28 @@ export default class Loupe extends View {
   cxWriteToClipboard(text) { try { this.cxRef?.write_to_clipboard?.(text); } catch (_) { /* unavailable */ } }
   /** @returns {boolean} true only if cx.spawn actually scheduled the task. */
   spawn(fn, runCx = null) {
-    const cx = (typeof runCx?.spawn === "function" ? runCx : null) || (typeof this.cxRef?.spawn === "function" ? this.cxRef : null);
-    if (typeof cx?.spawn !== "function") return false;
-    try {
-      cx.spawn(async (cx2) => { this.cxRef = cx2; await fn(cx2); });
-      return true;
-    } catch (_) { return false; }
+    const candidates = [];
+    if (typeof runCx?.spawn === "function") candidates.push(runCx);
+    if (typeof this.cxRef?.spawn === "function" && this.cxRef !== runCx) candidates.push(this.cxRef);
+    for (const c of candidates) {
+      try {
+        c.spawn(async (cx2) => { if (cx2) this.cxRef = cx2; await fn(cx2); });
+        return true;
+      } catch (_) { /* try fallback cxRef */ }
+    }
+    return false;
   }
   async close() {
+    try { this.timer?.cancel?.(); } catch (_) {}
     this.closed = true;
     this.timer = null;
     try { this.panelMode?.copyTimer?.cancel?.(); } catch (_) {}
     try { this.windowMode?.copyTimer?.cancel?.(); } catch (_) {}
-    if (this.panelMode) { this.panelMode.scanGen++; this.panelMode.previewFor = null; }
+    if (this.panelMode) {
+      this.panelMode.scanGen++;
+      this.panelMode.inFlightGen = 0;
+      this.panelMode.previewFor = null;
+    }
   }
 
   render(cx) {

@@ -6,6 +6,28 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+Thanks to [@KOP-XIAO](https://github.com/KOP-XIAO) for contributing the gallery UX, conversation scope filtering, badge layout, and timestamp foundation in [#1](https://github.com/dorokuma/loupe/pull/1).
+
+### Added
+
+- **One-click `All` / `Current` conversation scope filter (`mods/loupe/discover.js`, `mods/loupe/main.js`)**: added a header scope pill in the `Loupe` side gallery (plus `toggle_scope`, `scope_current`, `scope_all`, and `refresh` commands) that filters between all recent images and the focused conversation's `TERM` output, active `AGY` brain session (last 30 days), and `HIST` records while skipping shared `CWD` files (#1).
+- **Native app icons, side-by-side terminal badges & rich hover tooltips (`mods/loupe/main.js`, `mods/loupe/icons/src-*.svg`, `mods/loupe/link.js`)**: gallery rows and the preview bar now show native app icons (`Antigravity`, `Codex`, tinted shell SVGs, and refreshed source fallback icons) beside short terminal ID badges with active-terminal accent highlighting, plus structured multi-line tooltips covering dimensions, size, source, app/terminal context, and created/modified/viewed timestamps (#1).
+- **Jump to conversation, cross-platform Reveal & `Copied!` feedback (`mods/loupe/main.js`, `mods/loupe/icons/locate.svg`, `mods/loupe/icons/folder.svg`, `mods/loupe/icons/check.svg`)**: added one-click **Jump to conversation** (`pane.focus` + `terminal.select` across soft-wrapped CJK rows and `AGY` session IDs), cross-platform **Reveal** in Finder / Windows Explorer / Linux file managers (or browser for URLs), and `1500ms` `Copied!` check-icon feedback (#1).
+
+### Changed
+
+- **Unified real-timestamp gallery ranking (`mods/loupe/discover.js`, `mods/loupe/cache.js`)**: `TERM` files are batch-statted (`batchStatFiles`), local/remote/Windows cache probes capture file birth and modification timestamps alongside `firstCachedAt`, and all sources rank together by real file time (first-cached time for web URLs) so re-viewing an older image never bumps it above newer output (#1).
+- **Short `Loupe` panel header & locked-window manual refresh (`mods/loupe/main.js`)**: shortened the panel header from `Loupe · Recent` to `Loupe` so controls never truncate in narrow sidebars, and allowed explicit Refresh/scope actions while background polling stays paused when the window is occluded (#1).
+
+### Fixed
+
+- **Truncated cache self-healing with zero-read fast hits (`mods/loupe/cache.js`)**: extended the POSIX `STAT_SCRIPT` probe to report cached copy byte lengths in the same subprocess and verified on-disk size before chunked remote fast-hits, repairing 0-byte or 24-byte header-truncated cache copies while keeping valid fast hits free of full-file reads; enforced transfer deadline checks on fast-hit early returns.
+- **In-place image overwrite freshness across `discover` and `PanelMode` (`mods/loupe/discover.js`, `mods/loupe/main.js`)**: sorted and deduplicated `HIST` entries newest-first, gated history cache/dimension inheritance on matching `mtimeSec` + `bytes`, and keyed `PanelMode` previews by `mtimeSec:bytes` so regenerated same-path images never display stale v1 thumbnails or 10-day-old timestamps.
+- **Conversation ID & program icon boundary hardening (`mods/loupe/discover.js`, `mods/loupe/cache.js`, `mods/loupe/main.js`)**: restricted `extractTerminalConversationIds` to single-segment safe IDs and blocked `-c` extraction on shells/interpreters/config CLIs (`sh`, `bash`, `codex`, `python`, etc.) to prevent path traversal in `discoverAgy`; exported strict `sanitizeProgram` icon whitelisting across `cache.js`, `discover.js`, and `main.js`; protected persisted `index.json` ownership from weak unique-`CWD` guesses.
+- **Cross-platform Windows Reveal, soft-wrap line jump & timer lifecycle (`mods/loupe/main.js`, `mods/loupe/discover.js`)**: switched Windows file/URL Reveal to Base64-encoded `powershell.exe` `Start-Process` (fixing comma-path truncation and false `explorer.exe` exit-code-1 warnings), narrowed `jumpToConversation` selection to the exact matched sub-rows with filename boundary checks, chunked `batchStatFiles` by 64 with Windows drive-letter folding, added `Copied!` fallback reset when `cx.timer` is absent, and cancelled `this.timer` in `Loupe.close()`.
+
 ## [0.1.8] - 2026-12-10
 
 ### Fixed

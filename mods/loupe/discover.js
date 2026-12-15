@@ -9,14 +9,24 @@
 //   local windows        `powershell.exe -NoProfile -NonInteractive -Command`
 //                        with Base64-encoded scan parameters (no quoting games).
 
-import { cacheDirOf, isGeneratedCacheName } from "./cache.js";
+import { cacheDirOf, isGeneratedCacheName, sanitizeProgram, utf8ToBase64, psQuote } from "./cache.js";
 
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg)$/i;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
+const SAFE_CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
+const NO_SHORT_C_BINS = new Set([
+  "sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh",
+  "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+  "python", "python.exe", "python3", "python3.exe",
+  "node", "node.exe", "codex", "codex.exe",
+  "ssh", "ssh.exe", "git", "git.exe", "docker", "docker.exe", "su",
+]);
 
 export function extractAgyConversationId(pathOrUrl) {
-  const m = String(pathOrUrl || "").match(/(?:\/|\\)(?:antigravity-cli|agy-cli)(?:\/|\\)brain(?:\/|\\)([A-Za-z0-9_-]{8,})(?:\/|\\)/i);
-  return m ? m[1] : null;
+  const m = String(pathOrUrl || "").match(/(?:\/|\\)(?:antigravity-cli|agy-cli)(?:\/|\\)brain(?:\/|\\)([A-Za-z0-9._-]{8,128})(?:\/|\\)/i);
+  if (!m) return null;
+  const id = m[1];
+  return SAFE_CONV_ID_RE.test(id) && !id.includes("..") ? id : null;
 }
 
 /**
@@ -29,7 +39,7 @@ export function extractTerminalConversationIds(term) {
   const add = (val) => {
     if (typeof val !== "string") return;
     const s = val.trim();
-    if (s.length >= 8 && !s.startsWith("-") && !ids.includes(s)) ids.push(s);
+    if (SAFE_CONV_ID_RE.test(s) && !s.includes("..") && !ids.includes(s)) ids.push(s);
   };
   const scanText = (txt) => {
     if (typeof txt !== "string" || !txt) return;
@@ -39,14 +49,20 @@ export function extractTerminalConversationIds(term) {
     if (ms) for (const m of ms) add(m);
   };
   const scanArgv = (argv) => {
-    if (!Array.isArray(argv)) return;
+    if (!Array.isArray(argv) || argv.length === 0) return;
+    const rawBin = String(argv[0] ?? "").trim();
+    const slash = Math.max(rawBin.lastIndexOf("/"), rawBin.lastIndexOf("\\"));
+    const baseBin = (slash >= 0 ? rawBin.slice(slash + 1) : rawBin).replace(/^-+/, "").toLowerCase();
+    const allowShortC = Boolean(baseBin) && !NO_SHORT_C_BINS.has(baseBin) && !/^python3?\.\d+(?:\.exe)?$/.test(baseBin);
     for (let i = 0; i < argv.length; i++) {
       const a = String(argv[i] ?? "");
       if (!a) continue;
       scanText(a);
       const eq = a.match(/^--?(?:conversation|resume|session(?:-id)?)=([^=\s]+)$/i);
       if (eq) { add(eq[1]); continue; }
-      if (/^(?:--?(?:conversation|resume|session(?:-id)?)|-c|resume)$/i.test(a) && i + 1 < argv.length) {
+      const isLongFlag = /^(?:--?(?:conversation|resume|session(?:-id)?)|resume)$/i.test(a);
+      const isShortC = a === "-c" && allowShortC;
+      if ((isLongFlag || isShortC) && i + 1 < argv.length) {
         add(String(argv[i + 1] ?? ""));
       }
     }
@@ -485,40 +501,6 @@ async function scanDirs(exec, dirs, { maxDepth, days, on = null, fs = null, home
   return results;
 }
 
-/** Base64-encode a string's UTF-8 bytes in pure QuickJS (no btoa/Buffer). */
-function utf8ToBase64(str) {
-  const bytes = [];
-  for (let i = 0; i < str.length; i++) {
-    let cp = str.charCodeAt(i);
-    if (cp < 0x80) bytes.push(cp);
-    else if (cp < 0x800) { bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f)); }
-    else if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < str.length) {
-      const lo = str.charCodeAt(i + 1);
-      if (lo >= 0xdc00 && lo <= 0xdfff) {
-        cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
-        i++;
-        bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
-      } else { bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
-    } else { bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f)); }
-  }
-  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  let out = "";
-  for (let i = 0; i < bytes.length; i += 3) {
-    const b0 = bytes[i], b1 = bytes[i + 1], b2 = bytes[i + 2];
-    out += alphabet[b0 >> 2];
-    out += alphabet[((b0 & 3) << 4) | ((b1 == null ? 0 : b1) >> 4)];
-    out += b1 == null ? "=" : alphabet[((b1 & 15) << 2) | ((b2 == null ? 0 : b2) >> 6)];
-    out += b2 == null ? "=" : alphabet[b2 & 63];
-  }
-  return out;
-}
-
-/** PowerShell single-quote escaping (' -> '') for embedding inside a script. */
-function psQuote(s) {
-  // Escape only: callers wrap the result in single quotes themselves.
-  return String(s).replace(/'/g, "''");
-}
-
 /**
  * Local Windows scan: one `powershell.exe -NoProfile -NonInteractive` call per
  * directory, with the payload handed over as Base64 (no quoting games, UTF-8
@@ -563,7 +545,7 @@ function buildWindowsStatCommand(paths) {
     "  try{",
     "    $f=[IO.FileInfo]::new($p);",
     "    if($f.Exists -and $f.Length -gt 0){",
-    "      '{0}\t{1}\t{2}\t{3}' -f [Math]::Floor(($f.CreationTimeUtc-[DateTime]'1970-01-01').TotalSeconds),[Math]::Floor(($f.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds),$f.Length,$f.FullName",
+    "      '{0}\t{1}\t{2}\t{3}' -f [Math]::Floor(($f.CreationTimeUtc-[DateTime]'1970-01-01').TotalSeconds),[Math]::Floor(($f.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds),$f.Length,$p",
     "    }",
     "  }catch{ }",
     "}",
@@ -573,51 +555,61 @@ function buildWindowsStatCommand(paths) {
 const BATCH_STAT_MACOS =
   'n=$#; while [ "$n" -gt 0 ]; do p=$1; shift; n=$((n - 1)); [ -f "$p" ] && [ -s "$p" ] && set -- "$@" "$p"; done; ' +
   '[ "$#" -gt 0 ] || exit 0; ' +
-  'stat -f "%B\t%m\t%z\t%N" -- "$@" 2>/dev/null';
+  'stat -f "%B\t%m\t%z\t%N" -- "$@" 2>/dev/null || true';
 
 const BATCH_STAT_POSIX =
   'n=$#; while [ "$n" -gt 0 ]; do p=$1; shift; n=$((n - 1)); [ -f "$p" ] && [ -s "$p" ] && set -- "$@" "$p"; done; ' +
   '[ "$#" -gt 0 ] || exit 0; ' +
-  'if stat -c "%Y" -- "$1" >/dev/null 2>&1; then stat -c "%W\t%Y\t%s\t%n" -- "$@" 2>/dev/null; ' +
-  'else stat -f "%B\t%m\t%z\t%N" -- "$@" 2>/dev/null; fi';
+  'if stat -c "%Y" / >/dev/null 2>&1; then stat -c "%W\t%Y\t%s\t%n" -- "$@" 2>/dev/null || true; ' +
+  'else stat -f "%B\t%m\t%z\t%N" -- "$@" 2>/dev/null || true; fi';
+
+const BATCH_STAT_CHUNK = 64;
 
 /**
- * Batch-stat candidate files in one invocation. Returns Map<path, meta|null> on
+ * Batch-stat candidate files in bounded chunks. Returns Map<path, meta|null> on
  * success, or null if the probe failed or exec is unavailable.
  */
 export async function batchStatFiles(exec, paths, { on = null, platform = "linux" } = {}) {
-  const list = (Array.isArray(paths) ? paths : []).filter((p) => typeof p === "string" && p.length > 0);
+  const list = (Array.isArray(paths) ? paths : []).filter(
+    (p) => typeof p === "string" && p.length > 0 && !/[\r\n\0]/.test(p),
+  );
   if (list.length === 0) return new Map();
   if (typeof exec !== "function") return null;
   const isRemote = on != null;
+  const out = new Map();
+  let anyOk = false;
   try {
-    let res;
-    if (!isRemote && platform === "windows") {
-      res = await exec("powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", buildWindowsStatCommand(list)],
-        { timeout: 10000 });
-    } else {
-      const script = !isRemote && platform === "macos" ? BATCH_STAT_MACOS : BATCH_STAT_POSIX;
-      const opts = isRemote ? { on, timeout: 8000 } : { timeout: 8000 };
-      res = await exec("sh", ["-c", script, "loupe-term-stat", ...list], opts);
-    }
-    if (!res || res.code !== 0) return null;
-    const out = new Map();
-    for (const line of String(res.stdout || "").split(/\r?\n/)) {
-      if (!line) continue;
-      const entry = parseFindLine(line);
-      if (entry) {
-        out.set(entry.path, {
-          createdAtSec: entry.createdAtSec,
-          mtimeSec: entry.mtimeSec,
-          bytes: entry.bytes,
-        });
-      } else if (line.indexOf("\t") < 0) {
-        // Legacy mock fallback echoing plain existing paths.
-        out.set(line, null);
+    for (let off = 0; off < list.length; off += BATCH_STAT_CHUNK) {
+      const chunk = list.slice(off, off + BATCH_STAT_CHUNK);
+      const requestedSet = new Set(chunk);
+      let res;
+      if (!isRemote && platform === "windows") {
+        res = await exec("powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-Command", buildWindowsStatCommand(chunk)],
+          { timeout: 10000 });
+      } else {
+        const script = !isRemote && platform === "macos" ? BATCH_STAT_MACOS : BATCH_STAT_POSIX;
+        const opts = isRemote ? { on, timeout: 8000 } : { timeout: 8000 };
+        res = await exec("sh", ["-c", script, "loupe-term-stat", ...chunk], opts);
+      }
+      if (!res || res.code !== 0) continue;
+      anyOk = true;
+      for (const line of String(res.stdout || "").split(/\r?\n/)) {
+        if (!line) continue;
+        const entry = parseFindLine(line);
+        if (entry) {
+          out.set(entry.path, {
+            createdAtSec: entry.createdAtSec,
+            mtimeSec: entry.mtimeSec,
+            bytes: entry.bytes,
+          });
+        } else if (line.indexOf("\t") < 0 && requestedSet.has(line)) {
+          // Legacy mock fallback echoing plain existing paths.
+          out.set(line, null);
+        }
       }
     }
-    return out;
+    return anyOk ? out : null;
   } catch (_) {
     return null;
   }
@@ -664,7 +656,14 @@ export async function discoverRecentImages({
   }
   const machine = focusCtx.machine ?? null;
   const isWindows = machine === null && platform === "windows";
-  const foldPath = (p) => (/^[A-Za-z]:[\\/]/.test(p) ? p.replace(/\\/g, "/") : normalizePath(p));
+  const foldPath = (p) => {
+    if (typeof p !== "string") return "";
+    if (/^[A-Za-z]:[\\/]/.test(p)) {
+      const norm = normalizeWindowsPath(p.replace(/\\/g, "/"));
+      return norm.charAt(0).toLowerCase() + norm.slice(1);
+    }
+    return normalizePath(p);
+  };
   const dedupeKey = (m, p) => `${m ?? "local"}|${foldPath(p)}`;
 
   const cwdMap = new Map();
@@ -695,7 +694,7 @@ export async function discoverRecentImages({
     }
     if (!bestList || bestList.length !== 1) return null;
     const owner = bestList[0];
-    return { terminal: owner.address, program: owner.program || null };
+    return { terminal: owner.address, program: sanitizeProgram(owner.program) };
   };
 
   let remoteHomePromise = null;
@@ -713,6 +712,11 @@ export async function discoverRecentImages({
       if (existing) {
         if (entry.source === "terminal" && existing.source !== "terminal") {
           existing.source = "terminal";
+        }
+        if (existing.weakOwner && entry.source === "hist" && (entry.terminal || entry.program)) {
+          if (entry.terminal) existing.terminal = entry.terminal;
+          if (entry.program) existing.program = entry.program;
+          existing.weakOwner = false;
         }
         if (!existing.terminal && entry.terminal) existing.terminal = entry.terminal;
         if (!existing.raw && entry.raw) existing.raw = entry.raw;
@@ -737,16 +741,24 @@ export async function discoverRecentImages({
             }
           }
         }
-        // Carry cached preview metadata when history matches an active item.
-        if (!existing.relPath && entry.relPath) {
-          existing.relPath = entry.relPath;
-          existing.cacheFile = entry.cacheFile;
+        // Carry cached preview metadata ONLY when history matches the SAME file
+        // version (or URL / un-statted item); never graft stale v1 dimensions
+        // and cacheFile onto an overwritten v2 file.
+        const sameVersion =
+          existing.kind === "url" ||
+          !existing.hasRealStat ||
+          (entry.mtimeSec > 0 && entry.bytes > 0 && existing.mtimeSec === entry.mtimeSec && existing.bytes === entry.bytes);
+        if (sameVersion) {
+          if (!existing.relPath && entry.relPath) {
+            existing.relPath = entry.relPath;
+            existing.cacheFile = entry.cacheFile;
+          }
+          if (!existing.width && entry.width) existing.width = entry.width;
+          if (!existing.height && entry.height) existing.height = entry.height;
+          if (!existing.format && entry.format) existing.format = entry.format;
+          if (!existing.firstCachedAt && entry.firstCachedAt) existing.firstCachedAt = entry.firstCachedAt;
+          if (!existing.lastAccessedAt && entry.lastAccessedAt) existing.lastAccessedAt = entry.lastAccessedAt;
         }
-        if (!existing.width && entry.width) existing.width = entry.width;
-        if (!existing.height && entry.height) existing.height = entry.height;
-        if (!existing.format && entry.format) existing.format = entry.format;
-        if (!existing.firstCachedAt && entry.firstCachedAt) existing.firstCachedAt = entry.firstCachedAt;
-        if (!existing.lastAccessedAt && entry.lastAccessedAt) existing.lastAccessedAt = entry.lastAccessedAt;
       }
       return;
     }
@@ -766,7 +778,7 @@ export async function discoverRecentImages({
       const refs = extractTerminalImageRefs(res.stdout, {
         cwd: focusCtx.cwd, homeDir: refsHome ?? "", appHomeDir,
       });
-      const focusProg = termByAddr.get(focusCtx.terminal)?.program || null;
+      const focusProg = sanitizeProgram(termByAddr.get(focusCtx.terminal)?.program);
       const fileRefs = refs.filter((r) => r && r.kind !== "url" && r.pathOrUrl);
       let existingSet = null;
       let statMap = null;
@@ -861,11 +873,13 @@ export async function discoverRecentImages({
       const convDirs = [];
       for (const b of brains) {
         for (const cid of focusConvSet) {
+          if (!cid || cid.includes("/") || cid.includes("\\") || cid.includes("..") || !SAFE_CONV_ID_RE.test(cid)) continue;
           convDirs.push(`${b}${sep}${cid}`);
         }
       }
+      if (convDirs.length === 0) return [];
       const localDirs = await scanDirs(exec, convDirs, { maxDepth: 2, days: 30, fs, homeDir, appHomeDir, platform });
-      const focusProg = termByAddr.get(focusTerm)?.program || null;
+      const focusProg = sanitizeProgram(termByAddr.get(focusTerm)?.program);
       return localDirs.map((e) => ({
         ...e,
         kind: "file",
@@ -882,7 +896,7 @@ export async function discoverRecentImages({
     return localDirs.map((e) => {
       const convId = extractAgyConversationId(e.path);
       const tid = convId ? (convToTerminal.get(convId) || null) : null;
-      const prog = tid ? (termByAddr.get(tid)?.program || null) : null;
+      const prog = tid ? sanitizeProgram(termByAddr.get(tid)?.program) : null;
       return {
         ...e,
         kind: "file",
@@ -919,7 +933,8 @@ export async function discoverRecentImages({
         machine,
         source: "cwd",
         terminal: owner?.terminal || null,
-        program: owner?.program || null,
+        program: sanitizeProgram(owner?.program),
+        weakOwner: Boolean(owner),
         hasRealStat: true,
       };
     });
@@ -944,9 +959,14 @@ export async function discoverRecentImages({
         if (typeof fs.exists !== "function") return true;
         try { return !!(await fs.exists(p)); } catch (_) { return false; }
       };
-      for (const e of entries) {
-        if (!e || e.previewOnly === true || typeof e.original !== "string" || !e.original) continue;
-        if (!isGeneratedCacheName(e.cacheFile)) continue;
+      const sortedEntries = entries
+        .filter((e) => e && e.previewOnly !== true && typeof e.original === "string" && e.original && isGeneratedCacheName(e.cacheFile))
+        .sort((a, b) => (
+          ((Number(b?.mtimeSec) || 0) - (Number(a?.mtimeSec) || 0)) ||
+          ((Number(b?.lastAccessedAt) || 0) - (Number(a?.lastAccessedAt) || 0))
+        ));
+      const histSeen = new Set();
+      for (const e of sortedEntries) {
         const isUrl = /^https?:\/\//i.test(e.original);
         if (!isUrl && isExcludedAgentImage(e.original, { homeDir, appHomeDir })) continue;
         const convId = !isUrl ? extractAgyConversationId(e.original) : null;
@@ -954,9 +974,12 @@ export async function discoverRecentImages({
           ? e.terminal
           : (convId ? (convToTerminal.get(convId) || null) : null);
         if (currentOnly && !(itemTerm === focusTerm || (convId && focusConvSet.has(convId)))) continue;
+        const hKey = dedupeKey(e.machine ?? null, e.original);
+        if (histSeen.has(hKey)) continue;
         const hasCache = cacheNames ? cacheNames.has(e.cacheFile) : await probeExists(`${cacheDir}/${e.cacheFile}`);
         const rescue = !hasCache && !isUrl && !e.machine ? await probeExists(e.original) : false;
         if (!hasCache && !rescue) continue;
+        histSeen.add(hKey);
         const firstCachedAt = Number(e.firstCachedAt) > 0 ? Number(e.firstCachedAt) : 0;
         const lastAccessedAt = Number(e.lastAccessedAt) > 0 ? Number(e.lastAccessedAt) : 0;
         const rawMtime = Number(e.mtimeSec) > 0 ? Math.floor(Number(e.mtimeSec)) : 0;
@@ -965,15 +988,8 @@ export async function discoverRecentImages({
           (firstCachedAt > 0 ? Math.floor(firstCachedAt / 1000) : 0) ||
           (lastAccessedAt > 0 ? Math.floor(lastAccessedAt / 1000) : 0);
         const createdAtSec = rawCreated || mtimeSec;
-        const storedProg = e.program && typeof e.program === "object"
-          ? {
-              key: typeof e.program.key === "string" ? e.program.key : "",
-              name: typeof e.program.name === "string" ? e.program.name : "",
-              icon: typeof e.program.icon === "string" ? e.program.icon : null,
-              tint: e.program.tint === true,
-            }
-          : null;
-        const liveProg = itemTerm ? (termByAddr.get(itemTerm)?.program || null) : null;
+        const storedProg = sanitizeProgram(e.program);
+        const liveProg = itemTerm ? sanitizeProgram(termByAddr.get(itemTerm)?.program) : null;
         const item = {
           kind: isUrl ? "url" : "file",
           pathOrUrl: e.original,
@@ -989,7 +1005,7 @@ export async function discoverRecentImages({
           format: typeof e.format === "string" ? e.format : "",
           terminal: itemTerm,
           convId,
-          program: liveProg || (storedProg && (storedProg.icon || storedProg.key) ? storedProg : null),
+          program: liveProg || storedProg || null,
           raw: typeof e.raw === "string" && e.raw ? e.raw : null,
           hasRealStat: rawMtime > 0 || rawCreated > 0,
         };

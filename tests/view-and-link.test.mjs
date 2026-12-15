@@ -2309,8 +2309,10 @@ test("main.js: Reveal opens local files (macOS/Windows/Linux), URLs (cx.open_url
   const flush = () => new Promise((r) => setImmediate(r));
   for (const [platform, targetPath, expCmd, expArgs] of [
     ["macos", "/tmp/shot.png", "open", ["-R", "/tmp/shot.png"]],
-    ["windows", "C:/work/shot.png", "explorer.exe", ["/select,C:\\work\\shot.png"]],
+    ["macos", "-dash.png", "open", ["-R", "./-dash.png"]],
+    ["windows", "C:/work/shot, final.png", "powershell.exe", null],
     ["linux", "/work/dir/shot.png", "xdg-open", ["/work/dir"]],
+    ["linux", "-dashdir/shot.png", "xdg-open", ["./-dashdir"]],
   ]) {
     const execCalls = [];
     const { store, fs } = fsMock();
@@ -2328,7 +2330,17 @@ test("main.js: Reveal opens local files (macOS/Windows/Linux), URLs (cx.open_url
     inst.windowMode.revealCurrent(cx);
     await flush();
     await flush();
-    assert.deepEqual(execCalls[0].slice(0, 2), [expCmd, expArgs], `${platform} reveal command`);
+    if (platform === "windows") {
+      assert.equal(execCalls[0][0], "powershell.exe", "windows reveal uses powershell.exe");
+      assert.deepEqual(execCalls[0][1].slice(0, 3), ["-NoProfile", "-NonInteractive", "-Command"]);
+      const psCmd = execCalls[0][1][3];
+      const b64 = Buffer.from(targetPath, "utf8").toString("base64");
+      assert.ok(psCmd.includes(`FromBase64String('${b64}')`), "windows reveal passes comma path via Base64");
+      assert.ok(psCmd.includes("Start-Process -FilePath 'explorer.exe'") && psCmd.includes("exit 0"), "windows reveal wraps explorer.exe /select and exits 0");
+      assert.equal(herdr.calls.some(([c]) => c === "notify"), false, "comma path on windows produces zero warning");
+    } else {
+      assert.deepEqual(execCalls[0].slice(0, 2), [expCmd, expArgs], `${platform} reveal command`);
+    }
   }
 
   // HTTP(S) URL: uses cx.open_url when present, OS exec fallback when absent
@@ -2723,3 +2735,153 @@ test("main.js PanelMode: explicit refresh and scope commands work when window is
     if (tasks[0]) await tasks[0];
   }
 });
+
+test("main.js PanelMode: in-place v1->v2 overwrite refreshes inline preview and Quick Look popup to v2; scrubs dirty icons and preserves HIST creator", async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  const { store, fs } = fsMock();
+  store.set("/proj", true);
+  store.set("/proj/plot.png", PNG); // v1: 3x5
+  let fileMtime = 1700001000;
+  let currentBytes = PNG;
+  const agyProg = { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false };
+  const dirtyProg = { key: "shell", name: "zsh", icon: "../../evil.png", tint: true };
+
+  const herdr = herdrMock({
+    props: () => ({}),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+    focused: () => ({ space: "s1", terminal: "t-zsh", cwd: "/proj" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    terminals: () => [{ address: "t-zsh", state: "live", cwd: "/proj", program: dirtyProg }],
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    exec: async (cmd, args) => {
+      if (cmd === "find" && args[0] === "/proj") {
+        return { code: 0, stdout: `${fileMtime}\t${fileMtime}\t${currentBytes.length}\t/proj/plot.png\n`, stderr: "" };
+      }
+      if (cmd === "sh" && args[2] === "loupe-alloc") {
+        if (store.has(args[3])) return { code: 9, stdout: "", stderr: "" };
+        store.set(args[3], new Uint8Array(0));
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `${fileMtime}\t${currentBytes.length}\t${fileMtime}\n`, stderr: "" };
+      if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], currentBytes); return { code: 0, stdout: `${currentBytes.length}\n`, stderr: "" }; }
+      if (cmd === "rm") { store.delete(args[args.length - 1]); return { code: 0, stdout: "", stderr: "" }; }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  }, store);
+
+  const tr = makeTrackers();
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...tr.ui }, { fresh: true })).namespace;
+  let periodicCancelled = 0;
+  const tasks = [];
+  const cx = {
+    focus_handle: () => ({ focus() {} }),
+    notify() {},
+    timer: { every() { return { cancel() { periodicCancelled++; } }; } },
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+    write_to_clipboard() {},
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  try {
+    // Pre-seed v1 as created by t-orig (Antigravity) in viewing history
+    const link = (await loadModule("link.js", makeContext(), {
+      herdr: herdrMock({ exec: herdr.exec, panes: () => [{ id: "p0", terminal: "t-orig", program: agyProg }] }, store),
+      "fs/promises": fs,
+    }, { fresh: true })).namespace;
+    await link.handleLink({ link: { kind: "file", raw: "/proj/plot.png", path: "/proj/plot.png" }, source: { terminal: "t-orig", machine: null, cwd: "/proj" } });
+
+    // 1) Initial PanelMode render previews v1 (3x5); weak CWD owner t-zsh does NOT overwrite t-orig in index.json; dirty icon never rendered
+    inst.panelMode.scope = "current";
+    tr.reset();
+    inst.render(cx);
+    assert.equal(tr.calls.some(([, v]) => typeof v === "string" && v.includes("evil")), false, "dirty scope pill icon blocked");
+    inst.panelMode.setScope("all", cx, { force: true });
+    for (let i = 0; i < 12; i++) await flush();
+    assert.deepEqual([inst.panelMode.preview?.width, inst.panelMode.preview?.height], [3, 5]);
+    const idxV1 = JSON.parse(store.get("/root/.config/herdr-app/data/loupe/index.json")).entries[0];
+    assert.equal(idxV1.terminal, "t-orig", "weak CWD preview did not clobber persisted t-orig owner");
+    assert.equal(idxV1.program.key, "antigravity");
+
+    // 2) Overwrite /proj/plot.png in place with v2 (9x7 PNG_B, new mtime) and refresh: both inline preview and openSelected() show v2!
+    const paddedV2 = new Uint8Array(PNG_B.length + 8);
+    paddedV2.set(PNG_B, 0);
+    currentBytes = paddedV2;
+    fileMtime = 1700009000;
+    store.set("/proj/plot.png", paddedV2);
+
+    inst.panelMode.refresh(cx, { force: true });
+    for (let i = 0; i < 14; i++) await flush();
+    assert.deepEqual([inst.panelMode.preview?.width, inst.panelMode.preview?.height], [9, 7], "inline preview updated to v2 dimensions");
+
+    await inst.panelMode.openSelected();
+    for (let i = 0; i < 10; i++) await flush();
+    const pop = herdr.calls.filter(([c]) => c === "openOverlay").at(-1)?.[1];
+    assert.deepEqual([pop?.props?.item?.width, pop?.props?.item?.height], [9, 7], "double-click / Quick Look opens v2, never stale v1");
+  } finally {
+    await inst.close();
+    assert.equal(periodicCancelled, 1, "Loupe.close() cancels the periodic refresh timer");
+    await Promise.allSettled(tasks);
+  }
+});
+
+test("main.js: soft-wrapped 24-row paragraph selects only matched sub-row, enforces filename boundaries, and Copied! resets without cx.timer", async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  const toCells = (s) => Array.from(s).map((ch) => ({ text: ch, wide: false }));
+
+  // 1) 24-row soft-wrapped paragraph + boundary false-positives (/work/a.png.bak and 21.png)
+  const paraRows = Array.from({ length: 24 }, (_, i) => ({
+    cells: toCells(i === 0 ? "Saved output to /work/1.png and continuing long log..." : `wrapped prose line ${i} with 21.png and /work/1.png.bak `),
+    wrapped: i < 23,
+  }));
+  const rows = [
+    { cells: toCells("earlier 21.png and /work/1.png.bak"), wrapped: false },
+    ...paraRows,
+    { cells: toCells("later mention of 21.png and /work/1.png.bak"), wrapped: false },
+  ];
+  const item = { kind: "file", pathOrUrl: "/work/1.png", displayPath: "/work/1.png", relPath: "data/loupe/x.png", width: 3, height: 5, bytes: 26, machine: null };
+  const herdr = herdrMock({
+    props: () => ({ mode: "window", overlay: "ov1", item }),
+    panes: () => [
+      { id: "p-other", terminal: "t-other", scroll: { offset: 0 }, cwd: "/work2" },
+      { id: "p-main", terminal: "t-main", scroll: { offset: 0 }, cwd: "/work" },
+    ],
+    terminals: () => [{ address: "t-other" }, { address: "t-main" }],
+    terminalRows: (tid, from, count) => {
+      const src = tid === "t-other"
+        ? [{ cells: toCells("wrong dir 1.png"), wrapped: false }]
+        : rows;
+      return { total: src.length, rows: src.slice(from, from + count) };
+    },
+  });
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock().fs, ...gpui([]) }, { fresh: true })).namespace;
+  let sleepResolve = null;
+  const cx = {
+    focus_handle: () => ({ focus() {} }),
+    notify() {},
+    write_to_clipboard() {},
+    sleep: () => new Promise((r) => { sleepResolve = r; }),
+    spawn(fn) { Promise.resolve().then(() => fn(cx)); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  inst.windowMode.jumpCurrent(cx);
+  await flush();
+  const runs = JSON.parse(JSON.stringify(herdr.calls.filter(([c]) => c === "run").map(([, cmd, payload]) => [cmd, payload])));
+  assert.deepEqual(runs[0], ["pane.focus", { terminal: "t-main" }], "/work2 excluded by directory boundary check");
+  assert.deepEqual(runs[1], ["terminal.select", {
+    terminal: "t-main",
+    at: { row: 1, col: 0 },
+    to: { row: 1, col: paraRows[0].cells.length - 1 },
+    mode: "line",
+  }], "selects ONLY physical row 1..1 (not 1..24), and ignores later 21.png / 1.png.bak");
+
+  // 2) Copied! fallback when cx.timer is absent: resets via cx.sleep(1500) without wedging
+  inst.windowMode.copyPath(cx);
+  assert.equal(inst.windowMode.copied, true, "copied becomes true while sleep fallback awaits");
+  await flush();
+  assert.equal(typeof sleepResolve, "function", "fell back to cx.sleep when cx.timer was absent");
+  sleepResolve();
+  await flush();
+  assert.equal(inst.windowMode.copied, false, "Copied! resets cleanly after sleep fallback resolves");
+});
+
