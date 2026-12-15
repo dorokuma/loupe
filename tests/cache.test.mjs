@@ -1549,4 +1549,251 @@ test("existing copy reuse: equal-length DIFFERENT bytes are repaired, identical 
   assert.equal(item.bytes, PNG.length);
 });
 
+test("3-col stat persists createdAtSec/mtimeSec/firstCachedAt/terminal/raw and preserves file timestamps on re-access/promote", async () => {
+  const { cacheImageSource, promoteCachedEntry } = await loadCache();
+  const { fs, store } = memFs({ "/tmp/ts.png": PNG });
+  let now = 1_700_010_000_000;
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mod = (await loadModule("cache.js", ctx, {})).namespace;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1700005000\t${PNG.length}\t1700001000\n`, stderr: "" };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  const first = await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/ts.png", machine: null, previewOnly: true, terminal: "t5", raw: "./ts.png" },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(first.createdAtSec, 1700001000);
+  assert.equal(first.mtimeSec, 1700005000);
+  assert.equal(first.firstCachedAt, 1_700_010_000_000);
+  assert.equal(first.terminal, "t5");
+  assert.equal(first.raw, "./ts.png");
+
+  // Promote after 10 minutes: previewOnly flips to false and lastAccessedAt advances,
+  // while createdAtSec/mtimeSec/firstCachedAt/terminal/raw remain unchanged.
+  now += 600_000;
+  const ok = await mod.promoteCachedEntry(first.cacheFile, { fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+  assert.equal(ok, true);
+  const idx = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
+  assert.equal(idx.entries[0].previewOnly, false);
+  assert.equal(idx.entries[0].createdAtSec, 1700001000);
+  assert.equal(idx.entries[0].mtimeSec, 1700005000);
+  assert.equal(idx.entries[0].firstCachedAt, 1_700_010_000_000);
+  assert.equal(idx.entries[0].lastAccessedAt, 1_700_010_600_000);
+  assert.equal(idx.entries[0].terminal, "t5");
+  assert.equal(idx.entries[0].raw, "./ts.png");
+});
+
+test("fast cache-hit path skips full-file read and throttles index.json writes within ACCESS_TOUCH_INTERVAL_MS", async () => {
+  const { fs, store } = memFs({ "/tmp/fast.png": PNG });
+  let now = 1_700_020_000_000;
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mod = (await loadModule("cache.js", ctx, {})).namespace;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1700002000\t${PNG.length}\t1700001000\n`, stderr: "" };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+
+  const first = await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/fast.png", machine: null, previewOnly: true },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  const dest = `${APP}/data/loupe/${first.cacheFile}`;
+  const destReads = [];
+  let indexWrites = 0;
+  const origRead = fs.readFile;
+  fs.readFile = async (p, enc) => { if (p === dest) destReads.push(p); return origRead(p, enc); };
+  const origWtf = fs.writeTextFile;
+  fs.writeTextFile = async (p, text, expected) => { indexWrites++; return origWtf(p, text, expected); };
+
+  // Within 60s with previewOnly=true: fast-hit skips reading image bytes AND skips index rewrite.
+  now += 5_000;
+  const second = await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/fast.png", machine: null, previewOnly: true },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(destReads.length, 0, "fast-hit avoids reading full cached image bytes");
+  assert.equal(indexWrites, 0, "fast-hit throttles index.json writes within 60s");
+  assert.equal(second.width, 3);
+  assert.equal(second.createdAtSec, 1700001000);
+
+  // Active open (previewOnly=false) still commits promotion while skipping full image read.
+  now += 5_000;
+  await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/fast.png", machine: null, previewOnly: false, terminal: "t9" },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(destReads.length, 0, "promotion commit from valid cache still skips reading image bytes");
+  assert.equal(indexWrites, 1, "active open promotes previewOnly flag in index.json");
+  const idxAfterPromote = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
+  assert.equal(idxAfterPromote.entries[0].previewOnly, false);
+  assert.equal(idxAfterPromote.entries[0].terminal, "t9");
+
+  // Past ACCESS_TOUCH_INTERVAL_MS (60s): fast-hit refreshes lastAccessedAt in index.json.
+  now += 61_000;
+  await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/fast.png", machine: null, previewOnly: true },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(destReads.length, 0, "still skips full image read");
+  assert.equal(indexWrites, 2, "past 60s updates lastAccessedAt in index.json");
+});
+
+test("persist and sanitize program metadata in index.json; reject unsafe icon paths", async () => {
+  const { cacheImageSource } = await loadCache();
+  const { fs, store } = memFs({ "/tmp/prog1.png": PNG, "/tmp/prog2.png": PNG });
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1700000100\t${PNG.length}\t1700000050\n`, stderr: "" };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+
+  const validProg = { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false };
+  const r1 = await cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/prog1.png", machine: null, terminal: "t11", program: validProg },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(r1.program)), validProg);
+  const idx = JSON.parse(store.get(`${APP}/data/loupe/index.json`));
+  assert.deepEqual(idx.entries[0].program, validProg);
+
+  const evilProg = { key: "evil", name: "Evil", icon: "../../etc/passwd.svg", tint: true };
+  const r2 = await cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/prog2.png", machine: null, terminal: "t12", program: evilProg },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(r2.program.icon, null, "traversal icon path rejected");
+  assert.equal(r2.program.key, "evil");
+});
+
+test("real subprocess & disk: 0-byte and 24-byte truncated cached copies self-heal even when index.json matches tryFastCacheHit", async () => {
+  const { execFile } = await import("node:child_process");
+  const { cacheImageSource } = await loadCache();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "lp-trunc-real-"));
+  try {
+    const src = path.join(root, "real-plot.png");
+    fs.writeFileSync(src, PNG);
+    const runProc = (cmd, args) => new Promise((resolve) => {
+      execFile(cmd, args, { encoding: "utf8" }, (err, stdout = "", stderr = "") => {
+        resolve({ code: err ? (typeof err.code === "number" ? err.code : 1) : 0, stdout, stderr });
+      });
+    });
+    const realFs = {
+      mkdir: (p, o) => fs.promises.mkdir(p, o),
+      exists: async (p) => { try { await fs.promises.access(p); return true; } catch (_) { return false; } },
+      readFile: (p, enc) => fs.promises.readFile(p, enc),
+      writeFile: (p, c) => fs.promises.writeFile(p, c),
+      unlink: (p) => fs.promises.unlink(p),
+      readdir: (p) => fs.promises.readdir(p),
+    };
+    const writeTextFile = async (p, text, expected) => {
+      let cur = null;
+      try { cur = await fs.promises.readFile(p, "utf8"); } catch (_) { cur = null; }
+      if (cur !== expected) throw new Error("stale snapshot");
+      await fs.promises.writeFile(p, text, "utf8");
+      return null;
+    };
+    const deps = {
+      exec: runProc,
+      fs: realFs,
+      appHomeDir: root + (process.platform === "win32" ? "\\" : "/"),
+      platform: process.platform === "win32" ? "windows" : "linux",
+      writeTextFile,
+    };
+    const first = await cacheImageSource({ kind: "file", pathOrUrl: src, machine: null }, deps);
+    const cachedDiskPath = path.join(root, "data", "loupe", first.cacheFile);
+    assert.equal(fs.readFileSync(cachedDiskPath).length, PNG.length);
+
+    // Truncate cached copy on disk to 0B and 24B while index.json still claims full 26B + dimensions.
+    for (const badBytes of [new Uint8Array(0), PNG.slice(0, 24)]) {
+      fs.writeFileSync(cachedDiskPath, badBytes);
+      assert.equal(fs.statSync(cachedDiskPath).size, badBytes.length);
+      const healed = await cacheImageSource({ kind: "file", pathOrUrl: src, machine: null, previewOnly: true }, deps);
+      assert.equal(healed.bytes, PNG.length);
+      assert.equal(Buffer.compare(fs.readFileSync(cachedDiskPath), Buffer.from(PNG)), 0, `repaired ${badBytes.length}B truncated cache file`);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("weakAttribution preserves index.json creator, strong attribution upgrades icon within 60s, and fast-hit checks deadline", async () => {
+  let now = 1_700_050_000_000;
+  const ctx = makeContext({ Date: { now: () => now } });
+  const { cacheImageSource, sanitizeProgram, CHUNK_BYTES, makeCacheFileName } = (await loadModule("cache.js", ctx, {})).namespace;
+
+  assert.equal(sanitizeProgram({ key: "  ", icon: "./bad.svg" }), null);
+  assert.equal(sanitizeProgram({ key: "x", icon: "icons//bad.svg" }).icon, null);
+  assert.equal(sanitizeProgram({ key: "x", icon: "icons\\bad.svg" }).icon, null);
+
+  const { fs: mfs, store } = memFs({ "/work/owned.png": PNG });
+  const exec = execStub(mfs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1700000100\t${PNG.length}\t1700000050\n`, stderr: "" };
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  const deps = { exec, fs: mfs, appHomeDir: APP, writeTextFile: mfs.writeTextFile };
+
+  // 1) Initial strong commit without icon, then icon upgrade within 60s
+  await cacheImageSource({ kind: "file", pathOrUrl: "/work/owned.png", terminal: "t-orig", program: { key: "antigravity", name: "Antigravity" } }, deps);
+  now += 2_000;
+  const upgraded = await cacheImageSource({
+    kind: "file", pathOrUrl: "/work/owned.png", terminal: "t-orig",
+    program: { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg" },
+  }, deps);
+  assert.equal(upgraded.program.icon, "icons/antigravity.svg");
+
+  // 2) Weak CWD guess (both within 60s fast-hit and past 60s commitIndex) never overwrites t-orig / Antigravity
+  now += 2_000;
+  const weakFast = await cacheImageSource({
+    kind: "file", pathOrUrl: "/work/owned.png", previewOnly: true, weakAttribution: true,
+    terminal: "t-cwd", program: { key: "shell", name: "zsh", icon: "icons/shell.svg", tint: true },
+  }, deps);
+  assert.equal(weakFast.terminal, "t-orig");
+  assert.equal(weakFast.program.key, "antigravity");
+  now += 70_000;
+  await cacheImageSource({
+    kind: "file", pathOrUrl: "/work/owned.png", previewOnly: true, weakAttribution: true,
+    terminal: "t-cwd", program: { key: "shell", name: "zsh", icon: "icons/shell.svg", tint: true },
+  }, deps);
+  const saved = JSON.parse(store.get(`${APP}/data/loupe/index.json`)).entries[0];
+  assert.equal(saved.terminal, "t-orig");
+  assert.equal(saved.program.key, "antigravity");
+
+  // 3) Fast-hit early return enforces expired deadline
+  await assert.rejects(
+    cacheImageSource({ kind: "file", pathOrUrl: "/work/owned.png", previewOnly: true }, deps, now - 1),
+    /image transfer budget exhausted/,
+  );
+
+  // 4) Remote chunked cache self-heals 24B truncation even when index.json has full tryFastCacheHit metadata
+  const big = new Uint8Array(CHUNK_BYTES + 64); big.set(PNG, 0);
+  const rName = makeCacheFileName({ kind: "file", machine: "vps/r", pathOrUrl: "/srv/big.png", mtimeSec: 1000, size: big.length });
+  const rDest = `${APP}/data/loupe/${rName}`;
+  const rMem = memFs({
+    [rDest]: PNG.slice(0, 24),
+    [`${APP}/data/loupe/index.json`]: JSON.stringify({
+      entries: [{ cacheFile: rName, original: "/srv/big.png", machine: "vps/r", bytes: big.length, mtimeSec: 1000, width: 3, height: 5, format: "png", lastAccessedAt: now }],
+    }),
+  });
+  let ddReads = 0;
+  const rExec = execStub(rMem.fs, async (_c, args) => {
+    if (args[2] === "loupe-remote") return { code: 4, stdout: "", stderr: "" };
+    if (args[2] === "loupe-size") return { code: 0, stdout: `1000\t${big.length}\n`, stderr: "" };
+    if (args[2] === "loupe-dd") {
+      ddReads++;
+      const s = Number(args[4]);
+      return { code: 0, stdout: Buffer.from(big.slice(s * CHUNK_BYTES, (s + 1) * CHUNK_BYTES)).toString("base64"), stderr: "" };
+    }
+    throw new Error("unexpected");
+  });
+  await cacheImageSource({ kind: "file", pathOrUrl: "/srv/big.png", machine: "vps/r", previewOnly: true },
+    { exec: rExec, fs: rMem.fs, appHomeDir: APP, writeTextFile: rMem.fs.writeTextFile });
+  assert.equal(ddReads, 2, "truncated remote chunk cache re-pulled despite matching index.json");
+  assert.equal(rMem.store.get(rDest).length, big.length);
+});
+
+
 

@@ -1,6 +1,6 @@
 // Terminal link handler: cache the clicked image and pop a floating window.
 // Pure QuickJS ESM: no Buffer/URL/atob/btoa/timers/node:*.
-import { exec, openOverlay, notify, setShared, appHome, home, window as herdrWindow, writeTextFile } from "herdr";
+import { exec, openOverlay, notify, setShared, appHome, home, panes, terminals, window as herdrWindow, writeTextFile } from "herdr";
 import * as fs from "fs/promises";
 import { parseRawLinkTarget, expandHome, resolveHomeFor, needsHomeExpansion } from "./discover.js";
 import { cacheImageSource } from "./cache.js";
@@ -8,6 +8,18 @@ import { computeInitialWindowSize } from "./image-meta.js";
 
 /** One shared total budget for probe + reads + publish (default ~25 s). */
 export const LINK_BUDGET_MS = 25000;
+
+function programForTerminal(tid) {
+  if (!tid) return null;
+  try {
+    const p = typeof panes === "function" ? panes().find((x) => x && x.terminal === tid) : null;
+    if (p?.program) return p.program;
+    const t = typeof terminals === "function" ? terminals().find((x) => x && x.address === tid) : null;
+    return t?.program || null;
+  } catch (_) {
+    return null;
+  }
+}
 
 /**
  * @param {any} click LinkClick: { link, source }
@@ -57,7 +69,13 @@ export async function handleLink(click) {
     if (!pathOrUrl) throw new Error("no image target");
 
     const item = await cacheImageSource(
-      { kind, pathOrUrl, machine, label: machine ? `remote:${machine}` : "terminal" },
+      {
+        kind, pathOrUrl, machine,
+        label: machine ? `remote:${machine}` : "terminal",
+        terminal: source.terminal || null,
+        raw: typeof link.raw === "string" && link.raw ? link.raw : null,
+        program: programForTerminal(source.terminal || null),
+      },
       { exec, fs, appHomeDir: appHome(), platform, writeTextFile },
       deadlineMs,
     );

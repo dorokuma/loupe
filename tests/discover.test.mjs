@@ -11,6 +11,8 @@ const {
   parseRawLinkTarget, expandHome, normalizePath, isExcludedAgentImage,
   extractTerminalImageRefs, discoverRecentImages, resolveHomeFor, buildFindArgs,
   normalizeWindowsPath, buildWindowsScanCommand, TEMP_PLACEHOLDER,
+  parseFindLine, batchStatFiles,
+  extractAgyConversationId, extractTerminalConversationIds, buildTerminalConvMap,
 } = mod.namespace;
 const plain = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)));
 
@@ -88,23 +90,28 @@ test("extractTerminalImageRefs handles Markdown, file://, URL, soft-wrap and exc
 });
 
 test("buildFindArgs: exec('find', argv) with real parens, positional dir, no sh -c", () => {
-  const args = buildFindArgs("/some dir/$(touch x)", 3, 7);
+  const args = plain(buildFindArgs("/some dir/$(touch x)", 3, 7));
   assert.equal(args[0], "/some dir/$(touch x)", "directory is argv[0], passed verbatim");
   assert.ok(args.includes("(") && args.includes(")"), "real find group primitives, not shell-escaped strings");
   assert.ok(!args.some((a) => String(a).includes("\\(")), "no backslash-escaped parens");
   assert.ok(args.indexOf("-prune") < args.indexOf("-mtime"), "date predicate after prune");
   assert.ok(args.indexOf("-mtime") < args.indexOf("-iname"), "date predicate on file branch");
-  assert.deepEqual(plain(args.slice(args.indexOf("-mtime"), args.indexOf("-mtime") + 2)), ["-mtime", "-7"]);
+  assert.deepEqual(args.slice(args.indexOf("-mtime"), args.indexOf("-mtime") + 2), ["-mtime", "-7"]);
   assert.ok(args.includes("-maxdepth") && args[args.indexOf("-maxdepth") + 1] === "3");
-  assert.ok(args.includes("-printf") && args[args.indexOf("-printf") + 1] === "%T@\\t%s\\t%p\\n");
+  assert.ok(!args.includes("-printf"), "GNU find uses -exec stat -c, not -printf");
+  assert.ok(args.includes("-exec") && args.includes("stat") && args.includes("-c"), "GNU stat -c emitter");
+  assert.equal(args[args.indexOf("-c") + 1], "%W\t%Y\t%s\t%n");
+  assert.equal(args[args.length - 1], "+", "exec terminated with +");
+  assert.ok(args.indexOf("{}") < args.indexOf("+"), "{} precedes +");
 });
 
-test("buildFindArgs bsd-remote: NO GNU -printf, uses BSD stat -f instead", () => {
+test("buildFindArgs bsd-remote: NO GNU -c/-printf, uses BSD stat -f instead", () => {
   const args = plain(buildFindArgs("/data/pics", 3, 7, "bsd-remote"));
   assert.ok(!args.includes("-printf"), "BSD find must never receive GNU -printf");
+  assert.ok(!args.includes("-c"), "BSD stat must never receive GNU -c");
   assert.ok(args.includes("-exec") && args.includes("stat") && args.includes("-f"), "BSD stat -f emitter");
-  assert.equal(args[args.indexOf("-f") + 1], "%m\t%s\t%N");
-  assert.ok(args.includes("{}"), "BSD -exec includes the {} filename placeholder (was missing)");
+  assert.equal(args[args.indexOf("-f") + 1], "%B\t%m\t%z\t%N");
+  assert.ok(args.includes("{}"), "BSD -exec includes the {} filename placeholder");
   assert.equal(args.indexOf("+"), args.length - 1, "exec terminated with +");
   assert.ok(args.indexOf("{}") < args.indexOf("+"), "{} precedes +");
 });
@@ -211,12 +218,12 @@ test("cwd=/ and /tmp skipped (incl. trailing-slash equivalents), /tmp never blin
   }
 });
 
-test("remote scans try GNU -printf first, fall back to BSD on -printf unsupported; local linux stays GNU", async () => {
+test("remote scans try GNU stat -c first, fall back to BSD stat -f on option rejection; local linux stays GNU", async () => {
   // GNU-capable remote: first find (GNU) succeeds -> no BSD retry, { on } kept.
   const gnuCalls = [];
   await discoverRecentImages({
     exec: async (cmd, args, opts) => {
-      if (cmd === "find") gnuCalls.push({ on: opts?.on || null, gnu: args.includes("-printf"), bsd: args.includes("-exec") });
+      if (cmd === "find") gnuCalls.push({ on: opts?.on || null, gnu: args.includes("-c"), bsd: args.includes("-f") });
       return { code: 0, stdout: cmd === "sh" ? "/home/r" : "", stderr: "" };
     },
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
@@ -225,24 +232,24 @@ test("remote scans try GNU -printf first, fall back to BSD on -printf unsupporte
   });
   const gnuRemote = gnuCalls.filter((c) => c.on === "vps/gnu");
   assert.ok(gnuRemote.length > 0 && gnuRemote.every((c) => c.gnu && !c.bsd),
-    "GNU-capable remote uses -printf directly, no BSD fallback");
+    "GNU-capable remote uses -exec stat -c directly, no BSD fallback");
 
-  // BSD remote: first GNU find fails with 'unknown predicate -printf' -> BSD retry.
+  // BSD remote: first GNU stat -c fails with 'stat: illegal option -- c' -> BSD stat -f retry.
   const bsdCalls = [];
   await discoverRecentImages({
     exec: async (cmd, args, opts) => {
       if (cmd !== "find") return { code: 0, stdout: cmd === "sh" ? "/home/r" : "", stderr: "" };
-      const gnu = args.includes("-printf");
-      bsdCalls.push({ on: opts?.on || null, gnu, bsd: args.includes("-exec"), args: plain(args) });
-      if (gnu) return { code: 1, stdout: "", stderr: "find: unknown predicate '-printf'" };
-      return { code: 0, stdout: "/home/r/pic.png", stderr: "" };
+      const gnu = args.includes("-c");
+      bsdCalls.push({ on: opts?.on || null, gnu, bsd: args.includes("-f"), args: plain(args) });
+      if (gnu) return { code: 1, stdout: "", stderr: "stat: illegal option -- c\nusage: stat [-FLnq] [-f format] [file ...]" };
+      return { code: 0, stdout: "1699999000\t1700000000\t123\t/home/r/pic.png\n", stderr: "" };
     },
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
     homeDir: "/root", appHomeDir: "/root/.config/herdr-app",
     platform: "linux", focusCtx: { terminal: null, machine: "vps/bsd", cwd: "/proj" },
   });
   const fallback = bsdCalls.filter((c) => c.bsd && c.on === "vps/bsd");
-  assert.ok(fallback.length > 0, "BSD fallback issued after -printf rejected");
+  assert.ok(fallback.length > 0, "BSD fallback issued after stat -c rejected");
   for (const c of fallback) {
     const a = c.args;
     assert.ok(a.includes("{}"), "BSD find has the {} filename placeholder");
@@ -254,7 +261,7 @@ test("remote scans try GNU -printf first, fall back to BSD on -printf unsupporte
   const localCalls = [];
   await discoverRecentImages({
     exec: async (cmd, args, opts) => {
-      if (cmd === "find") localCalls.push({ on: opts?.on || null, gnu: args.includes("-printf"), bsd: args.includes("-exec") });
+      if (cmd === "find") localCalls.push({ on: opts?.on || null, gnu: args.includes("-c"), bsd: args.includes("-f") });
       return { code: 0, stdout: "", stderr: "" };
     },
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
@@ -262,7 +269,7 @@ test("remote scans try GNU -printf first, fall back to BSD on -printf unsupporte
     platform: "linux", focusCtx: { terminal: null, machine: null, cwd: "/proj" },
   });
   const local = localCalls.filter((c) => c.on === null);
-  assert.ok(local.length > 0 && local.every((c) => c.gnu && !c.bsd), "local linux find scans stay GNU -printf");
+  assert.ok(local.length > 0 && local.every((c) => c.gnu && !c.bsd), "local linux find scans stay GNU stat -c");
 });
 
 test("BSD find: production argv ({} + -f) is used and returns image paths (pure mock, no GNU stat)", async () => {
@@ -275,9 +282,9 @@ test("BSD find: production argv ({} + -f) is used and returns image paths (pure 
     exec: async (cmd, args, opts) => {
       if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
       if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
-      calls.push({ args: plain(args), bsd: args.includes("-exec"), gnu: args.includes("-printf"), on: opts?.on || null });
-      if (args.includes("-printf")) return { code: 1, stdout: "", stderr: "find: unknown predicate '-printf'" };
-      return { code: 0, stdout: `1700000000\t12345\t${imgPath}`, stderr: "" };
+      calls.push({ args: plain(args), bsd: args.includes("-f"), gnu: args.includes("-c"), on: opts?.on || null });
+      if (args.includes("-c")) return { code: 1, stdout: "", stderr: "stat: illegal option -- c\nusage: stat [-FLnq]" };
+      return { code: 0, stdout: `1699999000\t1700000000\t12345\t${imgPath}`, stderr: "" };
     },
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
     homeDir: "/nonexistent", appHomeDir: "/nonexistent-app", platform: "linux",
@@ -286,10 +293,11 @@ test("BSD find: production argv ({} + -f) is used and returns image paths (pure 
   const bsdCalls = calls.filter((c) => c.bsd);
   assert.ok(bsdCalls.length > 0, "BSD fallback was actually used");
   for (const c of bsdCalls) {
-    // The BSD branch must use `-exec stat -f ... {} +` (BSD stat has no -c).
+    // The BSD branch must use `-exec stat -f "%B\t%m\t%z\t%N" {} +` (BSD stat has no -c, and %s fails on macOS).
     assert.ok(c.args.includes("-exec"), "BSD fallback uses -exec");
     assert.ok(c.args.includes("stat"), "BSD fallback invokes stat");
     assert.ok(c.args.includes("-f"), "BSD stat uses -f, not GNU -c");
+    assert.equal(c.args[c.args.indexOf("-f") + 1], "%B\t%m\t%z\t%N", "BSD stat emits birth, mtime, %z bytes, %N path");
     assert.ok(!c.args.includes("-c"), "never passes GNU stat -c to BSD");
     assert.ok(c.args.includes("{}"), "{} filename placeholder present");
     assert.equal(c.args[c.args.length - 1], "+", "batched with +");
@@ -303,17 +311,18 @@ test("BSD find: production argv ({} + -f) is used and returns image paths (pure 
   assert.ok(hit, "the BSD-reported image path is returned");
   assert.equal(hit.machine, "vps/bsd", "returned image carries the remote machine");
   assert.equal(hit.bytes, 12345, "size parsed from the BSD stat line");
+  assert.equal(hit.createdAtSec, 1699999000, "birth time parsed from the BSD stat line");
   assert.equal(hit.mtimeSec, 1700000000, "mtime parsed from the BSD stat line");
 });
 
-test("remote find: a missing directory whose PATH contains -printf never triggers the BSD retry (#7)", async () => {
+test("remote find: a missing directory whose PATH contains -printf or -c never triggers the BSD retry (#7)", async () => {
   const dir = "/work/-printf-invalid";
   const calls = [];
   await discoverRecentImages({
     exec: async (cmd, args, opts) => {
       if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
       if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
-      calls.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
+      calls.push({ dir: args[0], gnu: args.includes("-c"), bsd: args.includes("-f"), on: opts?.on || null });
       // The path merely CONTAINS "-printf-invalid"; the option itself was fine.
       if (args[0] === dir) return { code: 1, stdout: "", stderr: `find: '${dir}': No such file or directory` };
       return { code: 0, stdout: "", stderr: "" };
@@ -324,14 +333,10 @@ test("remote find: a missing directory whose PATH contains -printf never trigger
   });
   const hits = calls.filter((c) => c.dir === dir);
   assert.equal(hits.length, 1, "exactly one find for the -printf-named directory (no BSD retry)");
-  assert.ok(hits[0].gnu && !hits[0].bsd, "only the GNU -printf attempt ran");
+  assert.ok(hits[0].gnu && !hits[0].bsd, "only the GNU stat -c attempt ran");
   assert.equal(hits[0].on, "vps/diag", "the single attempt stayed on the remote machine");
 
-  // A path with a SPACE before "-printf" makes find quote the whole argument,
-  // so one diagnostic line can hold both a standalone-looking "-printf" token
-  // and the word "invalid" (the path) next to "No such file or directory". The
-  // rejection must be judged LINE BY LINE: this is a plain missing directory,
-  // not an option rejection, so no second find may be issued.
+  // A path with a SPACE before "-printf" or "-c" makes find/stat quote the whole argument.
   {
     const dir2 = "/work/invalid -printf";
     const calls2 = [];
@@ -339,7 +344,7 @@ test("remote find: a missing directory whose PATH contains -printf never trigger
       exec: async (cmd, args, opts) => {
         if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
         if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
-        calls2.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
+        calls2.push({ dir: args[0], gnu: args.includes("-c"), bsd: args.includes("-f"), on: opts?.on || null });
         if (args[0] === dir2) return { code: 1, stdout: "", stderr: `find: '${dir2}': No such file or directory` };
         return { code: 0, stdout: "", stderr: "" };
       },
@@ -349,24 +354,20 @@ test("remote find: a missing directory whose PATH contains -printf never trigger
     });
     const hits2 = calls2.filter((c) => c.dir === dir2);
     assert.equal(hits2.length, 1, "exactly one find for the spaced -printf path (no BSD retry)");
-    assert.ok(hits2[0].gnu && !hits2[0].bsd, "only the GNU -printf attempt ran");
+    assert.ok(hits2[0].gnu && !hits2[0].bsd, "only the GNU stat -c attempt ran");
   }
 
-  // A directory-LEVEL failure whose PATH carries both a rejection word and a
-  // standalone-looking "-printf" token, with a message that is NOT an I/O
-  // error: find QUOTES the path — ASCII `'…'` or GNU's curly `‘…’` — so the
-  // option-rejection phrase must be judged at the diagnostic position right
-  // after `find:`, never inside the quotes (#5, #7). Without that, this ELOOP
-  // re-runs the scan on BSD.
+  // A directory/path failure whose PATH carries both a rejection word and `-printf` or `-c`
+  // inside quotes (ASCII `'…'` or GNU curly `‘…’`) must never retry BSD (#5, #7).
   for (const [openQ, closeQ] of [["'", "'"], ["‘", "’"]]) {
-    const dir3 = "/work/invalid option -printf/loop/pics";
+    const dir3 = "/work/invalid option -c -printf/loop/pics";
     const calls3 = [];
     await discoverRecentImages({
       exec: async (cmd, args, opts) => {
         if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
         if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
-        calls3.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
-        if (args[0] === dir3) return { code: 1, stdout: "", stderr: `find: ${openQ}${dir3}${closeQ}: Too many levels of symbolic links` };
+        calls3.push({ dir: args[0], gnu: args.includes("-c"), bsd: args.includes("-f"), on: opts?.on || null });
+        if (args[0] === dir3) return { code: 1, stdout: "", stderr: `stat: ${openQ}${dir3}${closeQ}: Too many levels of symbolic links` };
         return { code: 0, stdout: "", stderr: "" };
       },
       hc: async () => ({ code: 0, stdout: "", stderr: "" }),
@@ -375,19 +376,23 @@ test("remote find: a missing directory whose PATH contains -printf never trigger
     });
     const hits3 = calls3.filter((c) => c.dir === dir3);
     assert.equal(hits3.length, 1, `a path-level ELOOP quoted as ${openQ}…${closeQ} triggers exactly one find`);
-    assert.ok(hits3[0].gnu && !hits3[0].bsd, `only the GNU -printf attempt ran (${openQ}…${closeQ})`);
+    assert.ok(hits3[0].gnu && !hits3[0].bsd, `only the GNU stat -c attempt ran (${openQ}…${closeQ})`);
     assert.equal(hits3[0].on, "vps/diag3", "the single attempt still stayed on the remote machine");
   }
 
   // The opposite direction still works: a REAL option rejection retries once.
-  for (const stderr of ["find: -printf: unknown primary or operator", "find: illegal option -- -printf"]) {
+  for (const stderr of [
+    "stat: illegal option -- c\nusage: stat [-FLnq] [-f format] [file ...]",
+    "stat: invalid option -- 'c'",
+    "find: -printf: unknown primary or operator",
+  ]) {
     const c2 = [];
     await discoverRecentImages({
       exec: async (cmd, args, opts) => {
         if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
         if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
-        c2.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
-        if (args.includes("-printf")) return { code: 1, stdout: "", stderr };
+        c2.push({ dir: args[0], gnu: args.includes("-c"), bsd: args.includes("-f"), on: opts?.on || null });
+        if (args.includes("-c")) return { code: 1, stdout: "", stderr };
         return { code: 0, stdout: "", stderr: "" };
       },
       hc: async () => ({ code: 0, stdout: "", stderr: "" }),
@@ -395,7 +400,7 @@ test("remote find: a missing directory whose PATH contains -printf never trigger
       focusCtx: { terminal: null, machine: "vps/bsd2", cwd: "/proj" },
     });
     const proj = c2.filter((c) => c.dir === "/proj");
-    assert.equal(proj.length, 2, `a real -printf rejection still retries once: ${stderr}`);
+    assert.equal(proj.length, 2, `a real option rejection still retries once: ${stderr}`);
     assert.ok(proj[1].bsd, `BSD fallback issued for: ${stderr}`);
   }
 });
@@ -406,7 +411,7 @@ test("remote find: plain 'No such file or directory' does NOT retry BSD (exactly
     exec: async (cmd, args, opts) => {
       if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
       if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
-      calls.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
+      calls.push({ dir: args[0], gnu: args.includes("-c"), bsd: args.includes("-f"), on: opts?.on || null });
       return { code: 1, stdout: "", stderr: "find: '/proj': No such file or directory" };
     },
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
@@ -415,7 +420,7 @@ test("remote find: plain 'No such file or directory' does NOT retry BSD (exactly
   });
   const projCalls = calls.filter((c) => c.dir === "/proj");
   assert.equal(projCalls.length, 1, "plain missing-directory error triggers exactly one find (no BSD retry)");
-  assert.ok(projCalls[0].gnu && !projCalls[0].bsd, "only the GNU -printf attempt ran");
+  assert.ok(projCalls[0].gnu && !projCalls[0].bsd, "only the GNU stat -c attempt ran");
 });
 
 test("local macOS: BSD find for workspace/brains; never GNU -printf and never blind /tmp scan", async () => {
@@ -471,7 +476,7 @@ test("buildWindowsScanCommand: UTF-8 output, day cutoff, exclusion list, TEMP ex
   assert.ok(!script.includes("C:\\dir"), "payload is Base64, not cleartext");
 });
 
-test("REAL find: special-char cwd itself holds new/old/excluded images; sentinel inert", { skip: process.platform !== "linux" ? "GNU find on Linux only" : false }, async () => {
+test("REAL find: special-char cwd itself holds new/old/excluded images; sentinel inert", { skip: process.platform !== "linux" && process.platform !== "darwin" ? "POSIX find on Linux/macOS only" : false }, async () => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "loupe-find-real-"));
   // The cwd passed to find is ITSELF a shell command-substitution payload.
   // A bare filename (no '/') keeps it one path segment. If any code path ever
@@ -509,10 +514,14 @@ test("REAL find: special-char cwd itself holds new/old/excluded images; sentinel
     const hc = async () => ({ code: 0, stdout: "", stderr: "" });
     const items = await discoverRecentImages({
       exec, hc, homeDir: "/nonexistent-home", appHomeDir: "/nonexistent-app",
+      platform: process.platform === "darwin" ? "macos" : "linux",
       focusCtx: { terminal: null, machine: null, cwd },
     });
+    const newItem = items.find((x) => x.pathOrUrl === NEW);
     const paths = items.map((x) => x.pathOrUrl);
-    assert.ok(paths.includes(NEW), "fresh image inside special cwd returned");
+    assert.ok(newItem, "fresh image inside special cwd returned");
+    assert.ok(newItem.mtimeSec > 0 && newItem.createdAtSec > 0, "real mtime and birth time captured on native platform");
+    assert.equal(newItem.bytes, 4, "exact byte size captured by native stat (%z / %s)");
     assert.ok(!paths.includes(OLD), "30-day-old image filtered by -mtime -7");
     assert.ok(!paths.includes(EXCL), ".system_generated image excluded by -prune");
     assert.ok(fs.existsSync(sentinel) === false, "sentinel embedded in cwd was NOT created");
@@ -542,14 +551,14 @@ test("remote drive-letter cwd: never enumerated by the LOCAL PowerShell host (#4
     "no local drive enumeration is reported as the remote machine's");
 });
 
-test("remote find: 'Input/output error' beside a -printf-looking path never retries BSD (#7)", async () => {
+test("remote find: 'Input/output error' beside a -printf/-c-looking path never retries BSD (#7)", async () => {
   const dir = "/work/invalid -printf";
   const calls = [];
   await discoverRecentImages({
     exec: async (cmd, args, opts) => {
       if (cmd === "sh") return { code: 0, stdout: "/home/r", stderr: "" };
       if (cmd !== "find") return { code: 0, stdout: "", stderr: "" };
-      calls.push({ dir: args[0], gnu: args.includes("-printf"), bsd: args.includes("-exec"), on: opts?.on || null });
+      calls.push({ dir: args[0], gnu: args.includes("-c"), bsd: args.includes("-f"), on: opts?.on || null });
       // One diagnostic line holds BOTH a standalone-looking "-printf" token and
       // the word "invalid" (from the path) — but the failure is an I/O error on
       // a file, not a rejected option, so no BSD retry may be issued.
@@ -562,7 +571,7 @@ test("remote find: 'Input/output error' beside a -printf-looking path never retr
   });
   const hits = calls.filter((c) => c.dir === dir);
   assert.equal(hits.length, 1, "an I/O error is not an option rejection: exactly one find");
-  assert.ok(hits[0].gnu && !hits[0].bsd, "only the GNU -printf attempt ran");
+  assert.ok(hits[0].gnu && !hits[0].bsd, "only the GNU stat -c attempt ran");
   assert.equal(hits[0].on, "vps/ioerr", "the single attempt stayed on the remote machine");
 });
 test("discoverRecentImages: includes HIST from data/loupe/index.json, dedupes with TERM/CWD, and keeps TERM timestamps stable", async () => {
@@ -594,7 +603,8 @@ test("discoverRecentImages: includes HIST from data/loupe/index.json, dedupes wi
       return ["aaaaaaaaaaaa-remote_chart.png", "cccccccccccc-web.png"];
     },
     async exists(p) {
-      return p === "/tmp/explicit_term.png" ||
+      return p === "/proj" ||
+        p === "/tmp/explicit_term.png" ||
         p === "/root/.config/herdr-app/data/loupe/aaaaaaaaaaaa-remote_chart.png" ||
         p === "/root/.config/herdr-app/data/loupe/cccccccccccc-web.png";
     },
@@ -736,3 +746,448 @@ test("discoverRecentImages: TERM drops non-existent ghost file paths while keepi
   assert.ok(paths.includes("/tmp/real-shot.png"), "existing terminal file path is kept");
   assert.ok(paths.includes("https://example.com/live.png"), "terminal image URL is kept");
 });
+
+test("parseFindLine: 4-col birth/mtime/size/path, fallback values, tabs in path, and 3-col legacy", () => {
+  assert.deepEqual(plain(parseFindLine("1700000100\t1700000200\t4096\t/a/b.png")), {
+    createdAtSec: 1700000100, mtimeSec: 1700000200, bytes: 4096, path: "/a/b.png",
+  });
+  for (const birth of ["0", "-1", "-", "%W", "?"]) {
+    assert.deepEqual(plain(parseFindLine(`${birth}\t1700000200\t512\t/a/col.png`)), {
+      createdAtSec: 1700000200, mtimeSec: 1700000200, bytes: 512, path: "/a/col.png",
+    }, `fallback for birth=${birth}`);
+  }
+  assert.deepEqual(plain(parseFindLine("1700000100\t1700000200\t99\t/a/tab\tin\tname.png")), {
+    createdAtSec: 1700000100, mtimeSec: 1700000200, bytes: 99, path: "/a/tab\tin\tname.png",
+  });
+  assert.deepEqual(plain(parseFindLine("1700000300.5\t777\t/a/legacy.png")), {
+    createdAtSec: 1700000300, mtimeSec: 1700000300, bytes: 777, path: "/a/legacy.png",
+  });
+});
+
+test("discoverRecentImages: skips absent local scan dirs and memoizes remote $HOME across parallel sources", async () => {
+  // Missing local dirs are skipped before invoking find.
+  const localFindDirs = [];
+  await discoverRecentImages({
+    exec: async (cmd, args) => { if (cmd === "find") localFindDirs.push(args[0]); return { code: 0, stdout: "", stderr: "" }; },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    fs: { async exists() { return false; }, async readFile() { throw new Error("ENOENT"); } },
+    homeDir: "/root", appHomeDir: "/root/.config/herdr-app",
+    focusCtx: { terminal: "t1", machine: null, cwd: "/missing-cwd" },
+  });
+  assert.equal(localFindDirs.length, 0, "missing brain dirs and missing cwd issue zero find calls");
+
+  // Remote $HOME lookup runs at most once even when both TERM and CWD resolve home in parallel.
+  let homeProbes = 0;
+  await discoverRecentImages({
+    exec: async (cmd, args) => {
+      if (cmd === "sh" && args[0] === "-c" && String(args[1]).includes("$HOME")) {
+        homeProbes++;
+        return { code: 0, stdout: "/home/ruser\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    hc: async () => ({ code: 0, stdout: "see ~/pic.png\n", stderr: "" }),
+    fs: { async exists() { return false; }, async readFile() { throw new Error("ENOENT"); } },
+    homeDir: "/root", appHomeDir: "/root/.config/herdr-app",
+    focusCtx: { terminal: "t9", machine: "vps/memo", cwd: "/home/ruser/proj" },
+  });
+  assert.equal(homeProbes, 1, "remote $HOME is probed only once per discovery cycle");
+});
+
+test("batchStatFiles and TERM real stat populate createdAtSec, mtimeSec, bytes, terminal, raw across platforms", async () => {
+  // macOS local uses stat -f directly
+  let macScript = "";
+  const macMap = await batchStatFiles(
+    async (cmd, args) => {
+      assert.equal(cmd, "sh");
+      macScript = args[1];
+      return { code: 0, stdout: "1700000100\t1700000250\t2048\t/tmp/mac.png\n", stderr: "" };
+    },
+    ["/tmp/mac.png"],
+    { platform: "macos" },
+  );
+  assert.ok(macScript.includes('stat -f "%B\t%m\t%z\t%N"'), "macOS uses BSD stat -f with %z and %B");
+  assert.deepEqual(plain(macMap.get("/tmp/mac.png")), { createdAtSec: 1700000100, mtimeSec: 1700000250, bytes: 2048 });
+
+  // Windows local uses PowerShell
+  const winMap = await batchStatFiles(
+    async (cmd, args) => {
+      assert.equal(cmd, "powershell.exe");
+      assert.ok(String(args[3]).includes("CreationTimeUtc"));
+      return { code: 0, stdout: "1700000300\t1700000400\t5120\tC:\\Users\\me\\win.png\n", stderr: "" };
+    },
+    ["C:\\Users\\me\\win.png"],
+    { platform: "windows" },
+  );
+  assert.deepEqual(plain(winMap.get("C:\\Users\\me\\win.png")), { createdAtSec: 1700000300, mtimeSec: 1700000400, bytes: 5120 });
+
+  // discoverRecentImages TERM captures batch stat + terminal + raw
+  const items = await discoverRecentImages({
+    exec: async (cmd, args) => {
+      if (cmd === "sh" && args[2] === "loupe-term-stat") {
+        return { code: 0, stdout: "1699990000\t1699995000\t4321\t/tmp/real-term.png\n", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    hc: async () => ({ code: 0, stdout: "output [shot](/tmp/real-term.png#L12)\n", stderr: "" }),
+    fs: { async exists(p) { return p === "/tmp/real-term.png"; }, async readFile() { throw new Error("ENOENT"); } },
+    homeDir: "/root", appHomeDir: "/root/.config/herdr-app",
+    platform: "macos",
+    focusCtx: { terminal: "term-42", machine: null, cwd: "/missing" },
+  });
+  const hit = items.find((x) => x.pathOrUrl === "/tmp/real-term.png");
+  assert.ok(hit, "TERM item returned");
+  assert.equal(hit.createdAtSec, 1699990000);
+  assert.equal(hit.mtimeSec, 1699995000);
+  assert.equal(hit.bytes, 4321);
+  assert.equal(hit.hasRealStat, true);
+  assert.equal(hit.terminal, "term-42");
+  assert.equal(hit.raw, "/tmp/real-term.png#L12");
+});
+
+test("discoverRecentImages: HIST uses real file/firstCachedAt timestamps, unaffected by newer lastAccessedAt", async () => {
+  const indexJson = JSON.stringify({
+    entries: [
+      {
+        cacheFile: "aaaaaaaaaaaa-old_file.png",
+        bytes: 4096, format: "png", width: 800, height: 600,
+        original: "/work/old_file.png", machine: null,
+        createdAtSec: 1690000000, mtimeSec: 1690000500,
+        firstCachedAt: 1695000000000,
+        lastAccessedAt: 1799999999000, // viewed just now: must NOT override mtimeSec!
+        terminal: "term-7", raw: "/work/old_file.png",
+      },
+      {
+        cacheFile: "bbbbbbbbbbbb-url_item.png",
+        bytes: 2048, format: "png", width: 400, height: 300,
+        original: "https://example.com/cached.png", machine: null,
+        firstCachedAt: 1692000000000,
+        lastAccessedAt: 1799999999000, // viewed just now: URL falls back to firstCachedAt!
+      },
+    ],
+  });
+  const cacheDir = "/root/.config/herdr-app/data/loupe";
+  const fsStub = {
+    async readdir() { return ["aaaaaaaaaaaa-old_file.png", "bbbbbbbbbbbb-url_item.png"]; },
+    async exists(p) { return p.startsWith(cacheDir + "/"); },
+    async readFile() { return indexJson; },
+  };
+  const items = await discoverRecentImages({
+    exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    fs: fsStub, homeDir: "/root", appHomeDir: "/root/.config/herdr-app",
+  });
+  const fileItem = items.find((x) => x.pathOrUrl === "/work/old_file.png");
+  const urlItem = items.find((x) => x.pathOrUrl === "https://example.com/cached.png");
+  assert.equal(fileItem.mtimeSec, 1690000500, "HIST file uses real file mtime, not lastAccessedAt");
+  assert.equal(fileItem.createdAtSec, 1690000000, "HIST file uses real file birthtime");
+  assert.equal(fileItem.lastAccessedAt, 1799999999000, "lastAccessedAt preserved separately for tooltip/LRU");
+  assert.equal(fileItem.terminal, "term-7");
+  assert.equal(urlItem.mtimeSec, 1692000000, "URL falls back to firstCachedAt, not bumped by lastAccessedAt");
+  assert.equal(items[0].pathOrUrl, "https://example.com/cached.png", "newer URL ranks before older file regardless of lastAccessedAt");
+});
+
+test("extractTerminalConversationIds and buildTerminalConvMap map live terminals across argv, agent-resume, and alma.session", () => {
+  const c1 = "7446f78b-cc22-4fab-a1ac-e23e922884bb";
+  const c2 = "01a1f767-7243-7691-ac6b-0097a87f4daa";
+  const c3 = "81273295-19be-47a4-bc09-bada762b2a78";
+  const terms = [
+    {
+      address: "t4", state: "live",
+      foreground: { argv: ["agy", "--conversation", c1] },
+      program: { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
+    },
+    {
+      address: "t11", state: "live",
+      foreground: { argv: ["codex", "resume", c2] },
+      labels: { "alma.session": `codex:id:${c2}` },
+      program: { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false },
+    },
+    {
+      address: "t1q", state: "live",
+      labels: { "agent-resume": JSON.stringify({ agent: "agy", session: c3, transcript: `/home/u/.gemini/antigravity-cli/brain/${c3}/.system_generated/logs/transcript_full.jsonl` }) },
+    },
+    {
+      address: "t-old", state: "finished",
+      foreground: { argv: ["agy", "--conversation", c1] },
+    },
+  ];
+  assert.deepEqual(plain(extractTerminalConversationIds(terms[0])), [c1]);
+  assert.deepEqual(plain(extractTerminalConversationIds(terms[2])), [c3]);
+  const { convToTerminal, terminalToConvs } = buildTerminalConvMap(terms);
+  assert.equal(convToTerminal.get(c1), "t4", "live terminal preferred over finished duplicate");
+  assert.equal(convToTerminal.get(c2), "t11");
+  assert.equal(convToTerminal.get(c3), "t1q");
+  assert.equal(terminalToConvs.get("t1q")?.has(c3), true);
+  assert.equal(extractAgyConversationId(`/home/u/.gemini/antigravity-cli/brain/${c3}/fig.png`), c3);
+});
+
+test("discoverRecentImages: scope='all' annotates live AGY terminals and scope='current' isolates the focused conversation", async () => {
+  const cActive = "81273295-19be-47a4-bc09-bada762b2a78";
+  const cOther = "7446f78b-cc22-4fab-a1ac-e23e922884bb";
+  const cDead = "deadbeef-1111-2222-3333-444455556666";
+  const brain = "/root/.gemini/antigravity-cli/brain";
+  const app = "/root/.config/herdr-app";
+  const cacheDir = `${app}/data/loupe`;
+  const progAgy = { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false };
+  const progCodex = { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false };
+
+  const liveTerminals = [
+    { address: "t1q", state: "live", foreground: { argv: ["agy", "--conversation", cActive] }, program: progAgy },
+    { address: "t4", state: "live", foreground: { argv: ["agy", "--conversation", cOther] }, program: progAgy },
+    { address: "t11", state: "live", program: progCodex },
+  ];
+  const entries = [
+    { cacheFile: "aaaaaaaaaaaa-curr_hist.png", original: "https://example.com/cur.png", terminal: "t1q", program: progAgy, firstCachedAt: 1700000100000, bytes: 100 },
+    { cacheFile: "bbbbbbbbbbbb-other_hist.png", original: "https://example.com/other.png", terminal: "t11", program: progCodex, firstCachedAt: 1700000200000, bytes: 100 },
+  ];
+  const present = new Set([
+    brain, `${brain}/${cActive}`, "/proj", "/tmp/cur-term.png",
+    `${cacheDir}/aaaaaaaaaaaa-curr_hist.png`, `${cacheDir}/bbbbbbbbbbbb-other_hist.png`,
+  ]);
+  const fsStub = {
+    async exists(p) { return present.has(p); },
+    async readdir() { return ["aaaaaaaaaaaa-curr_hist.png", "bbbbbbbbbbbb-other_hist.png"]; },
+    async readFile() { return JSON.stringify({ entries }); },
+  };
+  const hc = async (args) => {
+    assert.equal(args[1], "t1q");
+    return { code: 0, stdout: "see /tmp/cur-term.png\n", stderr: "" };
+  };
+  const findDirs = [];
+  const exec = async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-term-stat") {
+      return { code: 0, stdout: "1700000000\t1700000300\t222\t/tmp/cur-term.png\n", stderr: "" };
+    }
+    if (cmd === "find") {
+      findDirs.push(args[0]);
+      if (args[0] === brain) {
+        return {
+          code: 0,
+          stdout: [
+            `1700000050\t1700000050\t10\t${brain}/${cActive}/active.png`,
+            `1700000060\t1700000060\t10\t${brain}/${cOther}/other-live.png`,
+            `1700000070\t1700000070\t10\t${brain}/${cDead}/dead.png`,
+          ].join("\n") + "\n",
+          stderr: "",
+        };
+      }
+      if (args[0] === `${brain}/${cActive}`) {
+        return { code: 0, stdout: `1700000050\t1700000050\t10\t${brain}/${cActive}/active.png\n`, stderr: "" };
+      }
+      if (args[0] === "/proj") {
+        return { code: 0, stdout: "1700000080\t1700000080\t10\t/proj/cwd-shot.png\n", stderr: "" };
+      }
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  // scope = "all": live AGY items annotated with terminal t1q/t4, dead AGY keeps terminal null
+  const allItems = plain(await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: app,
+    focusCtx: { terminal: "t1q", machine: null, cwd: "/proj" },
+    scope: "all", liveTerminals,
+  }));
+  const byAll = new Map(allItems.map((x) => [x.pathOrUrl, x]));
+  assert.equal(byAll.get(`${brain}/${cActive}/active.png`).terminal, "t1q");
+  assert.equal(byAll.get(`${brain}/${cOther}/other-live.png`).terminal, "t4");
+  assert.equal(byAll.get(`${brain}/${cDead}/dead.png`).terminal, null);
+  assert.ok(byAll.has("/proj/cwd-shot.png"), "CWD included in all scope");
+  assert.ok(byAll.has("https://example.com/other.png"), "other terminal HIST included in all scope");
+
+  // scope = "current": only focused TERM + focused AGY conv dir + focused HIST; CWD and unrelated AGY dirs skipped
+  findDirs.length = 0;
+  const curItems = plain(await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: app,
+    focusCtx: { terminal: "t1q", machine: null, cwd: "/proj" },
+    scope: "current", liveTerminals,
+  }));
+  const curPaths = curItems.map((x) => x.pathOrUrl);
+  assert.deepEqual(findDirs, [`${brain}/${cActive}`], "current scope scans only focused convId brain dir and skips /proj CWD");
+  assert.ok(curPaths.includes("/tmp/cur-term.png"), "keeps focused TERM item");
+  assert.ok(curPaths.includes(`${brain}/${cActive}/active.png`), "keeps focused AGY conv image");
+  assert.ok(curPaths.includes("https://example.com/cur.png"), "keeps focused HIST item");
+  assert.ok(!curPaths.includes(`${brain}/${cOther}/other-live.png`), "excludes other live conversation");
+  assert.ok(!curPaths.includes(`${brain}/${cDead}/dead.png`), "excludes closed conversation");
+  assert.ok(!curPaths.includes("/proj/cwd-shot.png"), "excludes shared CWD files");
+  assert.ok(!curPaths.includes("https://example.com/other.png"), "excludes other terminal HIST");
+});
+
+test("discoverRecentImages: attributes CWD files when cwd uniquely belongs to one live terminal, keeps shared cwd anonymous, and skips CWD in current scope", async () => {
+  const progCodex = { key: "codex", name: "Codex", icon: "icons/codex.svg", tint: false };
+  const progAgy = { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false };
+  const liveTerminals = [
+    { address: "t11", state: "live", cwd: "/work/unique-proj", program: progCodex },
+    { address: "t4", state: "live", cwd: "/work/shared", program: progAgy },
+    { address: "t12", state: "live", cwd: "/work/shared", program: progAgy },
+    { address: "t-old", state: "exited", cwd: "/work/unique-proj", program: progAgy },
+  ];
+  const present = new Set(["/work/unique-proj", "/work/shared"]);
+  const fsStub = { async exists(p) { return present.has(p); } };
+  const hc = async () => ({ code: 0, stdout: "", stderr: "" });
+  const exec = async (cmd, args) => {
+    if (cmd === "find" && args[0] === "/work/unique-proj") {
+      return { code: 0, stdout: "1700000100\t1700000100\t42\t/work/unique-proj/out.png\n", stderr: "" };
+    }
+    if (cmd === "find" && args[0] === "/work/shared") {
+      return { code: 0, stdout: "1700000200\t1700000200\t42\t/work/shared/pic.png\n", stderr: "" };
+    }
+    return { code: 0, stdout: "", stderr: "" };
+  };
+
+  // Unique live owner: t11 owns /work/unique-proj (exited terminal ignored)
+  const uniqItems = plain(await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: "",
+    focusCtx: { terminal: "t11", machine: null, cwd: "/work/unique-proj" },
+    scope: "all", liveTerminals,
+  }));
+  assert.equal(uniqItems.length, 1);
+  assert.equal(uniqItems[0].terminal, "t11");
+  assert.deepEqual(uniqItems[0].program, progCodex);
+
+  // Shared cwd: both t4 and t12 live on /work/shared -> remains CWD (terminal null)
+  const sharedItems = plain(await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: "",
+    focusCtx: { terminal: "t4", machine: null, cwd: "/work/shared" },
+    scope: "all", liveTerminals,
+  }));
+  assert.equal(sharedItems.length, 1);
+  assert.equal(sharedItems[0].source, "cwd");
+  assert.equal(sharedItems[0].terminal, null);
+  assert.equal(sharedItems[0].program, null);
+
+  // Current scope skips discoverCwd even when cwd is unique so unrelated repo images don't leak
+  const curItems = plain(await discoverRecentImages({
+    exec, hc, fs: fsStub, homeDir: "/root", appHomeDir: "",
+    focusCtx: { terminal: "t11", machine: null, cwd: "/work/unique-proj" },
+    scope: "current", liveTerminals,
+  }));
+  assert.equal(curItems.length, 0);
+});
+
+test("extractTerminalConversationIds blocks shell/codex -c and ../ traversal in discoverAgy", async () => {
+  for (const argv of [
+    ["sh", "-c", "../../secret"],
+    ["/bin/bash", "-c", "abcdefgh1234"],
+    ["-zsh", "-c", "session_12345"],
+    ["codex", "-c", "model_reasoning=high"],
+    ["python3", "-c", "import_something"],
+    ["agy", "--conversation", "../../secret"],
+    ["agy", "--resume=../escape1234"],
+  ]) {
+    assert.deepEqual(plain(extractTerminalConversationIds({ address: "t1", foreground: { argv } })), [], `rejected ${argv.join(" ")}`);
+  }
+  assert.deepEqual(
+    plain(extractTerminalConversationIds({ address: "t2", foreground: { argv: ["agy", "-c", "conv-12345678"] } })),
+    ["conv-12345678"],
+  );
+
+  const scannedDirs = [];
+  const items = await discoverRecentImages({
+    exec: async (cmd, args) => { if (cmd === "find") scannedDirs.push(args[0]); return { code: 0, stdout: "", stderr: "" }; },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    fs: { async exists() { return true; }, async readFile() { throw new Error("ENOENT"); } },
+    homeDir: "/root", appHomeDir: "/root/.config/herdr-app",
+    focusCtx: { terminal: "t-sh", machine: null, cwd: "/proj" },
+    scope: "current",
+    liveTerminals: [{ address: "t-sh", state: "live", foreground: { argv: ["sh", "-c", "../../etc"] } }],
+  });
+  assert.equal(items.length, 0);
+  assert.deepEqual(scannedDirs, [], "sh -c argument never triggers AGY brain directory scan");
+});
+
+test("discoverRecentImages: in-place overwrite never grafts stale v1 HIST metadata, deduplicates HIST newest-first, sanitizes dirty icons, and preserves real HIST owner over weak CWD guess", async () => {
+  const app = "/root/.config/herdr-app";
+  const cacheDir = `${app}/data/loupe`;
+  const v1Cache = "111111111111-plot.png";
+  const v2Cache = "222222222222-plot.png";
+  const ownedCache = "333333333333-owned.png";
+  const entries = [
+    // Chronological order in index.json: 10-day-old v1 first, today's v2 second
+    {
+      cacheFile: v1Cache, original: "/proj/plot.png", machine: null,
+      mtimeSec: 1690000000, createdAtSec: 1690000000, bytes: 26, width: 3, height: 5, format: "png",
+      lastAccessedAt: 1690000000000, terminal: "t1",
+      program: { key: "codex", name: "Codex", icon: "../../evil.png" },
+    },
+    {
+      cacheFile: v2Cache, original: "/proj/plot.png", machine: null,
+      mtimeSec: 1700009000, createdAtSec: 1700009000, bytes: 512, width: 64, height: 48, format: "png",
+      lastAccessedAt: 1700009000000, terminal: "t1",
+      program: { key: "codex", name: "Codex", icon: "../../evil.png" },
+    },
+    // Previously created by closed t-orig (Antigravity), now sitting in a unique CWD opened by t-zsh
+    {
+      cacheFile: ownedCache, original: "/proj/owned.png", machine: null,
+      mtimeSec: 1700001000, createdAtSec: 1700001000, bytes: 26, width: 3, height: 5, format: "png",
+      lastAccessedAt: 1700001000000, terminal: "t-orig",
+      program: { key: "antigravity", name: "Antigravity", icon: "icons/antigravity.svg", tint: false },
+    },
+  ];
+  // Disk now holds an even newer v3 of /proj/plot.png (mtime 1700019000, bytes 1024, not cached yet)
+  const fsStub = {
+    async exists(p) { return p === "/proj" || p === "/proj/plot.png" || p === "/proj/owned.png" || p.startsWith(cacheDir + "/"); },
+    async readdir() { return [v1Cache, v2Cache, ownedCache]; },
+    async readFile() { return JSON.stringify({ entries }); },
+  };
+  const liveTerminals = [
+    { address: "t-zsh", state: "live", cwd: "/proj", program: { key: "shell", name: "zsh", icon: "icons/shell.svg", tint: true } },
+  ];
+  const allItems = plain(await discoverRecentImages({
+    exec: async (cmd, args) => {
+      if (cmd === "find" && args[0] === "/proj") {
+        return {
+          code: 0,
+          stdout: "1700019000\t1700019000\t1024\t/proj/plot.png\n1700001000\t1700001000\t26\t/proj/owned.png\n",
+          stderr: "",
+        };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    fs: fsStub, homeDir: "/root", appHomeDir: app,
+    focusCtx: { terminal: "t-zsh", machine: null, cwd: "/proj" },
+    scope: "all", liveTerminals,
+  }));
+
+  const plotAll = allItems.find((x) => x.pathOrUrl === "/proj/plot.png");
+  assert.equal(plotAll.mtimeSec, 1700019000, "All mode uses live v3 mtime, never 10-day-old HIST");
+  assert.equal(plotAll.bytes, 1024);
+  assert.equal(plotAll.cacheFile, undefined, "stale v1/v2 cacheFile is NOT grafted onto overwritten v3 file");
+  assert.equal(plotAll.width, undefined, "stale v1/v2 dimensions are NOT grafted onto overwritten v3 file");
+
+  const ownedAll = allItems.find((x) => x.pathOrUrl === "/proj/owned.png");
+  assert.equal(ownedAll.terminal, "t-orig", "persisted HIST creator beats weak unique-CWD guess");
+  assert.equal(ownedAll.program.key, "antigravity");
+  assert.equal(ownedAll.weakOwner, false);
+  assert.equal(ownedAll.cacheFile, ownedCache, "unchanged mtime+bytes still inherits valid cacheFile");
+
+  // Current scope on t1 (no TERM/CWD): HIST picks newest v2 (never 10-day-old v1) and scrubs dirty icon to null
+  const curItems = plain(await discoverRecentImages({
+    exec: async () => ({ code: 0, stdout: "", stderr: "" }),
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    fs: fsStub, homeDir: "/root", appHomeDir: app,
+    focusCtx: { terminal: "t1", machine: null, cwd: "/proj" },
+    scope: "current", liveTerminals,
+  }));
+  assert.equal(curItems.length, 1);
+  assert.equal(curItems[0].mtimeSec, 1700009000);
+  assert.equal(curItems[0].cacheFile, v2Cache);
+  assert.equal(curItems[0].width, 64);
+  assert.equal(curItems[0].program.icon, null, "dirty ../../evil.png icon scrubbed in discoverHist");
+});
+
+test("batchStatFiles chunks >64 paths, drops newline-injected paths, and Windows drive case folds cleanly", async () => {
+  const batches = [];
+  const many = Array.from({ length: 70 }, (_, i) => `/tmp/f${i}.png`).concat(["/tmp/bad\n1\t2\t3\t/tmp/fake.png"]);
+  const map = await batchStatFiles(async (_cmd, args) => {
+    const slice = args.slice(3);
+    batches.push(slice);
+    return { code: 0, stdout: slice.map((p) => `100\t200\t10\t${p}`).join("\n") + "\nunrequested_line\n", stderr: "" };
+  }, many);
+  assert.equal(batches.length, 2, "70 valid paths split into 64 + 6 chunks");
+  assert.equal(batches[0].length, 64);
+  assert.equal(batches[1].length, 6, "newline-injected path filtered out before exec");
+  assert.equal(map.size, 70, "unrequested tabless stdout noise ignored");
+});
+
