@@ -1893,6 +1893,68 @@ test("fast cache-hit path skips full-file read and throttles index.json writes w
   assert.equal(indexWrites, 2, "past 60s updates lastAccessedAt in index.json");
 });
 
+test("regression: force:true skips the POSIX size-matched fast cache and re-commits; force:false still fast-hits", async () => {
+  const { cacheImageSource, makeCacheFileName } = await loadCache();
+  const { fs, store } = memFs({ "/tmp/force.png": PNG });
+  let now = 1_700_040_000_000;
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mod = (await loadModule("cache.js", ctx, {})).namespace;
+  const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: "/tmp/force.png", mtimeSec: 1700002000, size: PNG.length });
+  let name = null;
+  let copies = 0;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") {
+      // Production STAT_SCRIPT emits the `#cached` size table once the cache
+      // dir holds a matching copy, so parseCachedSizes() is NON-null here:
+      // this test drives the real POSIX cachedSizes !== null branch.
+      return { code: 0, stdout: `1700002000\t${PNG.length}\t1700001000\n` + (name ? `#cached\n${name}\t${PNG.length}\n` : ""), stderr: "" };
+    }
+    if (cmd === "sh" && args[2] === "loupe-copy") { copies++; store.set(args[4], PNG); return { code: 0, stdout: `${PNG.length}\n`, stderr: "" }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  // First view stages the copy and commits the index entry (plain deps; the
+  // counters are installed only afterwards).
+  const first = await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/force.png", machine: null, previewOnly: true },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(first.cacheFile, cacheFile);
+  assert.equal(copies, 1);
+  name = first.cacheFile;
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  let indexWrites = 0;
+  let destReads = 0;
+  const origWtf = fs.writeTextFile;
+  fs.writeTextFile = async (p, text, expected) => { indexWrites++; return origWtf(p, text, expected); };
+  const origRead = fs.readFile;
+  fs.readFile = async (p, ...rest) => { if (p === dest) destReads++; return origRead(p, ...rest); };
+  // deps built AFTER the wraps so the commit path goes through the counters.
+  const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+
+  // force absent/false within 60s: the size-matched POSIX fast cache still hits.
+  now += 5_000;
+  const plain = await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/force.png", machine: null, previewOnly: true },
+    deps,
+  );
+  assert.equal(plain.cacheFile, cacheFile);
+  assert.equal(indexWrites, 0, "force:false keeps the throttled fast-hit (no index rewrite)");
+  assert.equal(destReads, 0, "force:false fast-hit never reads the full cached bytes");
+
+  // force:true: the size-matched POSIX branch must NOT take the fast-hit early
+  // return; it re-validates the copy and re-commits (refresh) instead.
+  now += 5_000;
+  const forced = await mod.cacheImageSource(
+    { kind: "file", pathOrUrl: "/tmp/force.png", machine: null, previewOnly: true, force: true },
+    deps,
+  );
+  assert.equal(forced.cacheFile, cacheFile);
+  assert.equal(copies, 1, "force skips the fast cache, but a VALID size-matched copy is reused without a new transfer");
+  assert.equal(indexWrites, 1, "force:true bypasses the fast cache and re-commits the index (refresh)");
+  assert.ok(destReads >= 1, "force:true re-validates the cached copy instead of trusting the index fast-hit");
+  assert.equal(forced.cachedAt, now, "the refreshed result carries the current access time, not the throttled one");
+});
+
 test("persist and sanitize program metadata in index.json; reject unsafe icon paths", async () => {
   const { cacheImageSource } = await loadCache();
   const { fs, store } = memFs({ "/tmp/prog1.png": PNG, "/tmp/prog2.png": PNG });
