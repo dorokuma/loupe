@@ -23,10 +23,12 @@ function isVideoItem(item, pv = null) {
   const format = String(pv?.format || item?.format || "").toLowerCase();
   return format ? format === "mp4" : /\.mp4$/i.test(String(item?.displayPath || item?.pathOrUrl || "").replace(/[?#].*$/, ""));
 }
-function isOversizedGif(item, pv = null) {
+function isGifItem(item, pv = null) {
   const format = String(pv?.format || item?.format || "").toLowerCase();
-  const gif = format ? format === "gif" : /\.gif$/i.test(String(item?.displayPath || item?.pathOrUrl || "").replace(/[?#].*$/, ""));
-  return gif && (Number(pv?.bytes || item?.bytes) || 0) > MAX_GIF_BYTES;
+  return format ? format === "gif" : /\.gif$/i.test(String(item?.displayPath || item?.pathOrUrl || "").replace(/[?#].*$/, ""));
+}
+function isOversizedGif(item, pv = null) {
+  return isGifItem(item, pv) && (Number(pv?.bytes || item?.bytes) || 0) > MAX_GIF_BYTES;
 }
 function hasValidCachedMeta(item) {
   return Boolean(item?.cacheFile && item.relPath && (item.width > 0 || item.format === "mp4"));
@@ -231,6 +233,12 @@ function loupeLogo(t, size) {
 const PANEL_REFRESH_MS = 5000;
 const PREVIEW_BUDGET_MS = 25000;
 const PREVIEW_STAGE_H = 180;
+
+// A GIF can sit frozen on its first frame when the OS has reduced motion on
+// or the Herdr window lacks focus. The floating window points at the fix in
+// one dim line; the tooltip carries the per-platform setting paths.
+const GIF_MOTION_HINT = "GIF not animating? Turn on system animations, then restart Herdr.";
+const GIF_MOTION_TOOLTIP = "Windows: Settings → Accessibility → Visual effects → Animations effects (off by default on Windows 11), then restart Herdr. macOS: System Settings → Accessibility → Display → Reduce motion. Linux follows the system setting live.";
 
 /**
  * focused() has no `machine` field. Resolve the real machine through the
@@ -1545,6 +1553,14 @@ class WindowMode {
     return canvas.child(image(this.item.relPath).id(`lp-win-img:${this.item.cacheFile || this.item.relPath}`).absolute().left(imgLeft).top(imgTop).w(box.drawW).h(box.drawH));
   }
 
+  /** One dim line under the canvas: how to unfreeze a GIF that shows only its first frame. */
+  gifHintRow(t) {
+    return h_flex().flex_none().px(12).py(3).items_center()
+      .child(div().id("lp-gif-hint").flex_1().truncate().text_size(11).text_color(t.dim)
+        .tooltip(GIF_MOTION_TOOLTIP)
+        .child(GIF_MOTION_HINT));
+  }
+
   render(t) {
     const root = v_flex().id("lp-window-root").track_focus(this.host.handle).size_full().bg(t.popover)
       .on_key_down((e, cx) => {
@@ -1559,7 +1575,11 @@ class WindowMode {
       .child(this.topBar(t));
     if (!this.item) return root.child(this.emptyBody(t));
     const winBottomBadge = this.item ? resolveItemBadge(this.item, liveTerminalContext(), null, t) : null;
-    return root.child(isVideoItem(this.item) ? this.videoCard(t) : this.canvas())
+    const body = root.child(isVideoItem(this.item) ? this.videoCard(t) : this.canvas());
+    // A non-oversized GIF can still be frozen on its first frame by system
+    // settings or focus; point at the fix once, below the image.
+    if (isGifItem(this.item) && !isOversizedGif(this.item)) body.child(this.gifHintRow(t));
+    return body
       // Bottom bar: full original path/URL + size.
       .child(h_flex().flex_none().h(28).px(12).items_center().border_t(1).border_color(t.border)
         .tooltip(formatItemTooltip(this.item, null, winBottomBadge))

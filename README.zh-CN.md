@@ -78,7 +78,7 @@ $env:LOUPE_UNINSTALL=1; try { irm https://dorokuma.github.io/loupe.ps1 | iex } f
 
 ## 支持格式与扫描来源
 
-- **支持格式与体积上限**：`png`、`jpg` / `jpeg`、`webp`、`gif`、`svg`、`mp4`。本机文件上限 **25 MiB**，`herdr-core` 远端文件与 `http` / `https` 网页直链上限 **20 MiB**。GIF 使用 Herdr 原生动画，上限 **16 MiB**（包括预览与历史缓存副本）。
+- **支持格式与体积上限**：`png`、`jpg` / `jpeg`、`webp`、`gif`、`svg`、`mp4`。本机文件上限 **25 MiB**，`herdr-core` 远端文件与 `http` / `https` 网页直链上限 **20 MiB**。GIF 使用 Herdr 原生动画，上限 **16 MiB**（包括预览与历史缓存副本）。如果 GIF 只显示第一帧，请检查系统的动画设置。Windows 需在「设置 → 辅助功能 → 视觉效果 → 动画效果」中打开开关（Win11 默认关闭），然后重启 Herdr。
 - **MP4 通过系统默认外部播放器打开，绝不在 Loupe 内嵌播放**：终端链接、发现与历史均纳入 MP4，侧栏和浮窗显示明确的外部播放器卡片。点击 **Open in external player** 或按 `Enter` 启动；侧栏 `Space` 打开浮窗卡片，浮窗 `Space` / `Esc` 关闭。先校验并缓存到本机，再打开本机缓存文件，不向播放器直接传递远端路径或 URL。macOS/Windows 需配置 MP4 默认播放器；Linux 还需图形会话与 `xdg-open`（xdg-utils）。缺少启动器或关联时会警告。关闭、翻页或隐藏会取消尚未触发的打开请求；已经启动的外部播放器独立运行。启动前会再次检查缓存副本为普通可读、单链接文件（拒绝符号链接、硬链接与 Windows ReparsePoint）——这只是尽力降低缓存目录内替换风险，不能消除校验与打开之间的竞态。
 - **终端链接点击**：识别终端可点击的文件链接（`file://` URI、`/path/to/img.png` 或 `~/img.png` 等 POSIX 路径、`C:\path\img.png` 等 Windows 盘符路径，兼容末尾 `:行号` 与 `#L` 后缀），以及路径以图片扩展名结尾的 `http(s)` 链接（如 `https://example.com/plot.png?raw=1`）。
 - **`Loupe` 画廊扫描来源**：合并以下全部来源后，统一按文件真实时间戳（网页图为首次缓存时间）排序保留最新 **40 张**，自动跳过 `.git`、`node_modules` 与缓存目录；再次查看旧图不会篡改排序时间：

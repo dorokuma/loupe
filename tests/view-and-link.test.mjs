@@ -49,6 +49,27 @@ test("GIF regression: oversized animation never reaches image; stable IDs surviv
   assert.equal(log.filter(([name, value]) => name === "id" && value === "lp-pv-img:" + item.cacheFile).length, 2);
 });
 
+test("GIF motion hint: floating window shows it for GIFs only, never for PNG or an oversized GIF", async () => {
+  const limit = 16 * 1024 * 1024;
+  const gif = { format: "gif", width: 3, height: 5, bytes: 100, cacheFile: "0123456789ab-a.gif", relPath: "data/loupe/0123456789ab-a.gif", pathOrUrl: "/tmp/a.gif" };
+  const png = { ...gif, format: "png", cacheFile: "0123456789ab-a.png", relPath: "data/loupe/0123456789ab-a.png", pathOrUrl: "/tmp/a.png" };
+  const log = [];
+  const herdr = herdrMock({ checking: () => true, props: () => ({ mode: "window", item: gif }) });
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock().fs, ...gpui(log) }, { fresh: true })).namespace;
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {} };
+  const win = new main.default(); win.init({}, cx);
+  const hints = () => log.filter(([name, value]) => name === "id" && value === "lp-gif-hint").length;
+  win.render();
+  assert.equal(hints(), 1, "GIF window renders the motion hint");
+  assert.ok(log.some(([name, text]) => name === "child" && text === "GIF not animating? Turn on system animations, then restart Herdr."), "hint text is rendered");
+  win.windowMode.item = png; log.length = 0;
+  win.render();
+  assert.equal(hints(), 0, "PNG window has no motion hint");
+  win.windowMode.item = { ...gif, bytes: limit + 1 }; log.length = 0;
+  win.render();
+  assert.equal(hints(), 0, "oversized GIF shows the limit card, not the motion hint");
+});
+
 test("MP4 UI and external launch: honest cards, local-only safe argv, OS failures, history and keyboard routing", async () => {
   const mp4 = MP4;
   const setup = async ({ platform = "linux", mode = "window", result = { code: 0 }, app = platform === "windows" ? "C:/Users/Me/cache ' $ space" : "/tmp/cache ' $(touch sentinel) space", source = { kind: "file", pathOrUrl: "/work/movie.mp4" } } = {}) => {
