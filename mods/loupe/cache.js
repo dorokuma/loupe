@@ -11,6 +11,7 @@
 // files, no index.json). Pure QuickJS ESM: no Buffer/URL/atob/btoa/timers/node:*.
 import { parseImageMeta, base64ToBytes, fnv1a64Hex, fnv1a64Bytes } from "./image-meta.js";
 
+export const MAX_GIF_BYTES = 16 * 1024 * 1024;
 export const MAX_LOCAL_BYTES = 25 * 1024 * 1024;
 export const MAX_REMOTE_BYTES = 20 * 1024 * 1024;
 export const CHUNK_BYTES = 4 * 1024 * 1024;
@@ -28,7 +29,7 @@ export const TMP_GRACE_MS = 5 * 60 * 1000;
  * whose suffix merely looks like a temp (#6).
  */
 const GENERATED_TMP_RE = /^\.tmp-loupe-(\d{13,})-[0-9a-f]{12}$/;
-export const ALLOWED_EXT = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg"]);
+export const ALLOWED_EXT = new Set(["png", "jpg", "jpeg", "webp", "gif", "svg", "mp4"]);
 
 export function cacheDirOf(appHomeDir) {
   return `${String(appHomeDir).replace(/[\\/]+$/, "")}/data/loupe`;
@@ -47,7 +48,7 @@ export function isGeneratedCacheName(name) {
   if (/[/\\]|\.\./.test(name)) return false;
   // sanitizeStem() may legitimately produce a leading '_' or '-' (e.g. from
   // `_plot.png` or a CJK filename); the only hard rule is a non-empty stem.
-  return /^[0-9a-f]{12}-[A-Za-z0-9_-][A-Za-z0-9._-]{0,39}\.(?:png|jpg|jpeg|webp|gif|svg)$/.test(name);
+  return /^[0-9a-f]{12}-[A-Za-z0-9_-][A-Za-z0-9._-]{0,39}\.(?:png|jpg|jpeg|webp|gif|svg|mp4)$/.test(name);
 }
 
 /** Sanitize a filename stem: decode, strip query/hash, whitelist chars, no traversal. */
@@ -82,13 +83,18 @@ export function extOf(pathOrUrl) {
   return ALLOWED_EXT.has(ext) ? ext : "png";
 }
 
-/** Build a versioned, traversal-safe cache filename. `contentVersion` overrides mtime:size. */
-export function makeCacheFileName({ kind, machine, pathOrUrl, mtimeSec = 0, size = 0, contentVersion = null }) {
+/**
+ * Build a versioned, traversal-safe cache filename. `contentVersion` overrides
+ * mtime:size. `formatExt` (a validated meta.format) WINS over the source-path
+ * extension: MP4 content must land under `.mp4` even when the source name lies
+ * (a `.gif`-named video), because external playback keys off the extension.
+ */
+export function makeCacheFileName({ kind, machine, pathOrUrl, mtimeSec = 0, size = 0, contentVersion = null, formatExt = null }) {
   const canonicalSource = String(pathOrUrl);
   const version = contentVersion != null ? String(contentVersion) : `${mtimeSec}:${size}`;
   const hash12 = fnv1a64Hex(`${kind}|${machine ?? "local"}|${canonicalSource}|${version}`).slice(0, 12);
   const stem = sanitizeStem(canonicalSource);
-  const ext = extOf(canonicalSource);
+  const ext = formatExt && ALLOWED_EXT.has(formatExt) ? formatExt : extOf(canonicalSource);
   const name = `${hash12}-${stem}.${ext}`;
   if (!isGeneratedCacheName(name)) throw new Error("unsafe cache filename");
   return name;
@@ -560,10 +566,15 @@ async function commitIndex(deps, staged, target, deadlineMs) {
  * handed to parseImageMeta so a JPEG with a >32 KiB EXIF/ICC prefix can still
  * reach its SOF marker; every format parser keeps its own boundary checks.
  */
+function checkGifSize(meta, size) {
+  if (meta.format === "gif" && size > MAX_GIF_BYTES) throw new Error("GIF exceeds 16 MiB limit");
+}
+
 async function validateImage(fs, absPath, withHash = false) {
   const bytes = await fs.readFile(absPath);
   const meta = parseImageMeta(bytes);
   if (!meta) throw new Error("not a supported image (invalid header)");
+  checkGifSize(meta, bytes.length);
   return { ...meta, bytes: bytes.length, hash: withHash ? fnv1a64Bytes(bytes) : null };
 }
 
@@ -639,8 +650,12 @@ async function tryFastCacheHit(fs, appHomeDir, cacheFile, info) {
   const indexed = index.entries.find((e) => e.cacheFile === cacheFile);
   if (!indexed) return null;
   if (indexed.bytes !== info.size || indexed.mtimeSec !== info.mtimeSec) return null;
-  if (!(indexed.width > 0) || !(indexed.height > 0)) return null;
+  if (indexed.format === "gif" && info.size > MAX_GIF_BYTES) return null;
+  if (indexed.format !== "mp4" && (!(indexed.width > 0) || !(indexed.height > 0))) return null;
   if (typeof indexed.format !== "string" || !indexed.format) return null;
+  // MP4 copies MUST live under the .mp4 name (external playback requires it):
+  // a legacy wrong-ext entry never fast-hits, so it re-stages correctly.
+  if (indexed.format === "mp4" && !cacheFile.endsWith(".mp4")) return null;
   return {
     cacheFile,
     info,
@@ -664,18 +679,30 @@ async function tryFastCacheHit(fs, appHomeDir, cacheFile, info) {
 async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
   const { exec, fs } = deps;
   const src = target.pathOrUrl;
+  // Transfer caps are ROUTE-based (25 MiB local), NEVER extension-based: the
+  // real GIF limit (16 MiB) is enforced on CONTENT in validateImage /
+  // checkGifSize, so a .gif-NAMED MP4 still reaches content sniffing and is
+  // cached under its validated .mp4 name.
+  const maxBytes = MAX_LOCAL_BYTES;
+  const limitError = "local image exceeds 25 MiB limit";
   if (platform === "windows") return stageLocalWindows(target, deps, cacheDir, deadlineMs);
   const cacheSuffix = `-${sanitizeStem(src)}.${extOf(src)}`;
-  const probe = await exec("sh", ["-c", STAT_SCRIPT, "loupe-stat", src, String(MAX_LOCAL_BYTES), cacheDir, cacheSuffix],
+  const probe = await exec("sh", ["-c", STAT_SCRIPT, "loupe-stat", src, String(maxBytes), cacheDir, cacheSuffix],
     { timeout: timeoutFor(deadlineMs, 15000) });
   if (probe.code !== 0) {
-    if (probe.code === 4) throw new Error("local image exceeds 25 MiB limit");
+    if (probe.code === 4) throw new Error(limitError);
     throw new Error("local image not found or unreadable");
   }
   const info = statLine(probe.stdout);
   if (!info) throw new Error("could not stat local image");
   const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
   const dest = `${cacheDir}/${cacheFile}`;
+  // MP4 content under a non-.mp4 source name is committed under the .mp4 name
+  // (external playback requires it); probe that alternate too so repeat views
+  // fast-hit instead of re-copying the source on every visit.
+  const altCacheFile = extOf(src) === "mp4" ? null
+    : makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size, formatExt: "mp4" });
+  const destAlt = altCacheFile ? `${cacheDir}/${altCacheFile}` : null;
   const cachedSizes = parseCachedSizes(probe.stdout);
   if (await fs.exists(dest)) {
     if (cachedSizes !== null) {
@@ -687,7 +714,8 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
         if (fast) return fast;
         try {
           const hit = await validateImage(fs, dest);
-          if (hit && hit.bytes === info.size) return { cacheFile, info, meta: hit, tmp: null };
+          // A wrong-ext MP4 hit is never reusable: re-stage under the .mp4 name.
+          if (hit && hit.bytes === info.size && !(hit.format === "mp4" && !cacheFile.endsWith(".mp4"))) return { cacheFile, info, meta: hit, tmp: null };
         } catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
       }
     } else {
@@ -701,24 +729,42 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
       // its short length. A size mismatch re-stages below and repairs it (#1).
       try {
         const hit = await validateImage(fs, dest);
-        if (hit && hit.bytes === info.size) return { cacheFile, info, meta: hit, tmp: null };
+        if (hit && hit.bytes === info.size && !(hit.format === "mp4" && !cacheFile.endsWith(".mp4"))) return { cacheFile, info, meta: hit, tmp: null };
       } catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
     }
+  }
+  // INDEPENDENT of the canonical-name branch above: a LEGACY wrong-ext copy of
+  // this key can still sit in the cache dir, and the .mp4 alternate must be
+  // probed even then (an else-if would re-copy the source on EVERY visit).
+  // The alternate only counts as a hit when its CONTENT is MP4: a same-length
+  // renamed PNG must never masquerade as this source's video cache.
+  if (destAlt && await fs.exists(destAlt)) {
+    // Repeat view of a misnamed MP4 source: the .mp4-named copy already
+    // exists; validate it instead of re-copying the source.
+    try {
+      const hit = await validateImage(fs, destAlt);
+      if (hit && hit.bytes === info.size && hit.format === "mp4") {
+        const fast = await tryFastCacheHit(fs, deps.appHomeDir, altCacheFile, info);
+        if (fast) return fast;
+        return { cacheFile: altCacheFile, info, meta: hit, tmp: null };
+      }
+    } catch (_) { /* corrupt / vanished alternate: re-stage below */ }
   }
   // Private temp allocated by the host kernel; no same-millisecond collision.
   const tmp = await allocTmp(exec, cacheDir, deadlineMs);
   try {
-    const copied = await exec("sh", ["-c", COPY_LIMIT_SCRIPT, "loupe-copy", src, tmp, String(MAX_LOCAL_BYTES)],
+    const copied = await exec("sh", ["-c", COPY_LIMIT_SCRIPT, "loupe-copy", src, tmp, String(maxBytes)],
       { timeout: timeoutFor(deadlineMs, 20000) });
-    if (copied.code === 4) throw new Error("local image exceeds 25 MiB limit");
+    if (copied.code === 4) throw new Error(limitError);
     if (copied.code !== 0) throw new Error("local copy failed");
     const stagedSize = Number((copied.stdout || "").trim().split(/\r?\n/)[0]);
-    if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > MAX_LOCAL_BYTES) {
-      throw new Error("local image exceeds 25 MiB limit");
+    if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > maxBytes) {
+      throw new Error(limitError);
     }
     const meta = await validateImage(fs, tmp);
     if (meta.bytes !== stagedSize) throw new Error("local copy length mismatch");
-    return { cacheFile, info, meta, tmp };
+    // Validated MP4 content always commits under the .mp4 name.
+    return { cacheFile: meta.format === "mp4" && altCacheFile ? altCacheFile : cacheFile, info, meta, tmp };
   } catch (e) {
     await exec("rm", ["-f", "--", tmp], { timeout: 5000 }).catch(() => {});
     throw e;
@@ -788,6 +834,8 @@ function buildWindowsAllocTmpCommand(tmpName, cacheDir) {
 async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
   const { exec, fs } = deps;
   const src = target.pathOrUrl;
+  const maxBytes = MAX_LOCAL_BYTES; // route-based cap; the GIF limit is content-based
+  const limitError = "local image exceeds 25 MiB limit";
   // One PowerShell round-trip: stat, limit check and bounded copy together,
   // so limit errors stay distinguishable (ERR:2..ERR:5) from a success.
   const tmpName = windowsTmpName();
@@ -804,12 +852,12 @@ async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
   // the outer caller's `finally` never sees this tmp on a stage() throw (#5).
   try {
     const res = await exec("powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", buildWindowsStageCommand(utf8ToBase64(src), utf8ToBase64(tmpPath), MAX_LOCAL_BYTES)],
+      ["-NoProfile", "-NonInteractive", "-Command", buildWindowsStageCommand(utf8ToBase64(src), utf8ToBase64(tmpPath), maxBytes)],
       { timeout: timeoutFor(deadlineMs, 20000) });
     if (!res || res.code !== 0) throw new Error("local copy failed");
     const out = String(res.stdout || "").trim();
     if (out === "ERR:2" || out === "ERR:3") throw new Error("local image not found or unreadable");
-    if (out === "ERR:4") throw new Error("local image exceeds 25 MiB limit");
+    if (out === "ERR:4") throw new Error(limitError);
     if (out.startsWith("ERR:")) throw new Error("local copy failed");
     const parts = out.split(/\r?\n/)[0].split("\t");
     const mtimeSec = Math.floor(Number(parts[0]));
@@ -818,15 +866,16 @@ async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
     const createdAtSec = Number.isFinite(birthRaw) && birthRaw > 0
       ? Math.floor(birthRaw)
       : (Number.isFinite(mtimeSec) ? mtimeSec : 0);
-    if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > MAX_LOCAL_BYTES) {
-      throw new Error("local image exceeds 25 MiB limit");
+    if (!Number.isFinite(stagedSize) || stagedSize <= 0 || stagedSize > maxBytes) {
+      throw new Error(limitError);
     }
     const meta = await validateImage(fs, tmpPath);
     if (meta.bytes !== stagedSize) throw new Error("local copy length mismatch");
     // Cache key uses the SOURCE version (mtime:size), so an unchanged local
-    // image keeps the same cache key across installs (#3).
+    // image keeps the same cache key across installs (#3). Validated MP4
+    // content commits under the .mp4 name even when the source name lies.
     return {
-      cacheFile: makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: Number.isFinite(mtimeSec) ? mtimeSec : 0, size: stagedSize }),
+      cacheFile: makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: Number.isFinite(mtimeSec) ? mtimeSec : 0, size: stagedSize, formatExt: meta.format === "mp4" ? "mp4" : null }),
       info: { mtimeSec: Number.isFinite(mtimeSec) ? mtimeSec : 0, size: stagedSize, createdAtSec },
       meta,
       tmp: tmpPath,
@@ -874,6 +923,7 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
   const { exec, fs } = deps;
   const machine = target.machine;
   const src = target.pathOrUrl;
+  const maxBytes = MAX_REMOTE_BYTES; // route-based cap; the GIF limit is content-based
   const probe = await exec("sh", ["-c", REMOTE_PROBE_SMALL, "loupe-remote", src, String(CHUNK_BYTES)],
     { on: machine, timeout: timeoutFor(deadlineMs, 20000) });
   if (probe.code === 4) {
@@ -881,21 +931,41 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
     const sizeProbe = await exec("sh", ["-c", STAT_ONLY_SCRIPT, "loupe-size", src],
       { on: machine, timeout: timeoutFor(deadlineMs, 15000) });
     const info = statLine(sizeProbe.stdout);
-    if (!info || info.size > MAX_REMOTE_BYTES) throw new Error("remote image exceeds 20 MiB limit");
+    if (!info || info.size > maxBytes) throw new Error("remote image exceeds 20 MiB limit");
     const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
     const dest = `${cacheDir}/${cacheFile}`;
+    // Same .mp4-name rule as the local path: misnamed MP4 sources commit under
+    // the .mp4 name; probe that alternate so repeat views fast-hit.
+    const altCacheFile = extOf(src) === "mp4" ? null
+      : makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size, formatExt: "mp4" });
+    const destAlt = altCacheFile ? `${cacheDir}/${altCacheFile}` : null;
     if (await fs.exists(dest)) {
       // Same FULL-size rule as the local hit: verify actual on-disk byte length
       // first so a truncated 0B/24B copy is always re-read and repaired (#1),
       // then reuse fastHit metadata throttling when the copy is complete.
       try {
         const m = await validateImage(fs, dest);
-        if (m && m.bytes === info.size) {
+        // A wrong-ext MP4 hit is never reusable: re-stage under the .mp4 name.
+        if (m && m.bytes === info.size && !(m.format === "mp4" && !cacheFile.endsWith(".mp4"))) {
           const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
           if (fast) return fast;
           return { cacheFile, info, meta: m, tmp: null };
         }
       } catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
+    }
+    // Independent probe (NOT an else-if): a legacy wrong-ext copy can still be
+    // present while the .mp4 alternate exists; skipping it here would re-pull
+    // the source on every visit. The alternate hits ONLY on validated MP4
+    // content, never on a same-length renamed PNG.
+    if (destAlt && await fs.exists(destAlt)) {
+      try {
+        const m = await validateImage(fs, destAlt);
+        if (m && m.bytes === info.size && m.format === "mp4") {
+          const fast = await tryFastCacheHit(fs, deps.appHomeDir, altCacheFile, info);
+          if (fast) return fast;
+          return { cacheFile: altCacheFile, info, meta: m, tmp: null };
+        }
+      } catch (_) { /* corrupt / vanished alternate: re-stage below */ }
     }
     const total = new Uint8Array(info.size);
     let off = 0;
@@ -914,7 +984,9 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
     if (off !== info.size) throw new Error("remote size mismatch");
     const bigMeta = parseImageMeta(total);
     if (!bigMeta) throw new Error("not a supported image (invalid header)");
-    return { cacheFile, info, meta: { ...bigMeta, bytes: total.length }, bytes: total };
+    checkGifSize(bigMeta, total.length);
+    // Validated MP4 content always commits under the .mp4 name.
+    return { cacheFile: bigMeta.format === "mp4" && altCacheFile ? altCacheFile : cacheFile, info, meta: { ...bigMeta, bytes: total.length }, bytes: total };
   }
   if (probe.code !== 0) throw new Error("remote image not found or unreadable");
   const head = probe.stdout.split("\n")[0];
@@ -925,7 +997,9 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
   if (bytes.length !== info.size) throw new Error("remote transfer length mismatch");
   const meta = parseImageMeta(bytes);
   if (!meta) throw new Error("not a supported image (invalid header)");
-  const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
+  // Validated MP4 content commits under the .mp4 name even when the source
+  // name lies; real images keep the source extension (existing behavior).
+  const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size, formatExt: meta.format === "mp4" ? "mp4" : null });
   return { cacheFile, info, meta: { ...meta, bytes: bytes.length }, bytes };
 }
 
@@ -959,6 +1033,7 @@ async function resolveWindowsCurl(exec, deps, deadlineMs) {
 async function stageUrl(target, deps, cacheDir, deadlineMs, platform) {
   const { exec, fs } = deps;
   const url = target.pathOrUrl;
+  const maxBytes = MAX_REMOTE_BYTES; // route-based cap; the GIF limit is content-based
   let tmpName = null;
   if (!/^https?:\/\/[^\s]+$/i.test(url) || /[\x00-\x1f]/.test(url)) throw new Error("invalid http(s) URL");
   // Windows: use a CONTROLLED absolute System32 curl.exe so a rogue
@@ -985,7 +1060,7 @@ async function stageUrl(target, deps, cacheDir, deadlineMs, platform) {
   try {
     const res = await exec(curl, [
       "-fsSL", "--globoff", "--proto", "=http,https", "--proto-redir", "=http,https",
-      "--max-time", "20", "--max-filesize", String(MAX_REMOTE_BYTES),
+      "--max-time", "20", "--max-filesize", String(maxBytes),
       "-o", tmp, "--", url,
     ], { timeout: timeoutFor(deadlineMs, 25000) });
     if (res.code !== 0) throw new Error("download failed (network, protocol or size limit)");
@@ -998,8 +1073,8 @@ async function stageUrl(target, deps, cacheDir, deadlineMs, platform) {
       kind: "url", machine: null,
       pathOrUrl: `${url}.${detectedExt}`,
       contentVersion: meta.hash,
-    }).replace(/\.(png|jpg|jpeg|webp|gif|svg)\.(png|jpg|jpeg|webp|gif|svg)$/, `.${detectedExt}`)
-      .replace(/\.(png|jpg|jpeg|webp|gif|svg)$/, `.${detectedExt}`);
+    }).replace(/\.(png|jpg|jpeg|webp|gif|svg|mp4)\.(png|jpg|jpeg|webp|gif|svg|mp4)$/, `.${detectedExt}`)
+      .replace(/\.(png|jpg|jpeg|webp|gif|svg|mp4)$/, `.${detectedExt}`);
     return { cacheFile, meta, tmp };
   } catch (e) {
     if (platform === "windows") { try { await fs.unlink(tmp); } catch (_) { /* best effort */ } }

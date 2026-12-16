@@ -18,6 +18,19 @@ const JPEG_SOF_LATE = (() => {
   return b;
 })();
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 3, 0, 0, 0, 5, 8, 2]);
+// Minimal COMPLETE MP4: ftyp + moov(sound trak). Loupe requires at least one
+// intact moov, so bare-ftyp fixtures are no longer valid MP4.
+const MP4 = (() => {
+  const box = (type, data = Buffer.alloc(0)) => {
+    const head = Buffer.alloc(8); head.writeUInt32BE(8 + data.length); head.write(type, 4, 4, "ascii");
+    return Buffer.concat([head, data]);
+  };
+  const ftyp = box("ftyp", Buffer.concat([Buffer.from("isom"), Buffer.alloc(4), Buffer.from("mp42")]));
+  const tkhd = Buffer.alloc(84); // version 0; sound track only -> honest 0x0
+  const hdlr = Buffer.alloc(12); hdlr.write("soun", 8);
+  const trak = box("trak", Buffer.concat([box("tkhd", tkhd), box("mdia", box("hdlr", hdlr))]));
+  return new Uint8Array(Buffer.concat([ftyp, box("moov", trak)]));
+})();
 const APP = "/root/.config/herdr-app";
 
 /** In-memory fs/promises stand-in with deterministic unlink failure injection. */
@@ -85,6 +98,245 @@ function execStub(fs, custom = async () => { throw new Error("unexpected exec");
   exec.calls = [];
   return exec;
 }
+
+test("MP4 cache: local/remote/URL validated copies, safe names, zero-dimension fast hit and forged URL refusal", async () => {
+  const { cacheImageSource, isGeneratedCacheName } = await loadCache();
+  const mp4 = MP4;
+  for (const target of [
+    { kind: "file", pathOrUrl: "/work/movie.mp4" },
+    { kind: "file", pathOrUrl: "/remote/movie.mp4", machine: "vps/t7" },
+    { kind: "url", pathOrUrl: "https://x.test/movie.mp4?sig=1" },
+  ]) {
+    const { fs, store } = memFs();
+    let cacheReads = 0;
+    const read = fs.readFile; fs.readFile = async (path, ...args) => { if (path.endsWith(".mp4")) cacheReads++; return read(path, ...args); };
+    let name = null;
+    const exec = execStub(fs, async (cmd, args, opts) => {
+      if (args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${mp4.length}\n` + (name ? `#cached\n${name}\t${mp4.length}\n` : "") };
+      if (args[2] === "loupe-copy") { store.set(args[4], mp4); return { code: 0, stdout: String(mp4.length) }; }
+      if (args[2] === "loupe-remote") { assert.equal(opts.on, target.machine); return { code: 0, stdout: `1000\t${mp4.length}\n` + Buffer.from(mp4).toString("base64") }; }
+      if (cmd === "curl") { store.set(args[args.indexOf("-o") + 1], mp4); return { code: 0 }; }
+      throw new Error("unexpected " + cmd);
+    });
+    const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+    const item = await cacheImageSource(target, deps);
+    assert.equal(item.format, "mp4"); assert.equal(item.width, 0); assert.equal(item.height, 0);
+    assert.ok(isGeneratedCacheName(item.cacheFile) && item.cacheFile.endsWith(".mp4"));
+    assert.deepEqual(store.get(APP + "/" + item.relPath), mp4);
+    name = item.cacheFile;
+    if (!target.machine && target.kind === "file") {
+      cacheReads = 0;
+      const hit = await cacheImageSource(target, deps);
+      assert.equal(hit.cacheFile, name); assert.equal(cacheReads, 0, "unknown dimensions do not force a full-file read");
+      assert.equal(exec.calls.filter((call) => call.args[2] === "loupe-copy").length, 1);
+    }
+  }
+  const { fs, store } = memFs();
+  const exec = execStub(fs, async (_cmd, args) => { store.set(args[args.indexOf("-o") + 1], new Uint8Array(Buffer.from("<html>404</html>"))); return { code: 0 }; });
+  await assert.rejects(cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/fake.mp4" }, { exec, fs, appHomeDir: APP }), /invalid header/);
+  assert.equal([...store.keys()].filter((path) => path.endsWith(".mp4") || path.includes(".tmp-")).length, 0);
+  assert.equal(isGeneratedCacheName("0123456789ab-../escape.mp4"), false);
+});
+
+test("MP4 cache: validated format picks the cache extension - misnamed MP4 lands as .mp4, real images keep source ext", async () => {
+  const { cacheImageSource, isGeneratedCacheName } = await loadCache();
+  // Local misnamed source: MP4 content under a .gif name commits as .mp4.
+  const { fs, store } = memFs();
+  let copies = 0;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${MP4.length}\n` };
+    if (args[2] === "loupe-copy") { copies++; store.set(args[4], MP4); return { code: 0, stdout: String(MP4.length) }; }
+    throw new Error("unexpected " + cmd);
+  });
+  const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+  const target = { kind: "file", pathOrUrl: "/work/clip.gif" };
+  const item = await cacheImageSource(target, deps);
+  assert.equal(item.format, "mp4");
+  assert.ok(item.cacheFile.endsWith(".mp4") && isGeneratedCacheName(item.cacheFile), "MP4 content caches under .mp4 even when the source name says .gif");
+  assert.deepEqual(store.get(APP + "/" + item.relPath), MP4);
+  // Repeat view fast-hits the .mp4 name without re-copying the source.
+  const hit = await cacheImageSource(target, deps);
+  assert.equal(hit.cacheFile, item.cacheFile);
+  assert.equal(copies, 1, "second view fast-hits instead of re-copying");
+  // Remote misnamed source: same .mp4 rule.
+  const { fs: rfs } = memFs();
+  const rexec = execStub(rfs, async (cmd, args, opts) => {
+    if (args[2] === "loupe-remote") { assert.equal(opts.on, "vps/t7"); return { code: 0, stdout: `1000\t${MP4.length}\n${Buffer.from(MP4).toString("base64")}` }; }
+    throw new Error("unexpected " + cmd);
+  });
+  const rItem = await cacheImageSource({ kind: "file", pathOrUrl: "/remote/clip.svg", machine: "vps/t7" }, { exec: rexec, fs: rfs, appHomeDir: APP, writeTextFile: rfs.writeTextFile });
+  assert.equal(rItem.format, "mp4");
+  assert.ok(rItem.cacheFile.endsWith(".mp4") && isGeneratedCacheName(rItem.cacheFile));
+  // Real images keep the source extension (existing behavior unchanged).
+  const { fs: pfs } = memFs();
+  const pexec = execStub(pfs, async (cmd, args) => {
+    if (args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${PNG.length}\n` };
+    if (args[2] === "loupe-copy") { pfs.store.set(args[4], PNG); return { code: 0, stdout: String(PNG.length) }; }
+    throw new Error("unexpected " + cmd);
+  });
+  const pngItem = await cacheImageSource({ kind: "file", pathOrUrl: "/work/plot.png" }, { exec: pexec, fs: pfs, appHomeDir: APP, writeTextFile: pfs.writeTextFile });
+  assert.equal(pngItem.format, "png");
+  assert.ok(pngItem.cacheFile.endsWith(".png"), "real PNG keeps the source extension");
+});
+
+test("GIF 16 MiB limit is CONTENT-based: transfer caps stay route-based, oversized real GIFs reject at validation, .gif-named MP4 passes", async () => {
+  const { cacheImageSource, MAX_GIF_BYTES, MAX_LOCAL_BYTES, MAX_REMOTE_BYTES } = await loadCache();
+  const gifAt = (size) => { const g = new Uint8Array(size); g.set([71,73,70,56,57,97,3,0,5,0]); return g; };
+  // Big MP4: ftyp + moov(sound trak) + one oversized free box reaching `size`.
+  const bigMp4 = (size) => {
+    const box = (type, data = Buffer.alloc(0)) => {
+      const head = Buffer.alloc(8); head.writeUInt32BE(8 + data.length); head.write(type, 4, 4, "ascii");
+      return Buffer.concat([head, data]);
+    };
+    const ftyp = box("ftyp", Buffer.concat([Buffer.from("isom"), Buffer.alloc(4), Buffer.from("mp42")]));
+    const tkhd = Buffer.alloc(84); const hdlr = Buffer.alloc(12); hdlr.write("soun", 8);
+    const trak = box("trak", Buffer.concat([box("tkhd", tkhd), box("mdia", box("hdlr", hdlr))]));
+    const moov = box("moov", trak);
+    const pad = size - ftyp.length - moov.length - 8;
+    return new Uint8Array(Buffer.concat([ftyp, moov, box("free", Buffer.alloc(pad))]));
+  };
+  // Boundary: a REAL GIF exactly at 16 MiB is still cached (UI/fast-hit rules unchanged).
+  {
+    const { fs, store } = memFs();
+    const payload = gifAt(MAX_GIF_BYTES);
+    const exec = execStub(fs, async (_cmd, args) => {
+      if (args[2] === "loupe-stat") { assert.equal(Number(args[4]), MAX_LOCAL_BYTES, "local transfer cap is route-based, not extension-based"); return { code: 0, stdout: "1000\t" + payload.length }; }
+      if (args[2] === "loupe-copy") { assert.equal(Number(args[5]), MAX_LOCAL_BYTES); store.set(args[4], payload); return { code: 0, stdout: String(payload.length) }; }
+      throw new Error("unexpected transfer");
+    });
+    const item = await cacheImageSource({ kind: "file", pathOrUrl: "/work/boundary.gif" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+    assert.equal(item.bytes, MAX_GIF_BYTES); assert.equal(item.format, "gif");
+  }
+  // A real GIF over 16 MiB is rejected at CONTENT validation (after transfer), never published.
+  {
+    const { fs, store } = memFs();
+    const payload = gifAt(MAX_GIF_BYTES + 1);
+    let copies = 0;
+    const exec = execStub(fs, async (_cmd, args) => {
+      if (args[2] === "loupe-stat") return { code: 0, stdout: "1000\t" + payload.length };
+      if (args[2] === "loupe-copy") { copies++; store.set(args[4], payload); return { code: 0, stdout: String(payload.length) }; }
+      throw new Error("unexpected transfer");
+    });
+    await assert.rejects(cacheImageSource({ kind: "file", pathOrUrl: "/work/big.gif" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }), /GIF exceeds 16 MiB limit/);
+    assert.equal(copies, 1, "the 16 MiB GIF limit is enforced on CONTENT after the transfer");
+    assert.equal([...store.keys()].filter((p) => /\.(gif|mp4)$/.test(p)).length, 0, "no formal copy is published");
+    assert.equal([...store.keys()].filter((p) => p.includes(".tmp-")).length, 0, "the staged temp is cleaned up");
+  }
+  // A .gif-NAMED MP4 between 16 and 25 MiB now passes content sniffing and caches as .mp4.
+  {
+    const { fs, store } = memFs();
+    const payload = bigMp4(17 * 1024 * 1024);
+    const exec = execStub(fs, async (_cmd, args) => {
+      if (args[2] === "loupe-stat") { assert.equal(Number(args[4]), MAX_LOCAL_BYTES); return { code: 0, stdout: "1000\t" + payload.length }; }
+      if (args[2] === "loupe-copy") { store.set(args[4], payload); return { code: 0, stdout: String(payload.length) }; }
+      throw new Error("unexpected transfer");
+    });
+    const item = await cacheImageSource({ kind: "file", pathOrUrl: "/work/clip.gif" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+    assert.equal(item.format, "mp4");
+    assert.ok(item.cacheFile.endsWith("-clip.mp4"), ".gif-named MP4 content is cached under its validated .mp4 name");
+    assert.equal(item.bytes, payload.length);
+    assert.deepEqual(store.get(APP + "/" + item.relPath), payload);
+  }
+  // Remote: the route cap (20 MiB) applies to .gif names too - no extension pre-clamp.
+  {
+    const { fs } = memFs();
+    const exec = execStub(fs, async (_cmd, args, opts) => {
+      if (args[2] === "loupe-remote") { assert.equal(opts.on, "vps/t7"); return { code: 4 }; }
+      if (args[2] === "loupe-size") return { code: 0, stdout: "1000\t" + (21 * 1024 * 1024) };
+      throw new Error("unexpected transfer");
+    });
+    await assert.rejects(cacheImageSource({ kind: "file", pathOrUrl: "/work/big.gif", machine: "vps/t7" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }), /remote image exceeds 20 MiB limit/);
+    assert.equal(exec.calls.filter((c) => c.args[2] === "loupe-dd").length, 0, "rejected before any chunk pull");
+  }
+  // URL: curl cap is 20 MiB for .GIF names; an oversized real GIF rejects at validation.
+  {
+    const { fs, store } = memFs();
+    const payload = gifAt(17 * 1024 * 1024);
+    const exec = execStub(fs, async (cmd, args) => {
+      if (cmd === "curl") { assert.equal(Number(args[args.indexOf("--max-filesize") + 1]), MAX_REMOTE_BYTES); store.set(args[args.indexOf("-o") + 1], payload); return { code: 0 }; }
+      throw new Error("unexpected transfer");
+    });
+    await assert.rejects(cacheImageSource({ kind: "url", pathOrUrl: "https://x.test/big.GIF?x=1" }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile }), /GIF exceeds 16 MiB limit/);
+    assert.equal([...store.keys()].filter((p) => p.includes(".tmp-")).length, 0, "the staged temp is cleaned up");
+  }
+  // Windows: the transfer cap is route-based; an oversized real GIF rejects at validation.
+  {
+    const { fs, store } = memFs();
+    const payload = gifAt(17 * 1024 * 1024);
+    let tmpPath = null;
+    const exec = execStub(fs, async (_cmd, args) => {
+      if (args[3].includes("CreateNew")) { const match = args[3].match(/\$t='([^']+)'/); tmpPath = APP + "/data/loupe/" + match[1]; store.set(tmpPath, new Uint8Array()); return { code: 0 }; }
+      assert.ok(args[3].includes("$max=" + MAX_LOCAL_BYTES), "windows transfer cap is route-based");
+      store.set(tmpPath, payload);
+      return { code: 0, stdout: `1000\t${payload.length}\t1000` };
+    });
+    await assert.rejects(cacheImageSource({ kind: "file", pathOrUrl: "/work/big.gif" }, { exec, fs, appHomeDir: APP, platform: "windows", writeTextFile: fs.writeTextFile }), /GIF exceeds 16 MiB limit/);
+    assert.equal([...store.keys()].filter((p) => /\.(gif|mp4)$/.test(p)).length, 0, "no formal copy is published");
+  }
+});
+
+test("MP4 alt-name fast-hit: legacy wrong-ext copy coexisting hits the .mp4 alternate once; renamed-PNG alternate never hits", async () => {
+  const { cacheImageSource, makeCacheFileName } = await loadCache();
+  const key = { kind: "file", machine: null, pathOrUrl: "/work/clip.gif", mtimeSec: 1000, size: MP4.length };
+  const wrongName = makeCacheFileName(key);
+  const altName = makeCacheFileName({ ...key, formatExt: "mp4" });
+  assert.ok(wrongName.endsWith("-clip.gif") && altName.endsWith("-clip.mp4"));
+  const target = { kind: "file", pathOrUrl: "/work/clip.gif" };
+  // Legacy state: the wrong-ext copy AND the .mp4 alternate BOTH exist - the
+  // alternate must serve every access instead of re-copying the source.
+  {
+    const { fs, store } = memFs();
+    store.set(`${APP}/data/loupe/${wrongName}`, MP4);
+    store.set(`${APP}/data/loupe/${altName}`, MP4);
+    let copies = 0;
+    const exec = execStub(fs, async (_cmd, args) => {
+      if (args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${MP4.length}\n` };
+      if (args[2] === "loupe-copy") { copies++; store.set(args[4], MP4); return { code: 0, stdout: String(MP4.length) }; }
+      throw new Error("unexpected " + _cmd);
+    });
+    const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+    const first = await cacheImageSource(target, deps);
+    assert.equal(first.cacheFile, altName);
+    assert.equal(copies, 0, "both copies present: the validated .mp4 alternate serves the first access");
+    const second = await cacheImageSource(target, deps);
+    assert.equal(second.cacheFile, altName);
+    assert.equal(copies, 0, "repeat access never re-copies while the legacy wrong-ext file lingers");
+  }
+  // Fresh cache with ONLY the legacy wrong-ext copy: first access re-stages
+  // under .mp4; second access hits the alternate - exactly ONE copy ever.
+  {
+    const { fs, store } = memFs();
+    store.set(`${APP}/data/loupe/${wrongName}`, MP4);
+    let copies = 0;
+    const exec = execStub(fs, async (_cmd, args) => {
+      if (args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${MP4.length}\n` };
+      if (args[2] === "loupe-copy") { copies++; store.set(args[4], MP4); return { code: 0, stdout: String(MP4.length) }; }
+      throw new Error("unexpected " + _cmd);
+    });
+    const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+    const a = await cacheImageSource(target, deps);
+    assert.equal(a.cacheFile, altName); assert.equal(copies, 1);
+    const b = await cacheImageSource(target, deps);
+    assert.equal(b.cacheFile, altName); assert.equal(copies, 1, "second access copies once, not twice");
+  }
+  // A renamed-PNG alternate (same length, parseable) must NEVER count as a hit.
+  {
+    const pngSameLen = new Uint8Array(MP4.length); pngSameLen.set(PNG);
+    const { fs, store } = memFs();
+    store.set(`${APP}/data/loupe/${altName}`, pngSameLen);
+    let copies = 0;
+    const exec = execStub(fs, async (_cmd, args) => {
+      if (args[2] === "loupe-stat") return { code: 0, stdout: `1000\t${MP4.length}\n` };
+      if (args[2] === "loupe-copy") { copies++; store.set(args[4], MP4); return { code: 0, stdout: String(MP4.length) }; }
+      throw new Error("unexpected " + _cmd);
+    });
+    const c = await cacheImageSource(target, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+    assert.equal(c.format, "mp4");
+    assert.equal(c.cacheFile, altName);
+    assert.equal(copies, 1, "a disguised PNG alternate is re-staged, not served");
+    assert.deepEqual(store.get(`${APP}/data/loupe/${altName}`), MP4, "the repaired .mp4 copy replaces the forgery");
+  }
+});
 
 async function loadCache() {
   const ctx = makeContext();
