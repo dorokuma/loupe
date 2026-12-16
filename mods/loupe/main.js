@@ -238,7 +238,7 @@ const PREVIEW_STAGE_H = 180;
 // or the Herdr window lacks focus. The floating window points at the fix in
 // one dim line; the tooltip carries the per-platform setting paths.
 const GIF_MOTION_HINT = "GIF not animating? Turn on system animations, then restart Herdr.";
-const GIF_MOTION_TOOLTIP = "Windows: Settings → Accessibility → Visual effects → Animation effects (off by default on Windows 11), then restart Herdr. macOS: System Settings → Accessibility → Display → turn off Reduce motion. Linux follows the system setting live.";
+const GIF_MOTION_TOOLTIP = "Windows: Settings → Accessibility → Visual effects → Animation effects (off by default on Windows 11). macOS: System Settings → Accessibility → Display → turn off Reduce motion. Restart Herdr after changing either; Linux follows the system setting live.";
 
 /**
  * focused() has no `machine` field. Resolve the real machine through the

@@ -12,11 +12,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **MP4 opens in the system default external player (`mods/loupe/main.js`, `mods/loupe/cache.js`, `mods/loupe/image-meta.js`, `mods/loupe/discover.js`, `mods/loupe/mod.json`)**: MP4 joins terminal links, gallery scans and history, shown as an external-player card in the panel and floating window; Loupe validates the container, caches it locally, then opens the cached copy via `xdg-open` / `open` / PowerShell — never inline playback, and never handing a remote path or URL to the player. Before launching it re-checks the cached copy is a regular, readable, single-link file (symlinks, hard links and ReparsePoints rejected).
 - **GIF 16 MiB limit with over-limit notice (`mods/loupe/cache.js`, `mods/loupe/main.js`)**: GIFs over 16 MiB — including previews and cached copies — are rejected at cache validation, and the floating window and panel preview show a clear limit message instead of a frozen or broken image.
-- **GIF animation hint (`mods/loupe/main.js`, `README.md`, `README.zh-CN.md`)**: when a GIF shows only its first frame, the floating window adds one dim line — turn on system animations, then restart Herdr — with per-platform paths in the tooltip (Windows: Accessibility → Visual effects → Animation effects; macOS: Accessibility → Display → Reduce motion off; Linux applies changes live).
+- **GIF animation hint (`mods/loupe/main.js`, `README.md`, `README.zh-CN.md`)**: the floating window shows one dim hint line under every playable GIF — if it stays on the first frame, turn on system animations and restart Herdr — with per-platform paths in the tooltip (Windows: Accessibility → Visual effects → Animation effects; macOS: Accessibility → Display → Reduce motion off; Linux applies changes live).
 
 ### Changed
 
-- **Cache naming follows validated content (`mods/loupe/cache.js`)**: MP4 content is always cached under a `.mp4` name even when the source file carries another extension, and wrong-ext copies are never reused; the GIF limit is enforced on file content, while transfer caps stay route-based (25 MiB local, 20 MiB remote/URL).
+- **MP4 cache naming follows validated content (`mods/loupe/cache.js`)**: MP4 content is always cached under a `.mp4` name even when the source file carries another extension, and wrong-ext copies are never reused; the GIF limit is enforced on file content, while transfer caps stay route-based (25 MiB local, 20 MiB remote/URL).
 
 ## [0.2.0] - 2026-12-15
 
