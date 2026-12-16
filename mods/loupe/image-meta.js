@@ -271,6 +271,90 @@ function parseSvg(b) {
   return { format: "svg", width, height };
 }
 
+// ISO-BMFF boxes are traversed by length, never by scanning media payloads.
+const MP4_BRANDS = new Set(["isom", "iso2", "iso3", "iso4", "iso5", "iso6", "iso8", "mp41", "mp42", "mp4v", "avc1", "hev1", "hvc1", "av01", "M4V ", "mmp4", "dash", "msdh", "f4v "]);
+const NON_MP4_BRANDS = new Set(["avif", "avis", "heic", "heix", "hevc", "hevx", "mif1", "msf1", "M4A ", "M4B ", "M4P ", "qt  "]);
+
+function readBoxes(b, view, start, end) {
+  const boxes = [];
+  let off = start;
+  let truncated = false;
+  // Bounded walk: fragmented/segmented MP4s legitimately carry a moof+mdat
+  // pair per segment (a minute of video easily exceeds the old 64 cap), so the
+  // bound sits high (2048) but still finite to stop a malformed scan. Reaching
+  // the bound is NOT malformed: the boxes read so far come back with a
+  // truncated flag and parseMp4 decides from them (a valid ftyp+moov already
+  // seen keeps the file acceptable). A short or garbled box header is still
+  // fatal, and the walk never scans past the bound.
+  while (off < end) {
+    if (boxes.length >= 2048) { truncated = true; break; }
+    if (off + 8 > end) return null;
+    let size = view.getUint32(off, false), header = 8;
+    if (size === 1) {
+      if (off + 16 > end || view.getUint32(off + 8, false) !== 0) return null;
+      size = view.getUint32(off + 12, false);
+      header = 16;
+    } else if (size === 0) size = end - off;
+    if (size < header || size > end - off) return null;
+    boxes.push({ type: ascii(b, off + 4, off + 8), dataOff: off + header, end: off + size });
+    off += size;
+  }
+  return { boxes, truncated };
+}
+
+function mp4TrackDims(b, view, trak) {
+  const trakChildren = readBoxes(b, view, trak.dataOff, trak.end);
+  if (!trakChildren) return null;
+  const children = trakChildren.boxes;
+  const tkhd = children.find((box) => box.type === "tkhd");
+  const mdia = children.find((box) => box.type === "mdia");
+  if (!tkhd || !mdia) return null;
+  const media = readBoxes(b, view, mdia.dataOff, mdia.end);
+  const hdlr = media?.boxes.find((box) => box.type === "hdlr");
+  if (!hdlr || hdlr.dataOff + 12 > hdlr.end || ascii(b, hdlr.dataOff + 8, hdlr.dataOff + 12) !== "vide") return null;
+  const version = b[tkhd.dataOff];
+  if (version !== 0 && version !== 1) return null;
+  const off = tkhd.dataOff + (version === 1 ? 88 : 76);
+  if (off + 8 > tkhd.end) return null;
+  const width = Math.round(view.getUint32(off, false) / 65536);
+  const height = Math.round(view.getUint32(off + 4, false) / 65536);
+  return validDims(width, height) ? { width, height } : null;
+}
+
+function parseMp4(b, view) {
+  const top = readBoxes(b, view, 0, b.length);
+  if (!top) return null;
+  const boxes = top.boxes;
+  const ftyp = boxes[0];
+  // ftyp must have a complete, bounded major/minor/compatible-brand table.
+  if (!ftyp || ftyp.type !== "ftyp" || view.getUint32(0, false) === 0 ||
+      ftyp.end > 4096 || ftyp.end - ftyp.dataOff < 8 || (ftyp.end - ftyp.dataOff) % 4 !== 0) return null;
+  const major = ascii(b, ftyp.dataOff, ftyp.dataOff + 4);
+  if (NON_MP4_BRANDS.has(major)) return null;
+  const brands = [major];
+  for (let off = ftyp.dataOff + 8; off < ftyp.end; off += 4) brands.push(ascii(b, off, off + 4));
+  if (brands.some((brand) => !/^[ -~]{4}$/.test(brand)) || !brands.some((brand) => MP4_BRANDS.has(brand))) return null;
+  // Loupe validates COMPLETE on-disk files, so a bare ftyp (truncated
+  // download, header-only forgery) is NOT a playable container: require at
+  // least one intact moov. Video dimensions stay honest - 0x0 is returned
+  // only when no vide tkhd can be extracted, never fabricated.
+  // A truncated walk (more than 2048 top-level boxes) is NOT a rejection: the
+  // boxes already read stand on their own. Without any moov among them there
+  // is no complete container to validate, so that case still rejects.
+  const moovs = boxes.filter((box) => box.type === "moov");
+  if (moovs.length === 0) return null;
+  for (const moov of moovs) {
+    const moovChildren = readBoxes(b, view, moov.dataOff, moov.end);
+    if (!moovChildren) return null;
+    const children = moovChildren.boxes;
+    for (const trak of children.filter((box) => box.type === "trak")) {
+      const dims = mp4TrackDims(b, view, trak);
+      if (dims) return { format: "mp4", ...dims };
+    }
+  }
+  return { format: "mp4", width: 0, height: 0, estimated: true };
+}
+
 /**
  * Parse image pixel dimensions from a byte buffer.
  * Returns `{ format, width, height, estimated? }` or `null` for invalid/foreign data.
@@ -283,6 +367,7 @@ export function parseImageMeta(bytes) {
   if (ascii(bytes, 0, 3) === "GIF") return parseGif(bytes, view);
   if (ascii(bytes, 0, 4) === "RIFF") return parseWebp(bytes, view);
   if (bytes[0] === 0xff && bytes[1] === 0xd8) return parseJpeg(bytes, view);
+  if (bytes.length >= 16 && ascii(bytes, 4, 8) === "ftyp") return parseMp4(bytes, view);
   const trimmed = ascii(bytes, 0, Math.min(bytes.length, 512)).replace(/^\s+/, "");
   if (trimmed.startsWith("<") || trimmed.toLowerCase().indexOf("<svg") >= 0) return parseSvg(bytes);
   return null;
@@ -310,7 +395,8 @@ export function computeFitBox({ width, height, availW, availH, mode = "fit", sca
 }
 
 /** Window initial size, clamped to [420..960]x[320..740], aspect-preserved. */
-export function computeInitialWindowSize({ width, height }) {
+export function computeInitialWindowSize({ width, height, format }) {
+  if (format === "mp4") return { width: 600, height: 380 };
   if (!validDims(width, height)) return { width: 760, height: 560 };
   const MIN_W = 420, MAX_W = 960, MIN_H = 320, MAX_H = 740;
   // Reserve 40px top bar + 28px bottom bar from the height budget. Never

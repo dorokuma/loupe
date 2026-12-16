@@ -5,6 +5,437 @@ import { makeContext, loadModule } from "./harness.mjs";
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 3, 0, 0, 0, 5, 8, 2]);
 const PNG_B = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 9, 0, 0, 0, 7, 8, 2]);
+// Minimal COMPLETE MP4: ftyp + moov(sound trak). Loupe requires at least one
+// intact moov, so bare-ftyp fixtures are no longer valid MP4.
+const MP4 = (() => {
+  const box = (type, data = Buffer.alloc(0)) => {
+    const head = Buffer.alloc(8); head.writeUInt32BE(8 + data.length); head.write(type, 4, 4, "ascii");
+    return Buffer.concat([head, data]);
+  };
+  const ftyp = box("ftyp", Buffer.concat([Buffer.from("isom"), Buffer.alloc(4), Buffer.from("mp42")]));
+  const tkhd = Buffer.alloc(84); // version 0; sound track only -> honest 0x0
+  const hdlr = Buffer.alloc(12); hdlr.write("soun", 8);
+  const trak = box("trak", Buffer.concat([box("tkhd", tkhd), box("mdia", box("hdlr", hdlr))]));
+  return new Uint8Array(Buffer.concat([ftyp, box("moov", trak)]));
+})();
+
+test("GIF regression: oversized animation never reaches image; stable IDs survive redraw and change with media", async () => {
+  const limit = 16 * 1024 * 1024;
+  const item = { format: "gif", width: 3, height: 5, bytes: limit + 1, cacheFile: "0123456789ab-a.gif", relPath: "data/loupe/0123456789ab-a.gif", pathOrUrl: "/tmp/a.gif" };
+  let p = { mode: "window", item };
+  const log = [], images = [];
+  const herdr = herdrMock({ checking: () => true, props: () => p });
+  const mocks = { herdr, "fs/promises": fsMock().fs, ...gpui(log) };
+  mocks["gpui-kit"].image = (path) => { images.push(path); return makeEl(log); };
+  const main = (await loadModule("main.js", makeContext(), mocks, { fresh: true })).namespace;
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {} };
+  const win = new main.default(); win.init({}, cx);
+  win.render();
+  assert.equal(images.filter((path) => path === item.relPath).length, 0, "oversized window GIF is not decoded");
+  item.bytes = limit;
+  win.render(); win.windowMode.zoomBy(1.25); win.render();
+  assert.equal(images.filter((path) => path === item.relPath).length, 2);
+  assert.equal(log.filter(([name, value]) => name === "id" && value === "lp-win-img:" + item.cacheFile).length, 2);
+  win.windowMode.item = { ...item, cacheFile: "abcdef012345-b.gif", relPath: "data/loupe/abcdef012345-b.gif" };
+  win.render();
+  assert.ok(log.some(([name, value]) => name === "id" && value === "lp-win-img:abcdef012345-b.gif"));
+  p = {};
+  const panel = new main.default(); panel.init({}, cx);
+  panel.panelMode.items = [item]; panel.panelMode.preview = { ...item, bytes: limit + 1 };
+  images.length = 0; panel.render();
+  assert.equal(images.filter((path) => path === item.relPath).length, 0, "oversized panel GIF is not decoded");
+  panel.panelMode.preview.bytes = limit; panel.render(); panel.render();
+  assert.equal(images.filter((path) => path === item.relPath).length, 2);
+  assert.equal(log.filter(([name, value]) => name === "id" && value === "lp-pv-img:" + item.cacheFile).length, 2);
+});
+
+test("MP4 UI and external launch: honest cards, local-only safe argv, OS failures, history and keyboard routing", async () => {
+  const mp4 = MP4;
+  const setup = async ({ platform = "linux", mode = "window", result = { code: 0 }, app = platform === "windows" ? "C:/Users/Me/cache ' $ space" : "/tmp/cache ' $(touch sentinel) space", source = { kind: "file", pathOrUrl: "/work/movie.mp4" } } = {}) => {
+    const item = { ...source, format: "mp4", width: 0, height: 0, bytes: mp4.length, cacheFile: "0123456789ab-movie.mp4", relPath: "data/loupe/0123456789ab-movie.mp4" };
+    const { store, fs } = fsMock();
+    store.set(app + "/" + item.relPath, mp4);
+    store.set(app + "/data/loupe/index.json", JSON.stringify({ entries: [{ ...item, original: source.pathOrUrl, previewOnly: true }] }));
+    const read = fs.readFile; fs.exists = async (path) => store.has(path.replace(/\\/g, "/")); fs.readFile = (path, ...args) => read(path.replace(/\\/g, "/"), ...args);
+    let check = true;
+    const log = [], images = [], launches = [], tasks = [];
+    const herdr = herdrMock({ checking: () => check, props: () => mode === "window" ? { mode, item } : {}, appHome: () => app, window: () => ({ visible: true, platform }), exec: async (...args) => { launches.push(args); return result; } }, store);
+    const mocks = { herdr, "fs/promises": fs, ...gpui(log) }; mocks["gpui-kit"].image = (path) => { images.push(path); return makeEl(log); };
+    const main = (await loadModule("main.js", makeContext(), mocks, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {}, spawn(fn) { tasks.push(fn(cx)); } };
+    const inst = new main.default(); inst.init({}, cx);
+    if (inst.panelMode) { inst.panelMode.items = [item]; inst.panelMode.preview = item; inst.panelMode.previewFor = inst.panelMode.previewKey(item); }
+    check = false;
+    return { inst, item, herdr, log, images, launches, tasks, cx, store, app };
+  };
+  for (const platform of ["linux", "macos", "windows"]) {
+    const s = await setup({ platform }); s.inst.render();
+    assert.equal(s.images.filter((path) => path.endsWith(".mp4")).length, 0);
+    assert.ok(s.log.some(([name, text]) => name === "child" && text === "MP4 Video · External player"));
+    assert.ok(!s.log.some(([name, id]) => name === "id" && ["lp-minus", "lp-fit", "lp-one", "lp-plus"].includes(id)));
+    s.inst.windowMode.openExternalCurrent(s.cx); s.inst.windowMode.openExternalCurrent(s.cx);
+    await Promise.all(s.tasks);
+    assert.equal(s.launches.length, 1, "repeated open is merged");
+    const [cmd, args, opts] = s.launches[0]; assert.equal(opts.on, undefined, "external launch is always on this client");
+    const absolute = s.app + "/" + s.item.relPath;
+    if (platform === "linux") { assert.equal(cmd, "sh"); assert.equal(args[3], absolute); assert.equal(args[1].includes(s.app), false); assert.ok(args[1].includes('xdg-open "$p" </dev/null >/dev/null 2>&1 &')); assert.ok(args[1].includes('[ ! -L "$p" ]') && args[1].includes("stat -c %h"), "symlink and hard-link guards run before xdg-open"); }
+    else if (platform === "macos") { assert.equal(cmd, "sh"); assert.equal(args[3], absolute); assert.ok(args[1].includes('[ ! -L "$p" ]') && args[1].includes("stat -f %l") && args[1].includes('exec open -- "$p"'), "macOS launches open with a positional path behind the same guards"); }
+    else { assert.equal(cmd, "powershell.exe"); const script = args[3]; assert.ok(script.includes("$ErrorActionPreference='Stop'") && script.includes("catch{") && script.includes("exit 3")); assert.ok(script.includes("ReparsePoint"), "Windows rejects ReparsePoint links"); assert.ok(script.includes("Add-Type") && script.includes("CreateFile") && script.includes("GetFileInformationByHandle") && script.includes("nNumberOfLinks") && script.includes("CloseHandle") && script.includes("0x02000000"), "Windows hard-link guard is a real Win32 P/Invoke link-count check"); assert.equal(script.split("FromBase64String").length - 1, 1, "the path crosses ONLY as one Base64 variable"); assert.equal(script.includes(s.app), false); const b64 = script.match(/FromBase64String\('([^']+)'\)/)[1]; assert.equal(Buffer.from(b64, "base64").toString("utf8"), absolute.replace(/\//g, "\\")); }
+    assert.notEqual(JSON.parse(s.store.get(s.app + "/data/loupe/index.json")).entries[0].previewOnly, true);
+  }
+  const failures = [
+    { platform: "linux", result: { code: 2 }, message: /not found/ },
+    { platform: "linux", result: { code: 3 }, message: /No default external/ },
+    { platform: "linux", result: { code: 4 }, message: /failed to launch/ },
+    { platform: "linux", result: { code: 5 }, message: /graphical display/ },
+    { platform: "linux", result: { code: 127 }, message: /xdg-utils/ },
+    { platform: "macos", result: { code: 1, stderr: "No application knows how to open this file" }, message: /No default external.*macOS/ },
+    { platform: "macos", result: { code: 2 }, message: /not found/ },
+    { platform: "windows", result: { code: 2 }, message: /not found on disk/ },
+    { platform: "windows", result: { code: 4, stderr: "MP4 cache file link check failed" }, message: /link check failed/ },
+    { platform: "windows", result: { code: 6 }, message: /not a regular file/ },
+    { platform: "windows", result: { code: 3, stderr: "No application is associated with the specified file" }, message: /No default external.*Windows/ },
+  ];
+  for (const failure of failures) {
+    const s = await setup(failure); s.inst.windowMode.openExternalCurrent(s.cx); await Promise.all(s.tasks);
+    assert.equal(s.launches.length, 1);
+    const warnings = s.herdr.calls.filter(([name]) => name === "notify"); assert.equal(warnings.length, 1); assert.equal(warnings[0][1].level, "warning"); assert.match(warnings[0][1].body, failure.message);
+  }
+  for (const source of [{ kind: "file", pathOrUrl: "/remote/movie.mp4", machine: "vps/t7" }, { kind: "url", pathOrUrl: "https://x.test/movie.mp4?sig=1" }]) {
+    const s = await setup({ mode: "panel", source }); s.inst.panelMode.render(s.herdr.theme());
+    assert.equal(s.images.filter((path) => path.endsWith(".mp4")).length, 0);
+    assert.ok(s.log.some(([name, id]) => name === "id" && id === "lp-pv-play"));
+    s.inst.panelMode.onKeyDown({ key: "enter" }, s.cx); await Promise.all(s.tasks);
+    assert.equal(s.launches.length, 1); assert.equal(s.launches[0][1][3], s.app + "/" + s.item.relPath);
+    assert.equal(s.herdr.calls.filter(([name]) => name === "openOverlay").length, 0);
+    await s.inst.panelMode.openSelected();
+    const open = s.herdr.calls.find(([name]) => name === "openOverlay"); assert.ok(open); assert.equal(open[1].width, 600); assert.equal(open[1].height, 380);
+  }
+  const invalid = await setup({ app: "relative/path" }); invalid.inst.windowMode.openExternalCurrent(invalid.cx); await Promise.all(invalid.tasks);
+  assert.equal(invalid.launches.length, 0); assert.match(invalid.herdr.calls.find(([name]) => name === "notify")[1].body, /absolute local cache path/);
+  const linkStore = fsMock(); const h = herdrMock({ exec: execWithPng(linkStore.store, mp4) }, linkStore.store);
+  const link = (await loadModule("link.js", makeContext(), { herdr: h, "fs/promises": linkStore.fs }, { fresh: true })).namespace;
+  await link.handleLink({ link: { kind: "file", path: "/work/movie.mp4", raw: "/work/movie.mp4" }, source: { machine: null } });
+  const spec = h.calls.find(([name]) => name === "openOverlay")[1]; assert.equal(spec.width, 600); assert.equal(spec.height, 380); assert.equal(spec.props.item.format, "mp4");
+});
+
+test("MP4 pending open: close/page/hide/select/host shutdown cancel slow remote launch without stale warnings", async () => {
+  const mp4 = MP4;
+  for (const action of ["window-close", "window-page", "panel-hide", "panel-select", "host-close"]) {
+    const source = { kind: "file", pathOrUrl: "/remote/slow.mp4", machine: "vps/t7", format: "mp4" };
+    const { fs, store } = fsMock();
+    let release, reached; const gate = new Promise((resolve) => { release = resolve; }); const waiting = new Promise((resolve) => { reached = resolve; });
+    const tasks = [], launches = [], log = [];
+    const baseExec = execWithPng(store, PNG);
+    let check = true;
+    const herdr = herdrMock({ checking: () => check, props: () => action.startsWith("panel") ? {} : { mode: "window", item: source }, exec: async (cmd, args, opts) => {
+      if (args[2] === "loupe-remote") { assert.equal(opts.on, source.machine); reached(); await gate; return { code: 0, stdout: `1000\t${mp4.length}\n` + Buffer.from(mp4).toString("base64") }; }
+      if (args[2] === "loupe-open-media" || cmd === "open" || cmd === "powershell.exe") { launches.push([cmd, args]); return { code: 0 }; }
+      return baseExec(cmd, args, opts);
+    } }, store);
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui(log) }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, spawn(fn) { tasks.push(fn(cx)); } };
+    const inst = new main.default(); inst.init({}, cx); check = false;
+    const other = { kind: "file", pathOrUrl: "/work/next.png", machine: null };
+    if (inst.panelMode) { inst.panelMode.items = [source, other]; inst.panelMode.openExternalItem(source, null, cx); inst.panelMode.openExternalItem(source, null, cx); }
+    else { inst.windowMode.gallery = [source, other]; inst.windowMode.index = 0; inst.windowMode.openExternalCurrent(cx); inst.windowMode.openExternalCurrent(cx); }
+    await waiting;
+    assert.equal(tasks.length, 1, "duplicate open starts only one transfer");
+    if (action === "window-close") inst.windowMode.close();
+    else if (action === "window-page") inst.windowMode.page(1);
+    else if (action === "panel-hide") inst.notePanelHidden();
+    else if (action === "panel-select") inst.panelMode.select(1, cx);
+    else await inst.close();
+    release(); await Promise.all(tasks);
+    assert.equal(launches.length, 0, action);
+    assert.equal(herdr.calls.filter(([name]) => name === "notify").length, 0, "stale result does not warn");
+    if (action === "window-close" || action === "host-close") assert.equal(inst.windowMode.item, null);
+    if (action === "window-page") assert.equal(inst.windowMode.item.displayPath, other.pathOrUrl);
+  }
+});
+
+test("MP4 pending open: refreshing the SAME item keeps the in-flight launch; paging to another item cancels it", async () => {
+  const mp4 = MP4;
+  for (const action of ["same-refresh", "page"]) {
+    const source = { kind: "file", pathOrUrl: "/work/slow.mp4", machine: null, format: "mp4" };
+    const { fs, store } = fsMock();
+    let release; const gate = new Promise((r) => { release = r; });
+    let holdLeft = 1; // only the FIRST stat suspends: later loads run through
+    const tasks = [], launches = [];
+    const exec = async (cmd, args) => {
+      if (cmd === "sh" && args[2] === "loupe-stat") { if (holdLeft > 0) { holdLeft--; await gate; } return { code: 0, stdout: `1000\t${mp4.length}\n` }; }
+      if (cmd === "sh" && args[2] === "loupe-alloc") { store.set(args[3], new Uint8Array(0)); return { code: 0, stdout: "" }; }
+      if (cmd === "rm") { store.delete(args[args.length - 1]); return { code: 0, stdout: "" }; }
+      if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], mp4); return { code: 0, stdout: String(mp4.length) }; }
+      if (args[2] === "loupe-open-media") { launches.push(args); return { code: 0, stdout: "" }; }
+      return { code: 1, stdout: "", stderr: "" };
+    };
+    let check = true;
+    const herdr = herdrMock({ checking: () => check, props: () => ({ mode: "window", item: source }), exec }, store);
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui([]) }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+    const inst = new main.default(); inst.init({}, cx); check = false;
+    // popWindow/props.item state: the source is the displayed item while
+    // targetKey is still null - no select() has run since the window opened.
+    inst.windowMode.gallery = [source, { kind: "file", pathOrUrl: "/work/next.mp4", machine: null }];
+    inst.windowMode.index = 0;
+    inst.windowMode.item = source;
+    assert.equal(inst.windowMode.targetKey, null, "a props.item open leaves targetKey null");
+    inst.windowMode.openExternalCurrent(cx);
+    for (let i = 0; i < 500 && holdLeft > 0; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(holdLeft, 0, "the external open is suspended in its stat probe");
+    assert.equal(inst.windowMode.openingExternal, true);
+    if (action === "same-refresh") {
+      // WindowMode refresh re-selects the SAME item with preserveView.
+      inst.windowMode.select(0, false, { preserveView: true });
+      assert.equal(inst.windowMode.openingExternal, true, "a same-item refresh does not cancel the in-flight launch");
+    } else {
+      inst.windowMode.page(1);
+      assert.equal(inst.windowMode.openingExternal, false, "paging to another item cancels the in-flight launch");
+    }
+    release(); await Promise.all(tasks);
+    if (action === "same-refresh") {
+      assert.equal(launches.length, 1, "the refreshed same-item open still launches");
+      assert.equal(herdr.calls.filter(([name]) => name === "notify").length, 0, "no stale warning");
+      assert.equal(inst.windowMode.openingExternal, false);
+    } else {
+      assert.equal(launches.length, 0, "the paged-away open never launches");
+      assert.equal(herdr.calls.filter(([name]) => name === "notify").length, 0);
+    }
+  }
+});
+
+test("MP4 external launch: corrupt or truncated cache falls back to source re-cache, not a hard error", async () => {
+  for (const mode of ["truncated-to-ftyp", "same-length-garbage"]) {
+    const app = "/tmp/loupe-corrupt";
+    const item = { kind: "file", pathOrUrl: "/work/movie.mp4", format: "mp4", width: 0, height: 0, bytes: MP4.length, cacheFile: "0123456789ab-movie.mp4", relPath: "data/loupe/0123456789ab-movie.mp4" };
+    const { fs, store } = fsMock();
+    // Corrupt cached copy on disk; the index still records the FULL length.
+    const corrupt = mode === "truncated-to-ftyp"
+      ? new Uint8Array([0, 0, 0, 20, 102, 116, 121, 112, 105, 115, 111, 109, 0, 0, 0, 0, 109, 112, 52, 50]) // bare ftyp only
+      : (() => { const bad = Uint8Array.from(MP4); bad[20] = 0; bad[21] = 0; bad[22] = 0xff; bad[23] = 0xff; return bad; })(); // moov size past EOF
+    store.set(app + "/" + item.relPath, corrupt);
+    store.set(app + "/data/loupe/index.json", JSON.stringify({ entries: [{ ...item, original: "/work/movie.mp4", previewOnly: true }] }));
+    const launches = [], tasks = [];
+    let check = true;
+    const baseExec = execWithPng(store, MP4);
+    const herdr = herdrMock({ checking: () => check, props: () => ({ mode: "window", item }), appHome: () => app, window: () => ({ visible: true, platform: "linux" }), exec: async (cmd, args, opts) => {
+      if (args[2] === "loupe-open-media") { launches.push(args); return { code: 0 }; }
+      return baseExec(cmd, args, opts);
+    } }, store);
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui([]) }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+    const inst = new main.default(); inst.init({}, cx); check = false;
+    inst.windowMode.openExternalCurrent(cx); await Promise.all(tasks);
+    assert.equal(launches.length, 1, mode + ": corrupted cache re-caches from source instead of failing");
+    const launched = launches[0][3];
+    assert.ok(launched.endsWith(".mp4") && !launched.includes("0123456789ab"), "launch uses the freshly generated .mp4 cache name");
+    assert.deepEqual(store.get(launched), MP4, "the repaired copy holds the full valid MP4");
+    assert.equal(store.has(app + "/" + item.relPath), false, "the corrupt cached copy is dropped");
+  }
+});
+
+test("MP4 external launch: .gif-named MP4 source caches under .mp4 and launches externally", async () => {
+  const app = "/tmp/loupe-disguise";
+  const item = { kind: "file", pathOrUrl: "/work/clip.gif", format: "mp4", width: 0, height: 0, bytes: MP4.length };
+  const { fs, store } = fsMock();
+  store.set(app + "/data/loupe/index.json", JSON.stringify({ entries: [] }));
+  const launches = [], tasks = [];
+  let check = true;
+  const baseExec = execWithPng(store, MP4);
+  const herdr = herdrMock({ checking: () => check, props: () => ({ mode: "window", item }), appHome: () => app, window: () => ({ visible: true, platform: "linux" }), exec: async (cmd, args, opts) => {
+    if (args[2] === "loupe-open-media") { launches.push(args); return { code: 0 }; }
+    return baseExec(cmd, args, opts);
+  } }, store);
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui([]) }, { fresh: true })).namespace;
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+  const inst = new main.default(); inst.init({}, cx); check = false;
+  inst.windowMode.openExternalCurrent(cx); await Promise.all(tasks);
+  assert.equal(launches.length, 1, "a .gif-named MP4 source opens externally");
+  const launched = launches[0][3];
+  assert.ok(launched.endsWith("-clip.mp4"), "the cache copy carries the validated .mp4 extension");
+  assert.deepEqual(store.get(launched), MP4);
+});
+
+test("MP4 external open: displayPath-only URL item re-caches under the 20 MiB remote cap (not the 25 MiB local cap)", async () => {
+  const app = "/tmp/loupe-r2-displaypath";
+  // 21 MiB "MP4": valid ftyp+moov plus one oversized free box (> 20 MiB, <= 25 MiB).
+  const box = (type, data = Buffer.alloc(0)) => { const head = Buffer.alloc(8); head.writeUInt32BE(8 + data.length); head.write(type, 4, 4, "ascii"); return Buffer.concat([head, data]); };
+  const ftyp = box("ftyp", Buffer.concat([Buffer.from("isom"), Buffer.alloc(4), Buffer.from("mp42")]));
+  const tkhd = Buffer.alloc(84); const hdlr = Buffer.alloc(12); hdlr.write("soun", 8);
+  const trak = box("trak", Buffer.concat([box("tkhd", tkhd), box("mdia", box("hdlr", hdlr))]));
+  const moov = box("moov", trak);
+  const size = 21 * 1024 * 1024;
+  const big = new Uint8Array(Buffer.concat([ftyp, moov, box("free", Buffer.alloc(size - ftyp.length - moov.length - 8))]));
+  // A floating-window URL item: cacheImageSource output shape - ONLY displayPath.
+  const item = { displayPath: "https://x.test/movie.mp4", format: "mp4", width: 0, height: 0, bytes: size, cacheFile: "0123456789ab-movie.mp4", relPath: "data/loupe/0123456789ab-movie.mp4" };
+  const { fs, store } = fsMock();
+  store.set(app + "/" + item.relPath, big);
+  store.set(app + "/data/loupe/index.json", JSON.stringify({ entries: [{ ...item, original: item.displayPath }] }));
+  const launches = [], tasks = [];
+  let check = true;
+  const baseExec = execWithPng(store, MP4, { custom: async (cmd, args) => {
+    if (cmd === "curl") { assert.equal(Number(args[args.indexOf("--max-filesize") + 1]), 20 * 1024 * 1024, "the URL route cap is 20 MiB for displayPath-only URL items"); store.set(args[args.indexOf("-o") + 1], MP4); return { code: 0 }; }
+    throw new Error("unexpected " + cmd);
+  } });
+  const herdr = herdrMock({ checking: () => check, props: () => ({ mode: "window", item }), appHome: () => app, window: () => ({ visible: true, platform: "linux" }), exec: async (cmd, args, opts) => {
+    if (args[2] === "loupe-open-media") { launches.push(args); return { code: 0 }; }
+    return baseExec(cmd, args, opts);
+  } }, store);
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui([]) }, { fresh: true })).namespace;
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+  const inst = new main.default(); inst.init({}, cx); check = false;
+  inst.windowMode.openExternalCurrent(cx); await Promise.all(tasks);
+  assert.equal(launches.length, 1);
+  const launched = launches[0][3];
+  assert.notEqual(launched, app + "/" + item.relPath, "the over-cap cached copy is not launched as-is");
+  assert.equal(store.has(app + "/" + item.relPath), false, "the 21 MiB copy is dropped as over the 20 MiB remote cap");
+  assert.ok(launched.endsWith(".mp4") && !launched.includes("0123456789ab"), "launch uses the freshly downloaded .mp4 cache name");
+  assert.deepEqual(store.get(launched), MP4);
+});
+
+test("WindowMode video top bar: unselected index shows dash, page index styling matches the static bar, copied accent applies", async () => {
+  const item = { kind: "file", pathOrUrl: "/work/movie.mp4", format: "mp4", width: 0, height: 0, bytes: MP4.length };
+  const log = [];
+  const herdr = herdrMock({ props: () => ({ mode: "window", item }) });
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fsMock().fs, ...gpui(log) }, { fresh: true })).namespace;
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, spawn() {} };
+  const inst = new main.default(); inst.init({}, cx);
+  inst.windowMode.gallery = [item, { ...item, pathOrUrl: "/work/second.mp4" }];
+  inst.windowMode.index = -1;
+  inst.render();
+  const idx = log.findIndex(([m, v]) => m === "id" && v === "lp-page-index");
+  assert.ok(idx >= 0, "video bar shows the page index control for a gallery");
+  assert.deepEqual(log.slice(idx + 1, idx + 5), [["text_size", 11], ["text_color", "#888"], ["flex_none"], ["child", "-/2"]],
+    "index -1 renders the dash with dim + flex_none like the static bar");
+  inst.windowMode.index = 0;
+  log.length = 0;
+  inst.render();
+  const idx2 = log.findIndex(([m, v]) => m === "id" && v === "lp-page-index");
+  assert.equal(log[idx2 + 4][1], "1/2");
+  // Copied accent on the video bar copy button, same as the static bar.
+  inst.windowMode.copied = true;
+  log.length = 0;
+  inst.render();
+  const copyIdx = log.findIndex(([m, v]) => m === "id" && v === "lp-copy");
+  assert.ok(copyIdx >= 0);
+  assert.ok(log.slice(copyIdx, copyIdx + 8).some(([m, v]) => m === "text_color" && v === "#07f"), "copied state accents the video-bar copy button");
+});
+
+test("MP4 external open: refresh selection change, clearCache and deleteOne release the in-flight key and cancel the launch", async () => {
+  const { fs, store } = fsMock();
+  store.set("/proj", true);
+  let round = 0, gateHit = 0, hold = false, releaseHold = null;
+  const launches = [];
+  const exec = async (cmd, args) => {
+    if (cmd === "find" && args[0] === "/proj") {
+      round++;
+      if (round === 1) return { code: 0, stdout: "200.0\t100\t/proj/slow.mp4\n100.0\t100\t/proj/other.png\n", stderr: "" };
+      return { code: 0, stdout: "300.0\t100\t/proj/other.png\n250.0\t100\t/proj/second.mp4\n200.0\t100\t/proj/third.mp4\n", stderr: "" };
+    }
+    if (cmd === "sh" && args[2] === "loupe-stat") {
+      if (hold) { gateHit++; await new Promise((resolve) => { releaseHold = resolve; }); }
+      return { code: 0, stdout: "1000\t" + MP4.length + "\n", stderr: "" };
+    }
+    if (cmd === "sh" && args[2] === "loupe-alloc") { store.set(args[3], new Uint8Array(0)); return { code: 0, stdout: "", stderr: "" }; }
+    if (cmd === "rm") { store.delete(args[args.length - 1]); return { code: 0, stdout: "", stderr: "" }; }
+    if (cmd === "sh" && args[2] === "loupe-copy") { store.set(args[4], MP4); return { code: 0, stdout: String(MP4.length), stderr: "" }; }
+    if (args[2] === "loupe-open-media") { launches.push(args); return { code: 0, stdout: "", stderr: "" }; }
+    return { code: 1, stdout: "", stderr: "" };
+  };
+  const herdr = herdrMock({
+    exec,
+    focused: () => ({ terminal: null, cwd: "/proj" }),
+    spaces: () => [{ active: true, machine: null }],
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+  }, store);
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...gpui([]) }, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+  const inst = new main.default(); inst.init({}, cx);
+  const until = async (fn) => { for (let i = 0; i < 500 && !fn(); i++) await new Promise((resolve) => setImmediate(resolve)); return fn(); };
+  inst.panelMode.refresh(cx);
+  while (tasks.length) await tasks.shift();
+  assert.equal(inst.panelMode.items.length, 2);
+  // Phase A: a refresh that changes the selection releases the in-flight key.
+  hold = true;
+  const openIdx = tasks.length;
+  inst.panelMode.openExternalItem(inst.panelMode.items[0], null, cx);
+  assert.ok(await until(() => gateHit === 1), "external open is in flight");
+  assert.equal(inst.panelMode.openingExternalKey, inst.panelMode.itemKey(inst.panelMode.items[0]));
+  hold = false;
+  inst.panelMode.refresh(cx);
+  await Promise.all(tasks.slice(openIdx + 1));
+  assert.equal(inst.panelMode.items[inst.panelMode.selected] ? inst.panelMode.items[inst.panelMode.selected].pathOrUrl : null, "/proj/other.png");
+  assert.equal(inst.panelMode.openingExternalKey, null, "selection change releases the in-flight external key");
+  releaseHold(); await tasks[openIdx];
+  assert.equal(launches.length, 0, "the stale open never launches");
+  assert.equal(herdr.calls.filter(([name]) => name === "notify").length, 0, "stale result does not warn");
+  // Phase B: clearCache releases the key and cancels the in-flight open.
+  hold = true;
+  const openIdxB = tasks.length;
+  inst.panelMode.openExternalItem(inst.panelMode.items[1], null, cx);
+  assert.ok(await until(() => gateHit === 2), "second external open is in flight");
+  hold = false;
+  await inst.panelMode.clearCache(cx);
+  assert.equal(inst.panelMode.openingExternalKey, null, "clearCache releases the in-flight external key");
+  releaseHold(); await tasks[openIdxB];
+  assert.equal(launches.length, 0, "the cleared-cache open never launches");
+  // Phase C: deleteOne releases the key too.
+  hold = true;
+  const openIdxC = tasks.length;
+  inst.panelMode.openExternalItem(inst.panelMode.items[2], null, cx);
+  assert.ok(await until(() => gateHit === 3), "third external open is in flight");
+  hold = false;
+  inst.panelMode.preview = { ...inst.panelMode.items[2], cacheFile: "0123456789ab-third.mp4", relPath: "data/loupe/0123456789ab-third.mp4" };
+  await inst.panelMode.deleteOne(cx);
+  assert.equal(inst.panelMode.openingExternalKey, null, "deleteOne releases the in-flight external key");
+  releaseHold(); await tasks[openIdxC];
+  assert.equal(launches.length, 0, "the deleted-cache open never launches");
+});
+
+test("Linux real launcher: safe positional path, missing file/display/xdg/player, detached foreground process and MP4 find", { skip: process.platform !== "linux" }, async (t) => {
+  const { spawnSync, execFileSync } = await import("node:child_process");
+  const os = await import("node:os"), path = await import("node:path");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "loupe-media-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const bin = path.join(root, "bin"), pidFile = path.join(root, "player.pid"), sentinel = path.join(root, "INJECTED");
+  fs.mkdirSync(bin);
+  // The restricted PATH below intentionally hides xdg-open; give it a REAL stat
+  // so the new link-count guard is exercised rather than skipped for lack of tool.
+  const statPath = execFileSync("sh", ["-c", "command -v stat"], { encoding: "utf8" }).trim();
+  fs.symlinkSync(statPath, path.join(bin, "stat"));
+  t.after(() => { if (fs.existsSync(pidFile)) { try { process.kill(Number(fs.readFileSync(pidFile, "utf8"))); } catch (error) { if (error.code !== "ESRCH") throw error; } } });
+  const media = path.join(root, "movie ' $(touch INJECTED);.mp4"); fs.writeFileSync(media, "fixture");
+  const mp4 = MP4;
+  const item = { format: "mp4", cacheFile: "0123456789ab-movie.mp4", relPath: "data/loupe/0123456789ab-movie.mp4", pathOrUrl: media };
+  const memory = fsMock(); const app = "/root/.config/herdr-app";
+  memory.store.set(app + "/" + item.relPath, mp4); memory.store.set(app + "/data/loupe/index.json", JSON.stringify({ entries: [{ ...item, original: media }] }));
+  let check = true, script; const tasks = [];
+  const h = herdrMock({ checking: () => check, props: () => ({ mode: "window", item }), exec: async (_cmd, args) => { script = args[1]; return { code: 0 }; } }, memory.store);
+  const main = (await loadModule("main.js", makeContext(), { herdr: h, "fs/promises": memory.fs, ...gpui([]) }, { fresh: true })).namespace;
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, spawn(fn) { tasks.push(fn(cx)); } };
+  const inst = new main.default(); inst.init({}, cx); check = false; inst.windowMode.openExternalCurrent(cx); await Promise.all(tasks); assert.ok(script);
+  const run = ({ file = media, display = "mock", searchPath = bin } = {}) => spawnSync("/bin/sh", ["-c", script, "loupe-open-media", file], { cwd: root, env: { ...process.env, DISPLAY: display, WAYLAND_DISPLAY: "", PATH: searchPath }, encoding: "utf8", timeout: 2500 });
+  assert.equal(run({ file: path.join(root, "absent.mp4") }).status, 2);
+  const sym = path.join(root, "sym.mp4"); fs.symlinkSync(media, sym);
+  assert.equal(run({ file: sym }).status, 2, "symlinked cache target is rejected before launch");
+  const hardSrc = path.join(root, "hard-src.mp4"); fs.writeFileSync(hardSrc, "fixture2");
+  const hard = path.join(root, "hard.mp4"); fs.linkSync(hardSrc, hard);
+  assert.equal(run({ file: hard }).status, 2, "hard-linked (nlink>1) cache copy is rejected");
+  assert.equal(run({ display: "" }).status, 5);
+  assert.equal(run().status, 127);
+  const launcher = path.join(bin, "xdg-open"); fs.writeFileSync(launcher, "#!/bin/sh\nexit 3\n", { mode: 0o755 });
+  assert.equal(run({ searchPath: bin + ":/usr/bin:/bin" }).status, 3);
+  fs.writeFileSync(launcher, "#!/bin/sh\nprintf '%s' \"$$\" > '" + pidFile + "'\nexec /bin/sleep 3\n", { mode: 0o755 });
+  const start = Date.now(); const detached = run({ searchPath: bin + ":/usr/bin:/bin" });
+  assert.equal(detached.status, 0); assert.ok(Date.now() - start < 2000, "launcher returns without waiting for foreground player");
+  const pid = Number(fs.readFileSync(pidFile, "utf8")); assert.doesNotThrow(() => process.kill(pid, 0), "player remains alive after launcher returns");
+  assert.equal(fs.existsSync(sentinel), false, "special characters in media path are never evaluated");
+  const discover = (await loadModule("discover.js", makeContext(), {})).namespace;
+  const found = execFileSync("find", Array.from(discover.buildFindArgs(root, 3, 7)), { encoding: "utf8" });
+  assert.ok(found.includes(media), "real find/stat emits MP4 from a special-character path");
+});
 
 function herdrMock(overrides = {}, textStore = null) {
   const calls = [];

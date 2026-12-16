@@ -11,7 +11,7 @@
 
 import { cacheDirOf, isGeneratedCacheName, sanitizeProgram, utf8ToBase64, psQuote } from "./cache.js";
 
-const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg)$/i;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|mp4)$/i;
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const SAFE_CONV_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{7,127}$/;
 const NO_SHORT_C_BINS = new Set([
@@ -311,11 +311,11 @@ export function extractTerminalImageRefs(rawText, { cwd = null, homeDir = "", ap
     for (const m of line.matchAll(/file:\/\/[^\s`"')\]]+/gi)) addRef(m[0], refLine);
     for (const m of line.matchAll(/https?:\/\/[^\s`"')\]]+/gi)) addRef(m[0], refLine);
     // 3) Backtick-quoted, double/single-quoted absolute or relative image paths
-    for (const m of line.matchAll(/[`"']([^`"'\s]+\.(?:png|jpe?g|webp|gif|svg))[`"']/gi)) addRef(m[1], refLine);
+    for (const m of line.matchAll(/[`"']([^`"'\s]+\.(?:png|jpe?g|webp|gif|svg|mp4))[`"']/gi)) addRef(m[1], refLine);
     // 4a) Bare Windows drive paths: C:\dir\img.png (or C:/dir/img.png)
-    for (const m of line.matchAll(/[A-Za-z]:\\(?:[\w\-.() ]+(?:\\|\/))+[\w\-. ]+\.(?:png|jpe?g|webp|gif|svg)/gi)) addRef(m[0], refLine);
+    for (const m of line.matchAll(/[A-Za-z]:\\(?:[\w\-.() ]+(?:\\|\/))+[\w\-. ]+\.(?:png|jpe?g|webp|gif|svg|mp4)/gi)) addRef(m[0], refLine);
     // 4b) Bare absolute paths or paths containing '/' with an image extension
-    for (const m of line.matchAll(/(?:^|[\s(,=])((?:\/|\.{1,2}\/|[\w.-]+\/)[\w.\/-]+\.(?:png|jpe?g|webp|gif|svg))/gi)) addRef(m[1], refLine);
+    for (const m of line.matchAll(/(?:^|[\s(,=])((?:\/|\.{1,2}\/|[\w.-]+\/)[\w.\/-]+\.(?:png|jpe?g|webp|gif|svg|mp4))/gi)) addRef(m[1], refLine);
   }
 
   function addRef(raw, atLine) {
@@ -342,7 +342,7 @@ function isOpenPathPrefix(text) {
   const t = text.replace(/\s+$/, "");
   // Only join a wrapped *filesystem path* that ends mid-segment (ends with '/'
   // or a partial filename). A complete URL already ends at its own line.
-  if (/^https?:\/\//i.test(t) || /\.(?:png|jpe?g|webp|gif|svg)$/i.test(t)) return false;
+  if (/^https?:\/\//i.test(t) || /\.(?:png|jpe?g|webp|gif|svg|mp4)$/i.test(t)) return false;
   return /(?:file:\/\/|\/|(?:^|[\s(,=])[\w.-]+\/|[A-Za-z]:\\)/.test(t) && !/[\s>)"'`]$/.test(t);
 }
 
@@ -384,7 +384,7 @@ const PRUNE_GROUP = [
 ];
 const NAME_GROUP = [
   "-iname", "*.png", "-o", "-iname", "*.jpg", "-o", "-iname", "*.jpeg", "-o",
-  "-iname", "*.webp", "-o", "-iname", "*.gif", "-o", "-iname", "*.svg", ")",
+  "-iname", "*.webp", "-o", "-iname", "*.gif", "-o", "-iname", "*.svg", "-o", "-iname", "*.mp4", ")",
 ];
 
 /**
@@ -515,7 +515,7 @@ export function buildWindowsScanCommand(dirs, days, maxDepth) {
     "try{$o=$a|ConvertFrom-Json}catch{$o=$null};",
     "if($null -eq $o){exit 0};",
     "$ex=@('.system_generated','.user_uploaded','node_modules','.git','.cache','vendor','target');",
-    "$ext=@('.png','.jpg','.jpeg','.webp','.gif','.svg');",
+    "$ext=@('.png','.jpg','.jpeg','.webp','.gif','.svg','.mp4');",
     "$cut=(Get-Date).AddDays(-[double]$o.days);",
     "$roots=@($o.dirs)|ForEach-Object{ if($_ -eq '$env:TEMP' -and $env:TEMP){$env:TEMP}elseif($_ -like '\\$env:*'){''}else{$_} };",
     "$roots=$roots|Where-Object{$_};",

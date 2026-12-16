@@ -14,6 +14,23 @@ const {
   parseFindLine, batchStatFiles,
   extractAgyConversationId, extractTerminalConversationIds, buildTerminalConvMap,
 } = mod.namespace;
+test("MP4 discovery: complete and wrapped terminal paths, URL, POSIX/Windows scan and HIST dedupe", async () => {
+  const output = "/work/one.mp4\n/work/\ntwo.MP4\nhttps://x.test/movie.mp4?sig=1\n/work/no.webm";
+  const refs = plain(extractTerminalImageRefs(output, { cwd: "/work", homeDir: "/root" }));
+  assert.deepEqual(new Set(refs.map((item) => item.pathOrUrl)), new Set(["/work/one.mp4", "/work/two.MP4", "https://x.test/movie.mp4?sig=1"]));
+  assert.ok(buildFindArgs("/work", 3, 7).includes("*.mp4"));
+  assert.ok(buildWindowsScanCommand(["C:/work"], 7, 3).includes("'.mp4'"));
+  const cacheFile = "0123456789ab-one.mp4", app = "/root/.config/herdr-app";
+  const items = plain(await discoverRecentImages({
+    appHomeDir: app, homeDir: "/root", focusCtx: { terminal: "t1", machine: null, cwd: "/work" },
+    hc: async () => ({ code: 0, stdout: "/work/one.mp4", stderr: "" }),
+    exec: async (cmd) => ({ code: 0, stdout: cmd === "find" ? "1000\t20\t/work/one.mp4" : "", stderr: "" }),
+    fs: { exists: async () => true, readdir: async () => [cacheFile], readFile: async () => JSON.stringify({ entries: [{ original: "/work/one.mp4", cacheFile, format: "mp4", width: 0, height: 0, bytes: 20, mtimeSec: 1000 }] }) },
+  }));
+  assert.equal(items.filter((item) => item.pathOrUrl === "/work/one.mp4").length, 1);
+  assert.equal(items[0].cacheFile, cacheFile); assert.equal(items[0].format, "mp4");
+});
+
 const plain = (v) => (v == null ? v : JSON.parse(JSON.stringify(v)));
 
 test("parseRawLinkTarget: file:// percent-decodes; http(s) keeps signed %XX escaping", () => {

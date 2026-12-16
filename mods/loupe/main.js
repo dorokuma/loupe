@@ -10,13 +10,206 @@ import {
 } from "herdr";
 import * as fs from "fs/promises";
 import { discoverRecentImages, extractAgyConversationId, buildTerminalConvMap } from "./discover.js";
-import { cacheImageSource, deleteCachedEntry, clearAllCache, promoteCachedEntry, sanitizeProgram, utf8ToBase64, psQuote } from "./cache.js";
-import { computeFitBox } from "./image-meta.js";
+import { cacheImageSource, deleteCachedEntry, clearAllCache, promoteCachedEntry, sanitizeProgram, utf8ToBase64, psQuote, MAX_GIF_BYTES, MAX_LOCAL_BYTES, MAX_REMOTE_BYTES, isGeneratedCacheName } from "./cache.js";
+import { computeFitBox, computeInitialWindowSize, parseImageMeta } from "./image-meta.js";
 
 const ICON = (name) => `mods/loupe/icons/${name}.svg`;
 
 function cleanAppHome() {
   return String(appHome() ?? "").replace(/[\\/]+$/, "");
+}
+
+function isVideoItem(item, pv = null) {
+  const format = String(pv?.format || item?.format || "").toLowerCase();
+  return format ? format === "mp4" : /\.mp4$/i.test(String(item?.displayPath || item?.pathOrUrl || "").replace(/[?#].*$/, ""));
+}
+function isOversizedGif(item, pv = null) {
+  const format = String(pv?.format || item?.format || "").toLowerCase();
+  const gif = format ? format === "gif" : /\.gif$/i.test(String(item?.displayPath || item?.pathOrUrl || "").replace(/[?#].*$/, ""));
+  return gif && (Number(pv?.bytes || item?.bytes) || 0) > MAX_GIF_BYTES;
+}
+function hasValidCachedMeta(item) {
+  return Boolean(item?.cacheFile && item.relPath && (item.width > 0 || item.format === "mp4"));
+}
+
+// Only a generated MP4 directly under this client's cache may be launched.
+function externalCachePath(item) {
+  const root = cleanAppHome();
+  const name = item?.cacheFile;
+  if (!isGeneratedCacheName(name) || !name.endsWith(".mp4") || item.relPath !== `data/loupe/${name}`) throw new Error("Unsafe MP4 cache path");
+  const absolute = localPlatform() === "windows" ? /^[A-Za-z]:[\\/]/.test(root) : root.startsWith("/");
+  if (!absolute || /[\x00-\x1f]/.test(root) || root.split(/[\\/]/).some((part) => part === "." || part === "..")) {
+    throw new Error("Cannot resolve an absolute local cache path for external playback");
+  }
+  const path = `${root}/data/loupe/${name}`;
+  return localPlatform() === "windows" ? path.replace(/\//g, "\\") : path;
+}
+
+async function resolveExternalMedia(item, pv, stale, deadline) {
+  const deps = { exec, fs, appHomeDir: cleanAppHome(), platform: localPlatform(), writeTextFile };
+  // Validate the root before starting any transfer, not after its side effects.
+  externalCachePath({ cacheFile: "000000000000-media.mp4", relPath: "data/loupe/000000000000-media.mp4" });
+  let full = hasValidCachedMeta(pv) ? pv : item;
+  if (hasValidCachedMeta(full)) {
+    // A pointer that is not a generated .mp4 name (legacy wrong-ext entry,
+    // mismatched relPath) is NOT a hard error: fall through and re-cache from
+    // the source below, which now always names validated MP4 copies .mp4.
+    let cachedPath = null;
+    try { cachedPath = externalCachePath(full); } catch (_) { cachedPath = null; }
+    const exists = cachedPath ? await fs.exists(cachedPath) : false;
+    if (stale()) return null;
+    let cachedOk = false;
+    if (cachedPath && exists) {
+      // Cap matching the SOURCE route: remote/URL 20 MiB, local 25 MiB. A
+      // known record length must match the on-disk bytes exactly, so a
+      // truncated or replaced copy never reaches the player. The URL test
+      // uses the SAME source fallback as the re-cache below: a floating-window
+      // URL item arrives from cacheImageSource with ONLY displayPath.
+      const srcUrl = item.pathOrUrl || item.displayPath || "";
+      const limit = item.machine || item.kind === "url" || /^https?:\/\//i.test(srcUrl)
+        ? MAX_REMOTE_BYTES : MAX_LOCAL_BYTES;
+      let bytes = null;
+      try { bytes = await fs.readFile(cachedPath); } catch (_) { bytes = null; }
+      if (stale()) return null;
+      const known = Number(full.bytes) || 0;
+      cachedOk = Boolean(bytes) && bytes.length > 0 && bytes.length <= limit &&
+        (known === 0 || bytes.length === known) &&
+        parseImageMeta(bytes)?.format === "mp4";
+      if (!cachedOk) {
+        // Corrupt/truncated cache: drop it so the re-cache below cannot
+        // fast-hit the same broken bytes, then repair from the source.
+        try { await deleteCachedEntry(full.cacheFile, deps, deadline); } catch (_) { /* best effort */ }
+        if (stale()) return null;
+      }
+    }
+    if (cachedOk) {
+      const promoted = await promoteCachedEntry(full.cacheFile, deps, deadline);
+      if (stale()) return null;
+      if (promoted) return cachedPath;
+    }
+  }
+  full = await cacheImageSource({
+    kind: item.kind || "file", pathOrUrl: item.pathOrUrl || item.displayPath,
+    machine: item.machine ?? null, label: item.source,
+    terminal: item.terminal || null, raw: item.raw || null, program: sanitizeProgram(item.program),
+  }, deps, deadline);
+  if (stale()) return null;
+  if (full.format !== "mp4") throw new Error("Not a supported MP4 container");
+  return externalCachePath(full);
+}
+
+// Best-effort substitution guard (NOT a TOCTOU elimination): the cache file
+// must be a regular, readable, single-link local file before the launcher sees
+// it - a symlink or a hard-linked copy could point outside the cache dir.
+const LINUX_OPEN_MEDIA_SCRIPT =
+  'p=$1; [ -f "$p" ] && [ ! -L "$p" ] && [ -r "$p" ] || exit 2; ' +
+  '[ "$(stat -c %h "$p" 2>/dev/null)" = "1" ] || exit 2; ' +
+  '[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || exit 5; ' +
+  'command -v xdg-open >/dev/null 2>&1 || exit 127; ' +
+  'xdg-open "$p" </dev/null >/dev/null 2>&1 & pid=$!; ' +
+  'for _ in 1 2 3 4; do ' +
+  'if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; exit $?; fi; ' +
+  'sleep 0.1 2>/dev/null || { sleep 1; break; }; done; ' +
+  'if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; exit $?; fi; exit 0';
+
+// macOS wrapper: same regular-file / non-link / single-link guard as Linux,
+// then exec open with the path as a POSITIONAL argument (never interpolated).
+const MACOS_OPEN_MEDIA_SCRIPT =
+  'p=$1; [ -f "$p" ] && [ ! -L "$p" ] && [ -r "$p" ] || exit 2; ' +
+  '[ "$(stat -f %l "$p" 2>/dev/null)" = "1" ] || exit 2; ' +
+  'exec open -- "$p"';
+
+// Win32 hard-link guard (parity with Linux `stat -c %h` / macOS `stat -f %l`):
+// a small compiled P/Invoke opens the file with CreateFile(FILE_READ_ATTRIBUTES,
+// FILE_SHARE_READ|WRITE|DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS),
+// reads BY_HANDLE_FILE_INFORMATION.nNumberOfLinks and always CloseHandles.
+// 0 = single-link regular file; 2 = cannot open/read; 6 = link count != 1.
+const WINDOWS_LINK_CHECK_CS = [
+  "using System;",
+  "using System.Runtime.InteropServices;",
+  "public static class LoupeLinkCheck {",
+  '  [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]',
+  "  public static extern IntPtr CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode, IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);",
+  '  [DllImport("kernel32.dll", SetLastError=true)]',
+  "  public static extern bool GetFileInformationByHandle(IntPtr hFile, out BY_HANDLE_FILE_INFORMATION lpInformation);",
+  '  [DllImport("kernel32.dll", SetLastError=true)]',
+  "  public static extern bool CloseHandle(IntPtr hObject);",
+  "  [StructLayout(LayoutKind.Sequential)]",
+  "  public struct BY_HANDLE_FILE_INFORMATION {",
+  "    public uint dwFileAttributes;",
+  "    public uint ftCreationTimeLow; public uint ftCreationTimeHigh;",
+  "    public uint ftLastAccessTimeLow; public uint ftLastAccessTimeHigh;",
+  "    public uint ftLastWriteTimeLow; public uint ftLastWriteTimeHigh;",
+  "    public uint dwVolumeSerialNumber;",
+  "    public uint nFileSizeHigh; public uint nFileSizeLow;",
+  "    public uint nNumberOfLinks;",
+  "    public uint nFileIndexHigh; public uint nFileIndexLow;",
+  "  }",
+  "  public static int Run(string path) {",
+  "    IntPtr h = CreateFile(path, 0x80u, 7u, IntPtr.Zero, 3u, 0x02000000u, IntPtr.Zero);",
+  "    if (h == new IntPtr(-1)) return 2;",
+  "    try {",
+  "      BY_HANDLE_FILE_INFORMATION info;",
+  "      if (!GetFileInformationByHandle(h, out info)) return 2;",
+  "      if (info.nNumberOfLinks != 1u) return 6;",
+  "      return 0;",
+  "    } finally { CloseHandle(h); }",
+  "  }",
+  "}",
+].join("\n");
+
+function buildWindowsOpenMediaCommand(path) {
+  return [
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Stop';",
+    `$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(utf8ToBase64(path))}'));`,
+    "if(-not [IO.Path]::IsPathRooted($p)){ [Console]::Error.WriteLine('MP4 file not found'); exit 2 };",
+    "try{",
+    "  if(-not [IO.File]::Exists($p)){ [Console]::Error.WriteLine('MP4 file not found'); exit 2 };",
+    "  if(([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint) -ne 0){ [Console]::Error.WriteLine('MP4 cache file is a link, not a regular file'); exit 6 };",
+    "}catch{ [Console]::Error.WriteLine('MP4 file not found'); exit 2 };",
+    // Hard-link count guard: compile the P/Invoke helper and require exactly
+    // one link. Any failure exits non-zero with an explicit message.
+    "$cs=@'",
+    WINDOWS_LINK_CHECK_CS,
+    "'@",
+    "$n=0",
+    "try{ Add-Type -TypeDefinition $cs -Language CSharp -ErrorAction Stop; $n=[LoupeLinkCheck]::Run($p) }",
+    "catch{ [Console]::Error.WriteLine('MP4 cache file link check failed'); exit 4 };",
+    "if($n -eq 6){ [Console]::Error.WriteLine('MP4 cache file is a link, not a regular file'); exit 6 };",
+    "if($n -ne 0){ [Console]::Error.WriteLine('MP4 cache file could not be opened'); exit 2 };",
+    "try{ Start-Process -FilePath $p | Out-Null; exit 0 } catch{ [Console]::Error.WriteLine($_.Exception.Message); exit 3 }",
+  ].join("\n");
+}
+
+async function openExternalMediaPath(path) {
+  if (checking?.()) return;
+  const platform = localPlatform();
+  let result;
+  if (platform === "windows") {
+    result = await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", buildWindowsOpenMediaCommand(path)], { timeout: 8000 });
+  } else if (platform === "macos") {
+    result = await exec("sh", ["-c", MACOS_OPEN_MEDIA_SCRIPT, "loupe-open-media", path], { timeout: 8000 });
+  } else {
+    result = await exec("sh", ["-c", LINUX_OPEN_MEDIA_SCRIPT, "loupe-open-media", path], { timeout: 8000 });
+  }
+  if (result?.code === 0) return;
+  const stderr = String(result?.stderr || "").trim();
+  if (platform === "linux") {
+    const errors = {
+      2: "MP4 file not found or unreadable",
+      5: "Cannot open external video player: no graphical display session (DISPLAY / WAYLAND_DISPLAY)",
+      127: "No external launcher found: install xdg-utils (xdg-open) and a video player",
+      3: "No default external video player is configured for MP4",
+    };
+    throw new Error(errors[result?.code] || stderr || "External video player failed to launch");
+  }
+  if (platform === "windows" && result?.code === 2) throw new Error("MP4 file not found on disk");
+  if (platform === "windows" && result?.code === 6) throw new Error("MP4 cache file is not a regular file");
+  if (platform === "macos" && result?.code === 2) throw new Error("MP4 file not found or unreadable");
+  if (/no application knows how to open|unable to find application|no application is associated/i.test(stderr)) {
+    throw new Error(`No default external video player is configured for MP4 on ${platform === "macos" ? "macOS" : "Windows"}`);
+  }
+  throw new Error(stderr || "Could not open MP4 in external video player");
 }
 
 function isDarkTheme(t) {
@@ -170,7 +363,8 @@ function formatItemTooltip(item, pv = null, badge = null) {
   const w = pv?.width || item.width || 0;
   const h = pv?.height || item.height || 0;
   const fmt = String(pv?.format || item.format || "").toUpperCase();
-  const dimPart = w && h ? `${w}x${h}${fmt ? ` ${fmt}` : ""}` : (fmt || "Unknown size");
+  const dimPart = isVideoItem(item, pv) ? `${w && h ? `${w}x${h} ` : ""}MP4 (external player)`
+    : (w && h ? `${w}x${h}${fmt ? ` ${fmt}` : ""}` : (fmt || "Unknown size"));
   const bytes = pv?.bytes || item.bytes || 0;
   const src = item.sourceTag || item.source || (item.kind === "url" ? "url" : "file");
   const where = item.machine ? `${src} · remote:${item.machine}` : `${src} · local`;
@@ -706,7 +900,7 @@ async function popWindow(item, isStale = null) {
   const popDeadline = Date.now() + PREVIEW_BUDGET_MS;
   try {
     let full = item;
-    if (!full.relPath || !full.width) {
+    if (!full.relPath || (!full.width && full.format !== "mp4")) {
       full = await cacheImageSource(
         {
           kind: item.kind || "file",
@@ -727,10 +921,7 @@ async function popWindow(item, isStale = null) {
       if (isStale && isStale()) return;
       if (Date.now() >= popDeadline) return; // drop popup at/past the shared budget
     }
-    const budgetW = 960, budgetH = 740 - 68;
-    const s = Math.min(1, budgetW / (full.width || 800), budgetH / (full.height || 600));
-    const w = Math.min(960, Math.max(420, Math.round((full.width || 800) * s)));
-    const h = Math.min(740, Math.max(320, Math.round((full.height || 600) * s) + 68));
+    const { width: w, height: h } = computeInitialWindowSize(full);
     openOverlay({
       mod: "loupe", kind: "window", key: "loupe",
       width: w, height: h,
@@ -772,6 +963,7 @@ function wheelPoint(e) {
 class WindowMode {
   constructor(host) {
     this.host = host;
+    this.closed = false; this.externalSeq = 0; this.openingExternal = false;
     const p = props() || {};
     this.item = p.item || null;
     this.mode = "fit";
@@ -802,7 +994,37 @@ class WindowMode {
     this.copyTimer = null;
   }
 
-  close() { closeOverlay(props()?.overlay); }
+  close() {
+    this.closed = true;
+    this.invalidateExternal();
+    this.loadSeq++; this.scanGen++;
+    try { this.copyTimer?.cancel?.(); } catch (_) {}
+    this.item = null;
+    closeOverlay(props()?.overlay);
+  }
+
+  invalidateExternal() { this.externalSeq++; this.openingExternal = false; }
+
+  openExternalCurrent(cx) {
+    const item = this.item;
+    if (checking?.() || this.closed || this.host.closed || this.loading || !isVideoItem(item) || this.openingExternal) return;
+    const seq = ++this.externalSeq, key = this.itemIdentity(item);
+    const deadline = Date.now() + PREVIEW_BUDGET_MS;
+    const stale = () => this.closed || this.host.closed || seq !== this.externalSeq || this.itemIdentity(this.item) !== key || Date.now() >= deadline;
+    this.openingExternal = true; this.host.cxNotify();
+    const started = this.host.spawn(async () => {
+      try {
+        const path = await resolveExternalMedia(item, null, stale, deadline);
+        if (!path || stale()) return;
+        await openExternalMediaPath(path);
+      } catch (e) {
+        if (!stale()) notify({ title: "Loupe", body: e?.message || String(e), level: "warning" });
+      } finally {
+        if (seq === this.externalSeq) { this.openingExternal = false; this.host.cxNotify(); }
+      }
+    }, cx);
+    if (!started) { this.openingExternal = false; this.host.cxNotify(); }
+  }
 
   /** Identity of a gallery entry: machine + path, so the same path on a
    *  different machine never collides. Matches discovery entries (pathOrUrl)
@@ -836,6 +1058,14 @@ class WindowMode {
   select(idx, fromUser = false, opts = null) {
     const item = this.gallery[idx];
     if (!item) return;
+    // Only a REAL identity change cancels an in-flight external open: a
+    // refresh that re-selects the SAME item (preserveView) must not abort a
+    // launch the user already started. Paging and close change the identity.
+    // A window opened via props.item keeps targetKey === null until the first
+    // select(), so fall back to the identity of the item on the canvas.
+    const nextKey = this.itemIdentity(item);
+    const currentKey = this.targetKey ?? this.itemIdentity(this.item);
+    if (nextKey !== currentKey) this.invalidateExternal();
     if (fromUser) this.userSelectSeq++;
     this.index = idx;
     this.targetKey = this.itemIdentity(item);
@@ -1164,6 +1394,7 @@ class WindowMode {
    * when there is more than one image to page through.
    */
   topBar(t) {
+    if (isVideoItem(this.item)) return this.videoTopBar(t);
     const canPage = this.gallery.length > 1;
     const narrow = (this.winWidth > 0 ? this.winWidth / zoom() : 420) < 580;
     const winItemBadge = this.item ? resolveItemBadge(this.item, liveTerminalContext(), null, t) : null;
@@ -1239,6 +1470,40 @@ class WindowMode {
     return v_flex().flex_none().child(row1).child(row2);
   }
 
+  videoTopBar(t) {
+    const title = baseName(this.item.displayPath || this.item.pathOrUrl);
+    const bar = h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab().border_b(1).border_color(t.border)
+      .child(loupeLogo(t, 16)).child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(title));
+    if (this.gallery.length > 1) {
+      // Same page-index contract as the static top bar: "-" while no gallery
+      // entry is selected, dim + flex_none so the readout never stretches.
+      bar.child(barButton(t, "lp-prev", "←", () => this.page(-1), "Previous image"))
+        .child(div().id("lp-page-index").text_size(11).text_color(t.dim).flex_none()
+          .child(`${this.index < 0 ? "-" : this.index + 1}/${this.gallery.length}`))
+        .child(barButton(t, "lp-next", "→", () => this.page(1), "Next image"));
+    }
+    bar.child(iconButton("lp-refresh", "refresh", "Refresh gallery", (cx) => this.refresh(cx), t))
+      .child(iconButton("lp-close", "close", "Close window", () => this.close(), t));
+    const actions = h_flex().flex_none().h(36).px(12).gap(6).items_center().border_b(1).border_color(t.border)
+      .child(div().text_size(11).text_color(t.dim).child(this.item.width && this.item.height ? this.item.width + "x" + this.item.height + " MP4" : "MP4"))
+      .child(iconButton("lp-play-external", "video", "Open MP4 in system default video player (Enter)", (cx) => this.openExternalCurrent(cx), t))
+      .child(iconButton("lp-jump", "locate", "Jump to conversation", (cx) => this.jumpCurrent(cx), t))
+      .child(iconButton("lp-reveal", "folder", revealTooltipFor(this.item, this.item), (cx) => this.revealCurrent(cx), t))
+      .child(iconButton("lp-copy", this.copied ? "check" : "copy", this.copied ? "Copied!" : "Copy path", (cx) => this.copyPath(cx), t, this.copied ? { color: t.accent, hoverColor: t.accent } : null));
+    return v_flex().flex_none().child(bar).child(actions);
+  }
+
+  videoCard(t) {
+    return v_flex().id("lp-video-card").flex_1().min_h(0).px(16).gap(12).items_center().justify_center()
+      .child(svg(ICON("video")).size(30).text_color(t.accent))
+      .child(div().text_size(15).text_color(t.foreground).child("MP4 Video · External player"))
+      .child(div().text_size(12).text_color(t.muted).child("Loupe does not play MP4 inline. Opens in your system default media player."))
+      .child(div().id("lp-open-external").px(14).py(8).rounded(7).bg(t.raised).text_color(t.foreground).cursor_pointer()
+        .tooltip("Open MP4 in system default video player (Enter)").accessibility_label("Open MP4 in system default video player (Enter)")
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => this.openExternalCurrent(cx)).child(this.openingExternal ? "Opening…" : "Open in external player"));
+  }
+
   /** Empty state: says what it is doing and offers a real scan, not a toast. */
   emptyBody(t) {
     const busy = this.loading || this.scanning;
@@ -1276,7 +1541,8 @@ class WindowMode {
       if (this.dragging) canvas.cursor_grabbing();
       else canvas.cursor_grab();
     }
-    return canvas.child(image(this.item.relPath).absolute().left(imgLeft).top(imgTop).w(box.drawW).h(box.drawH));
+    if (isOversizedGif(this.item)) return canvas.child(div().size_full().flex().items_center().justify_center().child("GIF exceeds 16 MiB inline animation limit"));
+    return canvas.child(image(this.item.relPath).id(`lp-win-img:${this.item.cacheFile || this.item.relPath}`).absolute().left(imgLeft).top(imgTop).w(box.drawW).h(box.drawH));
   }
 
   render(t) {
@@ -1286,13 +1552,14 @@ class WindowMode {
         // let the repeat key immediately close the window it just opened) and
         // any modifier chord; arrows page only as bare keys.
         if (!e.is_held && isBare(e) && (keyName(e) === "escape" || isPlainSpace(e))) { this.close(); cx.stop_propagation(); return; }
+        if (!e.is_held && isBare(e) && keyName(e) === "enter" && isVideoItem(this.item)) { this.openExternalCurrent(cx); cx.stop_propagation(); return; }
         const dir = isBare(e) ? arrowDir(e) : 0;
         if (dir !== 0 && this.gallery.length > 1) { this.page(dir); cx.stop_propagation(); }
       })
       .child(this.topBar(t));
     if (!this.item) return root.child(this.emptyBody(t));
     const winBottomBadge = this.item ? resolveItemBadge(this.item, liveTerminalContext(), null, t) : null;
-    return root.child(this.canvas())
+    return root.child(isVideoItem(this.item) ? this.videoCard(t) : this.canvas())
       // Bottom bar: full original path/URL + size.
       .child(h_flex().flex_none().h(28).px(12).items_center().border_t(1).border_color(t.border)
         .tooltip(formatItemTooltip(this.item, null, winBottomBadge))
@@ -1325,6 +1592,7 @@ class PanelMode {
     this.scanInFlight = 0;  // active scan counter
     this.inFlightGen = 0;   // generation of the latest in-flight scan
     this.previewSeq = 0;    // monotonically increasing preview request id
+    this.externalSeq = 0; this.openingExternalKey = null;
     this.openSeq = 0;       // monotonically increasing Quick Look open request id
     this.panelWidth = 320;  // overridden by measured width via on_size_change
     this.copiedFor = null;
@@ -1447,6 +1715,7 @@ class PanelMode {
         if (gen !== this.scanGen || this.host.closed) return;
         if (!canShow()) { if (!panelInLayout()) this.host.notePanelHidden(); return; }
         const prevKey = this.itemKey(this.items[this.selected]);
+        const prevPreviewKey = this.previewKey(this.items[this.selected]);
         this.items = items;
         if (prevKey) {
           const kept = this.items.findIndex((it) => this.itemKey(it) === prevKey);
@@ -1454,6 +1723,11 @@ class PanelMode {
         } else if (this.selected >= this.items.length) {
           this.selected = 0;
         }
+        // The selected item changed (scope switch, reorder, file gone): an
+        // in-flight external open for the OLD item must never launch later,
+        // and its key must be released NOW so the new selection is not
+        // blocked until the old request happens to finish.
+        if (this.previewKey(this.items[this.selected]) !== prevPreviewKey) this.invalidateExternal();
         this.error = null;
       } catch (e) {
         if (gen !== this.scanGen || this.host.closed) return;
@@ -1503,7 +1777,7 @@ class PanelMode {
     const deadlineMs = Date.now() + PREVIEW_BUDGET_MS;
     const started = this.host.spawn(async () => {
       try {
-        if (item.kind === "url" && item.cacheFile && item.relPath && item.width > 0) {
+        if (item.kind === "url" && hasValidCachedMeta(item)) {
           const abs = `${cleanAppHome()}/${item.relPath}`;
           if (typeof fs?.exists === "function" && await fs.exists(abs)) {
             if (!this.host.closed && canShow() &&
@@ -1614,12 +1888,16 @@ class PanelMode {
   }
 
   async clearCache(cx) {
+    // Clearing the cache invalidates any in-flight external open: the file it
+    // is about to launch may be gone, and its key must not block a retry.
+    this.invalidateExternal();
     try { await clearAllCache({ fs, exec, appHomeDir: cleanAppHome(), writeTextFile }); this.preview = null; this.previewFor = null; }
     catch (e) { this.error = e && e.message ? e.message : String(e); }
     this.host.cxNotify();
   }
 
   async deleteOne(cx) {
+    this.invalidateExternal();
     if (!this.preview) return;
     try { await deleteCachedEntry(this.preview.cacheFile, { fs, exec, appHomeDir: cleanAppHome(), writeTextFile }); }
     catch (_) { /* ignore */ }
@@ -1705,6 +1983,7 @@ class PanelMode {
   }
 
   select(i, cx) {
+    this.invalidateExternal();
     this.selected = i;
     this.host.cxNotify();
     this.ensurePreview(cx, { force: true });
@@ -1722,8 +2001,7 @@ class PanelMode {
     // Already-previewed entry: promote it to viewing history and pop the LOCAL
     // cached copy instantly — no re-download, no remote pull, works offline.
     const pv = this.preview;
-    const pvKey = pv && pv.cacheFile && pv.relPath && pv.width
-      ? this.previewKey(item) : null;
+    const pvKey = hasValidCachedMeta(pv) ? this.previewKey(item) : null;
     if (pvKey && this.previewFor === pvKey) {
       const promoted = await promoteCachedEntry(pv.cacheFile, { fs, appHomeDir: cleanAppHome(), writeTextFile }, Date.now() + PREVIEW_BUDGET_MS).catch(() => false);
       // The promotion is async: invalidateOpen() (or a newer openSelected)
@@ -1748,6 +2026,28 @@ class PanelMode {
    * pop a window. */
   invalidateOpen() { this.openSeq++; }
 
+  invalidateExternal() { this.externalSeq++; this.openingExternalKey = null; }
+
+  openExternalItem(item, pv, cx) {
+    if (checking?.() || this.host.closed || !panelVisible() || !isVideoItem(item, pv) || this.openingExternalKey) return;
+    const key = this.itemKey(item), version = this.previewKey(item), seq = ++this.externalSeq;
+    const deadline = Date.now() + PREVIEW_BUDGET_MS;
+    const stale = () => this.host.closed || !panelVisible() || seq !== this.externalSeq || this.previewKey(this.items[this.selected]) !== version || Date.now() >= deadline;
+    this.openingExternalKey = key; this.host.cxNotify();
+    const started = this.host.spawn(async () => {
+      try {
+        const path = await resolveExternalMedia(item, pv, stale, deadline);
+        if (!path || stale()) return;
+        await openExternalMediaPath(path);
+      } catch (e) {
+        if (!stale()) notify({ title: "Loupe", body: e?.message || String(e), level: "warning" });
+      } finally {
+        if (seq === this.externalSeq) { this.openingExternalKey = null; this.host.cxNotify(); }
+      }
+    }, cx);
+    if (!started) { this.openingExternalKey = null; this.host.cxNotify(); }
+  }
+
   onKeyDown(e, cx) {
     if (!this.items.length) return;
     const key = keyName(e);
@@ -1757,7 +2057,10 @@ class PanelMode {
     if (delta) {
       const i = Math.max(0, Math.min(this.items.length - 1, this.selected + delta));
       if (i !== this.selected) this.select(i, cx);
-    } else if (!e.is_held && isBare(e) && (key === "enter" || isPlainSpace(e))) this.openSelected();
+    } else if (!e.is_held && isBare(e) && (key === "enter" || isPlainSpace(e))) {
+      if (key === "enter" && isVideoItem(this.items[this.selected], this.preview)) this.openExternalItem(this.items[this.selected], this.preview, cx);
+      else this.openSelected();
+    }
     else return;
     cx.stop_propagation();
   }
@@ -1851,8 +2154,21 @@ class PanelMode {
       const stage = div().id("loupe-preview-stage").h(PREVIEW_STAGE_H).flex_none()
         .flex().items_center().justify_center().bg(t.raised).rounded(8)
         .tooltip(itemTip);
-      if (pv && pv.relPath) {
-        stage.child(image(pv.relPath).w(drawW).h(drawH).flex_none());
+      if (isVideoItem(item, pv)) {
+        if (this.previewError) stage.px(10).child(div().text_size(11).text_color(t.muted).child("MP4 unavailable: " + this.previewError));
+        else stage.child(v_flex().px(10).gap(8).items_center()
+          .child(svg(ICON("video")).size(22).text_color(t.accent))
+          .child(div().text_size(12).text_color(t.foreground).child("MP4 Video · External player"))
+          .child(div().text_size(11).text_color(t.muted).child("Not played inline — opens in system default player"))
+          .child(div().id("lp-pv-play").px(10).py(6).rounded(6).bg(t.hover).text_color(t.foreground).cursor_pointer()
+            .tooltip("Open MP4 in system default video player (Enter)").accessibility_label("Open MP4 in system default video player (Enter)")
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => this.openExternalItem(item, pv, cx))
+            .child(this.openingExternalKey === this.itemKey(item) ? "Opening…" : "Open in external player")));
+      } else if (isOversizedGif(item, pv)) {
+        stage.px(10).child(div().text_size(11).text_color(t.muted).child("Preview unavailable: GIF exceeds 16 MiB limit"));
+      } else if (pv && pv.relPath) {
+        stage.child(image(pv.relPath).id(`lp-pv-img:${pv.cacheFile || pv.relPath}`).w(drawW).h(drawH).flex_none());
       } else if (this.previewPending) {
         stage.child(div().text_size(11).text_color(t.dim).child("Loading preview…"));
       } else {
@@ -1871,7 +2187,8 @@ class PanelMode {
         .child(iconButton("lp-pv-copy", pvCopied ? "check" : "copy", pvCopied ? "Copied!" : "Copy path", (cx) => this.copyItem(item, cx), t, pvCopied ? { color: t.accent, hoverColor: t.accent } : null))
         .child(iconButton("lp-pv-del", "trash", "Remove from Loupe cache", (cx) => this.deleteOne(cx), t)));
       card.child(div().text_size(10).text_color(t.dim).truncate().tooltip(itemTip)
-        .child(`${pv?.width || item.width || "?"}x${pv?.height || item.height || "?"} · ${fmtBytes(pv?.bytes || item.bytes)} · ${fmtAgo(displayTimeSec(item, pv))}`));
+        .child(isVideoItem(item, pv) ? `${pv?.width || item.width ? `${pv?.width || item.width}x${pv?.height || item.height} · ` : ""}MP4 (external) · ${fmtBytes(pv?.bytes || item.bytes)} · ${fmtAgo(displayTimeSec(item, pv))}`
+          : `${pv?.width || item.width || "?"}x${pv?.height || item.height || "?"} · ${fmtBytes(pv?.bytes || item.bytes)} · ${fmtAgo(displayTimeSec(item, pv))}`));
       body.child(card);
     }
 
@@ -1899,7 +2216,10 @@ class PanelMode {
             .text_color(rowBadge.color)
             .child(rowBadge.label)))
         .child(v_flex().flex_1().min_w(0)
-          .child(div().text_size(11).text_color(t.foreground).truncate().child(baseName(item.pathOrUrl)))
+          .child(isVideoItem(item, pv) ? h_flex().gap(4).items_center()
+            .child(div().flex_1().min_w(0).text_size(11).text_color(t.foreground).truncate().child(baseName(item.pathOrUrl)))
+            .child(div().text_size(9).px(4).rounded(3).bg(t.raised).text_color(t.muted).child("MP4"))
+            : div().text_size(11).text_color(t.foreground).truncate().child(baseName(item.pathOrUrl)))
           .child(div().text_size(10).text_color(t.dim).truncate().child(item.pathOrUrl)))
         .when(active, (el) => el.child(h_flex().gap(2).flex_none().items_center()
           .when(Boolean(item.terminal || pv?.terminal || extractAgyConversationId(item.pathOrUrl) || item.kind !== "url"),
@@ -2044,6 +2364,7 @@ export default class Loupe extends View {
     // panel (hide -> show -> slow open -> hide again before the next tick).
     this.panelWasVisible = false;
     this.panelMode?.invalidateOpen?.();
+    this.panelMode?.invalidateExternal?.();
   }
   cxWriteToClipboard(text) { try { this.cxRef?.write_to_clipboard?.(text); } catch (_) { /* unavailable */ } }
   /** @returns {boolean} true only if cx.spawn actually scheduled the task. */
@@ -2069,6 +2390,14 @@ export default class Loupe extends View {
       this.panelMode.scanGen++;
       this.panelMode.inFlightGen = 0;
       this.panelMode.previewFor = null;
+      this.panelMode.preview = null;
+      this.panelMode.invalidateOpen(); this.panelMode.invalidateExternal();
+    }
+    if (this.windowMode) {
+      this.windowMode.closed = true;
+      this.windowMode.invalidateExternal();
+      this.windowMode.scanGen++; this.windowMode.loadSeq++;
+      this.windowMode.item = null;
     }
   }
 
