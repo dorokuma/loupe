@@ -710,8 +710,12 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
       // fast-hit or header validation when the cached file matches info.size.
       // A 0B or 24B truncated cache copy falls straight through to re-copy below.
       if (cachedSizes.get(cacheFile) === info.size) {
-        const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
-        if (fast) return fast;
+        // force:true skips the fast-hit here EXACTLY as in the no-size-table
+        // branch below: an equal-size replacement must not ride the stale hit.
+        if (target.force !== true) {
+          const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
+          if (fast) return fast;
+        }
         try {
           const hit = await validateImage(fs, dest);
           // A wrong-ext MP4 hit is never reusable: re-stage under the .mp4 name.
