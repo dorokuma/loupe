@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-20
+
+### Fixed
+
+- **Honor `force: true` across all cache fast-hit paths (`mods/loupe/cache.js`)**: gated `tryFastCacheHit` behind `target.force !== true` on POSIX size-matched hits, local `.mp4` alternate (`destAlt`) hits, and remote >4 MiB chunked `dest` / `destAlt` hits so forced refreshes consistently bypass throttled fast-hits and re-commit fresh index metadata across all paths.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added
