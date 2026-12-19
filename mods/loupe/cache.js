@@ -748,8 +748,10 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
     try {
       const hit = await validateImage(fs, destAlt);
       if (hit && hit.bytes === info.size && hit.format === "mp4") {
-        const fast = await tryFastCacheHit(fs, deps.appHomeDir, altCacheFile, info);
-        if (fast) return fast;
+        if (target.force !== true) {
+          const fast = await tryFastCacheHit(fs, deps.appHomeDir, altCacheFile, info);
+          if (fast) return fast;
+        }
         return { cacheFile: altCacheFile, info, meta: hit, tmp: null };
       }
     } catch (_) { /* corrupt / vanished alternate: re-stage below */ }
@@ -951,8 +953,10 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
         const m = await validateImage(fs, dest);
         // A wrong-ext MP4 hit is never reusable: re-stage under the .mp4 name.
         if (m && m.bytes === info.size && !(m.format === "mp4" && !cacheFile.endsWith(".mp4"))) {
-          const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
-          if (fast) return fast;
+          if (target.force !== true) {
+            const fast = await tryFastCacheHit(fs, deps.appHomeDir, cacheFile, info);
+            if (fast) return fast;
+          }
           return { cacheFile, info, meta: m, tmp: null };
         }
       } catch (_) { /* corrupt / vanished hit: re-stage below, then overwrite */ }
@@ -965,8 +969,10 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
       try {
         const m = await validateImage(fs, destAlt);
         if (m && m.bytes === info.size && m.format === "mp4") {
-          const fast = await tryFastCacheHit(fs, deps.appHomeDir, altCacheFile, info);
-          if (fast) return fast;
+          if (target.force !== true) {
+            const fast = await tryFastCacheHit(fs, deps.appHomeDir, altCacheFile, info);
+            if (fast) return fast;
+          }
           return { cacheFile: altCacheFile, info, meta: m, tmp: null };
         }
       } catch (_) { /* corrupt / vanished alternate: re-stage below */ }
