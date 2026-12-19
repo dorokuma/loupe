@@ -1955,6 +1955,155 @@ test("regression: force:true skips the POSIX size-matched fast cache and re-comm
   assert.equal(forced.cachedAt, now, "the refreshed result carries the current access time, not the throttled one");
 });
 
+test("regression: force:true skips fast cache on local destAlt and remote >4 MiB dest/destAlt; force:false still fast-hits", async () => {
+  let now = 1_700_045_000_000;
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mod = (await loadModule("cache.js", ctx, {})).namespace;
+  const { CHUNK_BYTES, makeCacheFileName } = mod;
+
+  // 1) Local destAlt (.gif-named MP4 cached under .mp4 alternate)
+  {
+    const { fs, store } = memFs();
+    const altName = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: "/tmp/alt.gif", mtimeSec: 1700002100, size: MP4.length, formatExt: "mp4" });
+    let copies = 0;
+    const exec = execStub(fs, async (cmd, args) => {
+      if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `1700002100\t${MP4.length}\t1700001000\n`, stderr: "" };
+      if (cmd === "sh" && args[2] === "loupe-copy") { copies++; store.set(args[4], MP4); return { code: 0, stdout: `${MP4.length}\n`, stderr: "" }; }
+      throw new Error("unexpected exec " + cmd);
+    });
+    const first = await mod.cacheImageSource(
+      { kind: "file", pathOrUrl: "/tmp/alt.gif", machine: null, previewOnly: true },
+      { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+    );
+    assert.equal(first.cacheFile, altName);
+    assert.equal(copies, 1);
+
+    let indexWrites = 0;
+    const origWtf = fs.writeTextFile;
+    fs.writeTextFile = async (p, text, expected) => { indexWrites++; return origWtf(p, text, expected); };
+    const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+
+    now += 5_000;
+    const plain = await mod.cacheImageSource(
+      { kind: "file", pathOrUrl: "/tmp/alt.gif", machine: null, previewOnly: true, force: false },
+      deps,
+    );
+    assert.equal(plain.cacheFile, altName);
+    assert.equal(indexWrites, 0, "local destAlt force:false keeps throttled fast-hit");
+
+    now += 5_000;
+    const forced = await mod.cacheImageSource(
+      { kind: "file", pathOrUrl: "/tmp/alt.gif", machine: null, previewOnly: true, force: true },
+      deps,
+    );
+    assert.equal(forced.cacheFile, altName);
+    assert.equal(copies, 1, "local destAlt force:true reuses validated alternate copy");
+    assert.equal(indexWrites, 1, "local destAlt force:true bypasses fast-hit and re-commits index");
+    assert.equal(forced.cachedAt, now, "local destAlt force:true refreshes cachedAt");
+  }
+
+  // 2) Remote >4 MiB chunked dest (PNG)
+  {
+    const bigPng = new Uint8Array(CHUNK_BYTES + 64);
+    bigPng.set(PNG, 0);
+    const cacheFile = makeCacheFileName({ kind: "file", machine: "vps/f", pathOrUrl: "/srv/big.png", mtimeSec: 1700002200, size: bigPng.length });
+    const { fs } = memFs();
+    let ddReads = 0;
+    const exec = execStub(fs, async (_cmd, args) => {
+      if (args[2] === "loupe-remote") return { code: 4, stdout: "", stderr: "" };
+      if (args[2] === "loupe-size") return { code: 0, stdout: `1700002200\t${bigPng.length}\t1700001000\n`, stderr: "" };
+      if (args[2] === "loupe-dd") {
+        ddReads++;
+        const s = Number(args[4]);
+        return { code: 0, stdout: Buffer.from(bigPng.slice(s * CHUNK_BYTES, (s + 1) * CHUNK_BYTES)).toString("base64"), stderr: "" };
+      }
+      throw new Error("unexpected exec");
+    });
+    const first = await mod.cacheImageSource(
+      { kind: "file", pathOrUrl: "/srv/big.png", machine: "vps/f", previewOnly: true },
+      { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+    );
+    assert.equal(first.cacheFile, cacheFile);
+    assert.equal(ddReads, 2);
+
+    let indexWrites = 0;
+    const origWtf = fs.writeTextFile;
+    fs.writeTextFile = async (p, text, expected) => { indexWrites++; return origWtf(p, text, expected); };
+    const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+
+    now += 5_000;
+    const plain = await mod.cacheImageSource(
+      { kind: "file", pathOrUrl: "/srv/big.png", machine: "vps/f", previewOnly: true, force: false },
+      deps,
+    );
+    assert.equal(plain.cacheFile, cacheFile);
+    assert.equal(indexWrites, 0, "remote >4 MiB dest force:false keeps throttled fast-hit");
+    assert.equal(ddReads, 2);
+
+    now += 5_000;
+    const forced = await mod.cacheImageSource(
+      { kind: "file", pathOrUrl: "/srv/big.png", machine: "vps/f", previewOnly: true, force: true },
+      deps,
+    );
+    assert.equal(forced.cacheFile, cacheFile);
+    assert.equal(ddReads, 2, "remote >4 MiB dest force:true reuses validated copy without re-pulling chunks");
+    assert.equal(indexWrites, 1, "remote >4 MiB dest force:true bypasses fast-hit and re-commits index");
+    assert.equal(forced.cachedAt, now, "remote >4 MiB dest force:true refreshes cachedAt");
+  }
+
+  // 3) Remote >4 MiB chunked destAlt (.gif-named MP4)
+  {
+    const padLen = CHUNK_BYTES + 64 - MP4.length - 8;
+    const freeHead = Buffer.alloc(8);
+    freeHead.writeUInt32BE(8 + padLen);
+    freeHead.write("free", 4, 4, "ascii");
+    const bigMp4 = new Uint8Array(Buffer.concat([Buffer.from(MP4), freeHead, Buffer.alloc(padLen)]));
+    const altName = makeCacheFileName({ kind: "file", machine: "vps/f", pathOrUrl: "/srv/big.gif", mtimeSec: 1700002300, size: bigMp4.length, formatExt: "mp4" });
+    const { fs } = memFs();
+    let ddReads = 0;
+    const exec = execStub(fs, async (_cmd, args) => {
+      if (args[2] === "loupe-remote") return { code: 4, stdout: "", stderr: "" };
+      if (args[2] === "loupe-size") return { code: 0, stdout: `1700002300\t${bigMp4.length}\t1700001000\n`, stderr: "" };
+      if (args[2] === "loupe-dd") {
+        ddReads++;
+        const s = Number(args[4]);
+        return { code: 0, stdout: Buffer.from(bigMp4.slice(s * CHUNK_BYTES, (s + 1) * CHUNK_BYTES)).toString("base64"), stderr: "" };
+      }
+      throw new Error("unexpected exec");
+    });
+    const first = await mod.cacheImageSource(
+      { kind: "file", pathOrUrl: "/srv/big.gif", machine: "vps/f", previewOnly: true },
+      { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+    );
+    assert.equal(first.cacheFile, altName);
+    assert.equal(ddReads, 2);
+
+    let indexWrites = 0;
+    const origWtf = fs.writeTextFile;
+    fs.writeTextFile = async (p, text, expected) => { indexWrites++; return origWtf(p, text, expected); };
+    const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+
+    now += 5_000;
+    const plain = await mod.cacheImageSource(
+      { kind: "file", pathOrUrl: "/srv/big.gif", machine: "vps/f", previewOnly: true, force: false },
+      deps,
+    );
+    assert.equal(plain.cacheFile, altName);
+    assert.equal(indexWrites, 0, "remote >4 MiB destAlt force:false keeps throttled fast-hit");
+    assert.equal(ddReads, 2);
+
+    now += 5_000;
+    const forced = await mod.cacheImageSource(
+      { kind: "file", pathOrUrl: "/srv/big.gif", machine: "vps/f", previewOnly: true, force: true },
+      deps,
+    );
+    assert.equal(forced.cacheFile, altName);
+    assert.equal(ddReads, 2, "remote >4 MiB destAlt force:true reuses validated alternate copy");
+    assert.equal(indexWrites, 1, "remote >4 MiB destAlt force:true bypasses fast-hit and re-commits index");
+    assert.equal(forced.cachedAt, now, "remote >4 MiB destAlt force:true refreshes cachedAt");
+  }
+});
+
 test("persist and sanitize program metadata in index.json; reject unsafe icon paths", async () => {
   const { cacheImageSource } = await loadCache();
   const { fs, store } = memFs({ "/tmp/prog1.png": PNG, "/tmp/prog2.png": PNG });
