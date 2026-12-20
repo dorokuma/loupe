@@ -416,7 +416,7 @@ test("MP4 external open: refresh selection change, clearCache and deleteOne rele
   assert.equal(launches.length, 0, "the deleted-cache open never launches");
 });
 
-test("Linux real launcher: safe positional path, missing file/display/xdg/player, detached foreground process and MP4 find", { skip: process.platform !== "linux" }, async (t) => {
+test("Linux real launcher: safe positional path, missing file/display/xdg/player, detached foreground process and MP4 find", { skip: process.platform !== "linux" ? "Linux-only real launcher test" : false }, async (t) => {
   const { spawnSync, execFileSync } = await import("node:child_process");
   const os = await import("node:os"), path = await import("node:path");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "loupe-media-"));
@@ -3436,5 +3436,171 @@ test("main.js: soft-wrapped 24-row paragraph selects only matched sub-row, enfor
   sleepResolve();
   await flush();
   assert.equal(inst.windowMode.copied, false, "Copied! resets cleanly after sleep fallback resolves");
+});
+
+test("main.js PanelMode: row switching and scope toggle stay on fast-hit while Refresh passes force:true", async (t) => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  const pathA = "/proj/a.png";
+  const pathB = "/proj/b.png";
+  const { store, fs: memoryFs } = fsMock();
+  store.set("/proj", true);
+  store.set(pathA, PNG);
+  store.set(pathB, PNG_B);
+
+  let now = 1_700_060_000_000;
+  let winVisible = true;
+  let cacheFileA = null;
+  let destReadsA = 0;
+  let copies = 0;
+  let hcCount = 0;
+  const targets = [];
+  const calls = [];
+  const tasks = [];
+
+  const baseRead = memoryFs.readFile;
+  memoryFs.readFile = async (p, ...args) => {
+    if (cacheFileA && p.endsWith("/" + cacheFileA)) destReadsA++;
+    return baseRead(p, ...args);
+  };
+
+  const herdr = herdrMock({
+    props: () => ({}),
+    window: () => ({ visible: winVisible, platform: "linux" }),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "/proj" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    hc: async () => { hcCount++; return { code: 0, stdout: "", stderr: "" }; },
+    exec: async (cmd, args) => {
+      if (cmd === "find" && args[0] === "/proj") {
+        return {
+          code: 0,
+          stdout: `1700002000\t1700002000\t${PNG.length}\t${pathA}\n1700001000\t1700001000\t${PNG_B.length}\t${pathB}\n`,
+          stderr: "",
+        };
+      }
+      if (cmd === "sh" && args[2] === "loupe-alloc") {
+        if (store.has(args[3])) return { code: 9, stdout: "", stderr: "" };
+        store.set(args[3], new Uint8Array(0));
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "sh" && args[2] === "loupe-stat") {
+        const src = args[3];
+        const sz = src === pathA ? PNG.length : PNG_B.length;
+        const mt = src === pathA ? 1700002000 : 1700001000;
+        const cached = src === pathA && cacheFileA ? `#cached\n${cacheFileA}\t${sz}\n` : "";
+        return { code: 0, stdout: `${mt}\t${sz}\t${mt}\n${cached}`, stderr: "" };
+      }
+      if (cmd === "sh" && args[2] === "loupe-copy") {
+        copies++;
+        const bytes = args[3] === pathA ? PNG : PNG_B;
+        store.set(args[4], bytes);
+        return { code: 0, stdout: `${bytes.length}\n`, stderr: "" };
+      }
+      if (cmd === "rm") {
+        store.delete(args[args.length - 1]);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+  }, store);
+
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mocks = { herdr, "fs/promises": memoryFs, ...gpui(calls) };
+  const cache = (await loadModule("cache.js", ctx, mocks)).namespace;
+  mocks["./cache.js"] = {
+    ...cache,
+    cacheImageSource(target, ...args) {
+      targets.push({ ...target });
+      return cache.cacheImageSource(target, ...args);
+    },
+  };
+  const main = new vm.SourceTextModule(fs.readFileSync(new URL("../mods/loupe/main.js", import.meta.url), "utf8"), { context: ctx });
+  await main.link(async (specifier) => {
+    if (specifier.startsWith("./") && !mocks[specifier]) return loadModule(specifier.slice(2), ctx, mocks);
+    const exports = mocks[specifier];
+    return new vm.SyntheticModule(Object.keys(exports), function () {
+      for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
+    }, { context: ctx });
+  });
+  await main.evaluate();
+
+  const cx = {
+    focus_handle: () => ({ focus() {} }),
+    notify() {},
+    write_to_clipboard() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.namespace.default();
+  inst.init({}, cx);
+  t.after(async () => { await inst.close(); await Promise.allSettled(tasks); });
+
+  const drain = async () => {
+    for (let i = 0; i < 12; i++) await flush();
+  };
+  const writes = () => herdr.calls.filter(([name]) => name === "writeTextFile").length;
+
+  // 1) Initial load caches item A (force: false).
+  inst.render(cx);
+  await drain();
+  assert.equal(inst.panelMode.items.length, 2);
+  assert.equal(targets.length, 1);
+  assert.equal(targets[0].pathOrUrl, pathA);
+  assert.equal(targets[0].force, false);
+  const first = inst.panelMode.preview;
+  cacheFileA = first.cacheFile;
+  assert.equal(first.cachedAt, now);
+  assert.equal(copies, 1);
+  assert.equal(writes(), 1);
+
+  // 2) Ordinary row switching works even while occluded and keeps fast-hit path.
+  winVisible = false;
+  now += 5_000;
+  inst.panelMode.select(1, cx);
+  await drain();
+  assert.equal(targets.length, 2);
+  assert.equal(targets[1].pathOrUrl, pathB);
+  assert.equal(targets[1].force, false);
+  assert.equal(copies, 2);
+  assert.equal(writes(), 2);
+
+  now += 5_000;
+  inst.panelMode.select(0, cx);
+  await drain();
+  assert.equal(targets.length, 3);
+  assert.equal(targets[2].pathOrUrl, pathA);
+  assert.equal(targets[2].force, false, "row selection does not force the cache");
+  assert.equal(inst.panelMode.preview.cacheFile, cacheFileA);
+  assert.equal(inst.panelMode.preview.cachedAt, first.cachedAt, "ordinary row switch keeps throttled cachedAt");
+  assert.equal(destReadsA, 0, "ordinary row switch skips full cached-image reads");
+  assert.equal(writes(), 2, "ordinary row switch skips index rewrite within 60s");
+
+  // 3) Forced scope rescan runs while occluded without forcing cache re-validation.
+  const prevHc = hcCount;
+  now += 5_000;
+  inst.panelMode.setScope("all", cx, { force: true });
+  await drain();
+  assert.ok(hcCount > prevHc, "setScope rescans even when occluded and scope is unchanged");
+  assert.equal(targets.length, 3, "setScope keeps existing preview without forcing cache re-validation");
+  assert.equal(destReadsA, 0);
+  assert.equal(writes(), 2);
+
+  // 4) Clicking Refresh bypasses previewFor === key and passes force: true.
+  calls.length = 0;
+  winVisible = true;
+  now += 5_000;
+  inst.render(cx);
+  const refreshIdx = calls.findIndex(([name, id]) => name === "id" && id === "lp-panel-refresh");
+  assert.notEqual(refreshIdx, -1);
+  calls.slice(refreshIdx).find(([name]) => name === "on_click")[1]({}, cx);
+  await drain();
+
+  assert.equal(targets.length, 4, "Refresh bypasses previewFor === key early return");
+  assert.equal(targets[3].pathOrUrl, pathA);
+  assert.equal(targets[3].force, true, "PanelMode.refresh must pass force:true to cacheImageSource");
+  assert.equal(inst.panelMode.preview.cacheFile, cacheFileA);
+  assert.ok(destReadsA >= 1, "forced refresh re-validates cached bytes instead of fast-hitting");
+  assert.equal(writes(), 3, "forced refresh re-commits index.json within 60s");
+  assert.equal(inst.panelMode.preview.cachedAt, now);
+  assert.equal(copies, 2, "valid cached copy is reused without another transfer");
 });
 

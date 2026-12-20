@@ -1639,7 +1639,7 @@ class PanelMode {
     } else {
       this.host.cxNotify();
     }
-    this.refresh(cx, { force: true });
+    this.refresh(cx, { rescan: true, allowOccluded: true });
   }
 
   toggleScope(cx) {
@@ -1707,13 +1707,15 @@ class PanelMode {
 
   refresh(cx, opts = null) {
     const forced = opts?.force === true;
-    const canShow = () => (forced ? panelInLayout() : panelVisible());
+    const rescan = forced || opts?.rescan === true;
+    const allowOccluded = rescan || opts?.allowOccluded === true;
+    const canShow = () => (allowOccluded ? panelInLayout() : panelVisible());
     if (checking?.() || this.host.closed || !canShow()) return;
     const liveCtx = liveTerminalContext();
     const { focusCtx, focusKey } = this.currentFocusCtx(liveCtx);
     // Merge in-flight scans for the LATEST generation only: a slow abandoned
     // remote scan (older gen) must not wedge periodic refreshes on a fast local focus.
-    if (this.inFlightGen > 0 && focusKey === this.lastFocusKey && !forced) return;
+    if (this.inFlightGen > 0 && focusKey === this.lastFocusKey && !rescan) return;
     const gen = ++this.scanGen;
     const prevFocusKey = this.lastFocusKey;
     this.lastFocusKey = focusKey;
@@ -1762,7 +1764,7 @@ class PanelMode {
         // Only the current generation owns the loading indicator.
         if (gen === this.scanGen) this.loading = false;
         this.host.cxNotify();
-        if (gen === this.scanGen && !this.host.closed && canShow()) this.ensurePreview(null, { force: forced });
+        if (gen === this.scanGen && !this.host.closed && canShow()) this.ensurePreview(null, { force: forced, allowOccluded });
       }
     }, cx);
     if (!started) {
@@ -1779,16 +1781,18 @@ class PanelMode {
 
   ensurePreview(cx, opts = null) {
     const forced = opts?.force === true;
-    const canShow = () => (forced ? panelInLayout() : panelVisible());
+    const allowOccluded = forced || opts?.allowOccluded === true;
+    const canShow = () => (allowOccluded ? panelInLayout() : panelVisible());
     const item = this.items[this.selected];
     if (!item || this.host.closed || !canShow()) {
       this.preview = null; this.previewFor = null; this.previewError = null; this.previewReqId = 0; return;
     }
     const key = this.previewKey(item);
-    if (this.previewFor === key && this.preview) return;
-    if (this.previewFor === key && this.previewPending) return; // merge duplicate downloads
+    const sameKey = this.previewFor === key;
+    if (!forced && sameKey && this.preview) return;
+    if (!forced && sameKey && this.previewPending) return; // merge duplicate downloads
     this.previewFor = key;
-    this.preview = null;
+    if (!sameKey) this.preview = null;
     this.previewError = null;
     this.previewPending = true;
     // Each request gets a unique identity so A→B→A (same key for A) cannot
@@ -1799,7 +1803,7 @@ class PanelMode {
     const deadlineMs = Date.now() + PREVIEW_BUDGET_MS;
     const started = this.host.spawn(async () => {
       try {
-        if (item.kind === "url" && hasValidCachedMeta(item)) {
+        if (!forced && item.kind === "url" && hasValidCachedMeta(item)) {
           const abs = `${cleanAppHome()}/${item.relPath}`;
           if (typeof fs?.exists === "function" && await fs.exists(abs)) {
             if (!this.host.closed && canShow() &&
@@ -1848,6 +1852,7 @@ class PanelMode {
         if (Date.now() >= deadlineMs) {
           if (!this.host.closed && canShow() &&
               this.previewFor === key && this.previewReqId === reqId) {
+            this.preview = null;
             this.previewError = "timed out";
           }
           return;
@@ -1893,6 +1898,7 @@ class PanelMode {
             this.preview = fallback;
             this.previewError = null;
           } else {
+            this.preview = null;
             this.previewError = e && e.message ? e.message : "cannot load image";
           }
         }
@@ -2008,7 +2014,7 @@ class PanelMode {
     this.invalidateExternal();
     this.selected = i;
     this.host.cxNotify();
-    this.ensurePreview(cx, { force: true });
+    this.ensurePreview(cx, { allowOccluded: true });
   }
 
   async openSelected() {
