@@ -1084,6 +1084,7 @@ class WindowMode {
     // request time would let zooms/drags made on the still-visible old image
     // during the wait be inherited by the new one.
     const keepView = opts?.preserveView === true && this.targetKey === this.itemIdentity(this.item);
+    const forceRefresh = Boolean(opts && opts.force === true);
     if (!keepView && this.copied) {
       this.copied = false;
       this.copySeq++;
@@ -1105,6 +1106,7 @@ class WindowMode {
             terminal: item.terminal || null,
             raw: item.raw || null,
             program: sanitizeProgram(item.program),
+            ...(forceRefresh ? { force: true } : {}),
           },
           { exec, fs, appHomeDir: cleanAppHome(), platform: localPlatform(), writeTextFile },
           deadlineMs,
@@ -1214,7 +1216,7 @@ class WindowMode {
         } else {
           // Re-read the same source even if mtime and size match, without
           // resetting the view. The usual stale-load guards still apply.
-          this.select(idx, false, { preserveView: true });
+          this.select(idx, false, { preserveView: true, force: true });
         }
       } catch (e) {
         if (gen !== this.scanGen || this.host.closed) return;

@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-20
+
+### Fixed
+
+- **Honor floating-window Refresh within the 60-second cache throttle (`mods/loupe/main.js`)**: pass `force: true` from `WindowMode.refresh` through `WindowMode.select` to `cacheImageSource` when reloading the same item, so explicit refreshes bypass cache fast-hits while preserving the view; ordinary image switching keeps the fast-hit path.
+
 ## [0.3.1] - 2026-12-20
 
 ### Fixed

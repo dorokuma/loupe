@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import vm from "node:vm";
 import { makeContext, loadModule } from "./harness.mjs";
 
 const PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 3, 0, 0, 0, 5, 8, 2]);
@@ -1745,6 +1746,106 @@ test("main.js WindowMode: refresh re-verifies a same-path overwrite of different
   assert.notEqual(wm.item.relPath, firstRelPath, "the plain read served the refreshed copy, not the old stat file");
   assert.deepEqual(store.get(herdr.appHome() + "/" + wm.item.relPath), replacement);
   assert.equal(wm.loading, false);
+  assert.deepEqual(windowWarnings(herdr), []);
+});
+
+test("main.js WindowMode: refresh forces the cache within 60s; ordinary paging still fast-hits", async (t) => {
+  let now = WINDOW_NOW;
+  const { fs: memoryFs, store } = fsMock();
+  store.set(WINDOW_A.pathOrUrl, PNG);
+  store.set(WINDOW_B.pathOrUrl, PNG);
+  const calls = [], targets = [], tasks = [];
+  let cacheFile = null, destReads = 0, copies = 0;
+  const baseRead = memoryFs.readFile;
+  memoryFs.readFile = async (path, ...args) => {
+    if (cacheFile && path.endsWith("/" + cacheFile)) destReads++;
+    return baseRead(path, ...args);
+  };
+  const baseExec = windowExec(store);
+  const herdr = herdrMock({
+    props: () => ({ mode: "window", overlay: "ov1", item: shownItem() }),
+    focused: windowFocus,
+    hc: async () => stdout(WINDOW_A.pathOrUrl + "\n" + WINDOW_B.pathOrUrl + "\n"),
+    exec: async (cmd, args, opts) => {
+      if (cmd === "sh" && args[2] === "loupe-stat") {
+        return stdout(`1000\t${PNG.length}\n` + (cacheFile ? `#cached\n${cacheFile}\t${PNG.length}\n` : ""));
+      }
+      if (cmd === "sh" && args[2] === "loupe-copy") copies++;
+      return baseExec(cmd, args, opts);
+    },
+  }, store);
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mocks = { herdr, "fs/promises": memoryFs, ...gpui(calls) };
+  const cache = (await loadModule("cache.js", ctx, mocks)).namespace;
+  // Observe the exact argument at the import boundary, but delegate to the
+  // REAL cache: both force propagation and its fast-hit effect are tested.
+  mocks["./cache.js"] = { ...cache, cacheImageSource(target, ...args) {
+    targets.push({ ...target });
+    return cache.cacheImageSource(target, ...args);
+  } };
+  const main = new vm.SourceTextModule(fs.readFileSync(new URL("../mods/loupe/main.js", import.meta.url), "utf8"), { context: ctx });
+  await main.link(async (specifier) => {
+    if (specifier.startsWith("./") && !mocks[specifier]) return loadModule(specifier.slice(2), ctx, mocks);
+    const exports = mocks[specifier];
+    return new vm.SyntheticModule(Object.keys(exports), function () {
+      for (const [key, value] of Object.entries(exports)) this.setExport(key, value);
+    }, { context: ctx });
+  });
+  await main.evaluate();
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+  const inst = new main.namespace.default(); inst.init({}, cx);
+  t.after(async () => { await Promise.all(tasks); await inst.close(); });
+  const wm = inst.windowMode;
+  wm.gallery = [WINDOW_A, WINDOW_B];
+  wm.select(0, true);
+  assert.equal(tasks.length, 1);
+  await tasks[0];
+  assert.equal(targets.length, 1);
+  assert.equal(targets[0].force, undefined);
+  const first = wm.item;
+  cacheFile = first.cacheFile;
+  assert.equal(first.cachedAt, WINDOW_NOW);
+  assert.equal(copies, 1);
+  const writes = () => herdr.calls.filter(([name]) => name === "writeTextFile").length;
+  assert.equal(writes(), 1);
+
+  now += 5_000;
+  wm.page(1); await tasks[1];
+  assert.equal(targets.length, 2);
+  assert.equal(targets[1].force, undefined);
+  assert.equal(wm.item.displayPath, WINDOW_B.pathOrUrl);
+  assert.equal(copies, 2);
+  assert.equal(writes(), 2);
+  now += 5_000;
+  wm.page(-1); await tasks[2];
+  assert.equal(targets.length, 3);
+  assert.equal(targets[2].force, undefined, "ordinary paging does not force the cache");
+  assert.equal(wm.item.cacheFile, cacheFile);
+  assert.equal(wm.item.cachedAt, first.cachedAt, "ordinary paging keeps the throttled access time");
+  assert.equal(destReads, 0, "ordinary paging skips full cached-image reads");
+  assert.equal(writes(), 2, "ordinary paging skips the index rewrite within 60s");
+
+  now += 5_000;
+  inst.render();
+  const refreshId = calls.findIndex(([name, id]) => name === "id" && id === "lp-refresh");
+  assert.notEqual(refreshId, -1);
+  const clickRefresh = calls.slice(refreshId).find(([name]) => name === "on_click")[1];
+  clickRefresh({}, cx);
+  assert.equal(wm.scanning, true);
+  await tasks[3];
+  assert.equal(tasks.length, 5, "refresh schedules exactly one matched-item load");
+  await tasks[4];
+  assert.equal(targets.length, 4);
+  assert.equal(targets[3].pathOrUrl, WINDOW_A.pathOrUrl);
+  assert.equal(targets[3].force, true, "WindowMode.refresh must pass force:true through select to cacheImageSource");
+  assert.equal(wm.item.cacheFile, cacheFile, "unchanged mtime/size keeps the same cache key");
+  assert.ok(destReads >= 1, "forced refresh re-validates the cached bytes instead of fast-hitting");
+  assert.equal(writes(), 3, "forced refresh re-commits the index within 60s");
+  assert.equal(wm.item.cachedAt, now);
+  assert.equal(copies, 2, "a valid cached copy is reused without another transfer");
+  assert.equal(wm.loading, false);
+  assert.equal(wm.scanning, false);
   assert.deepEqual(windowWarnings(herdr), []);
 });
 
