@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-21
+
+Thanks to [@KOP-XIAO](https://github.com/KOP-XIAO) for contributing the PanelMode force-refresh alignment and the non-Linux release-gate fix in [#2](https://github.com/dorokuma/loupe/pull/2).
+
+### Fixed
+
+- **PanelMode force-refresh aligned with v0.3.2 (`mods/loupe/main.js`)**: separated `force` / `rescan` / `allowOccluded` so ordinary row and scope switches keep the fast-hit path, while an explicit Refresh bypasses the `previewFor === key` early return and cache shortcuts, keeps the previous image during the refresh, and clears it on timeout or failure.
+- **Non-Linux release gate (`scripts/release-check.sh`, `tests/view-and-link.test.mjs`)**: Linux still requires `0 skipped`; on non-Linux only explicitly `# Linux-only` skips are allowed, and the `herdr-app` lookup now covers `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`.
+
 ## [0.3.2] - 2026-12-20
 
 ### Fixed

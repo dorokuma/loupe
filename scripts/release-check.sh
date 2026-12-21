@@ -183,8 +183,9 @@ fi
 for f in mods/loupe/mod.json; do
   check "$f is valid JSON" python3 -c 'import json,sys;json.load(open(sys.argv[1],encoding="utf-8"))' "$f"
 done
-if command -v herdr-app >/dev/null 2>&1; then
-  if ERR=$(herdr-app check mods/loupe 2>&1); then ok "herdr-app check mods/loupe"; else bad "herdr-app check mods/loupe" "$(tail -5 <<<"$ERR")"; fi
+HERDR_BIN=$(PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin" command -v herdr-app 2>/dev/null || true)
+if [ -n "$HERDR_BIN" ]; then
+  if ERR=$("$HERDR_BIN" check mods/loupe 2>&1); then ok "herdr-app check mods/loupe"; else bad "herdr-app check mods/loupe" "$(tail -5 <<<"$ERR")"; fi
 else
   skipped "herdr-app check (Herdr is not installed here): run this gate once on a machine that has it"
 fi
@@ -202,7 +203,19 @@ if env -u FORCE_COLOR NO_COLOR=1 NODE_OPTIONS=--experimental-vm-modules node --t
   N=$(awk '$1 == "ℹ" && $2 == "pass" {print $3}' "$WORK/tests")
   S=$(awk '$1 == "ℹ" && $2 == "skipped" {print $3}' "$WORK/tests")
   if [[ "${N:-}" =~ ^[0-9]+$ ]] && [[ "${S:-}" =~ ^[0-9]+$ ]]; then
-    if [ "$S" -eq 0 ]; then ok "node --test tests/*.test.mjs: $N passed"; else bad "no test is skipped under the gate" "$S skipped:" "$(grep -E '^﹣' "$WORK/tests" | head -5)"; fi
+    if [ "$S" -eq 0 ]; then
+      ok "node --test tests/*.test.mjs: $N passed"
+    else
+      SKIP_LINES=$(grep -E '^[[:space:]]*﹣' "$WORK/tests" || true)
+      SKIP_LINE_COUNT=$(printf '%s\n' "$SKIP_LINES" | awk 'NF {n++} END {print n+0}')
+      UNEXPECTED_SKIPS=$(printf '%s\n' "$SKIP_LINES" | grep -Ev '# Linux-only([[:space:]]|$)' || true)
+      if [ "$(uname -s)" != "Linux" ] && [ "$SKIP_LINE_COUNT" -eq "$S" ] && [ -z "$UNEXPECTED_SKIPS" ]; then
+        ok "node --test tests/*.test.mjs: $N passed"
+        skipped "$S Linux-only test(s) skipped on $(uname -s)"
+      else
+        bad "no test is skipped under the gate" "$S skipped:" "$(printf '%s\n' "$SKIP_LINES" | head -5)"
+      fi
+    fi
   else
     bad "node --test summary was parsed" "expected numeric pass/skipped counts, got pass='${N:-}' skipped='${S:-}'"
   fi
