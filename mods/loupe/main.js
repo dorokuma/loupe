@@ -545,6 +545,16 @@ function buildWindowsOpenUrlCommand(url) {
   ].join(" ");
 }
 
+const LINUX_REVEAL_DIR_SCRIPT =
+  'd=$1; [ -d "$d" ] || exit 2; ' +
+  '[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || exit 5; ' +
+  'command -v xdg-open >/dev/null 2>&1 || exit 127; ' +
+  'xdg-open "$d" </dev/null >/dev/null 2>&1 & pid=$!; ' +
+  'for _ in 1 2 3 4; do ' +
+  'if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; exit $?; fi; ' +
+  'sleep 0.1 2>/dev/null || { sleep 1; break; }; done; ' +
+  'if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; exit $?; fi; exit 0';
+
 async function revealLocalPath(filePath) {
   const plat = localPlatform();
   const raw = String(filePath || "");
@@ -557,7 +567,7 @@ async function revealLocalPath(filePath) {
   }
   const dir = parentDirOf(raw);
   const safeDir = dir.startsWith("-") ? `./${dir}` : dir;
-  return exec("xdg-open", [safeDir], { timeout: 5000 });
+  return exec("sh", ["-c", LINUX_REVEAL_DIR_SCRIPT, "loupe-reveal-dir", safeDir], { timeout: 5000 });
 }
 
 async function revealItem(item, pv, cx, onMissingCache = null) {
@@ -1403,11 +1413,12 @@ class WindowMode {
    * the title, Refresh and the × that closes it. Paging controls appear only
    * when there is more than one image to page through.
    */
-  topBar(t) {
+  topBar(t, liveCtx = null) {
     if (isVideoItem(this.item)) return this.videoTopBar(t);
     const canPage = this.gallery.length > 1;
     const narrow = (this.winWidth > 0 ? this.winWidth / zoom() : 420) < 580;
-    const winItemBadge = this.item ? resolveItemBadge(this.item, liveTerminalContext(), null, t) : null;
+    const ctx = liveCtx || (this.item ? liveTerminalContext() : null);
+    const winItemBadge = this.item ? resolveItemBadge(this.item, ctx, null, t) : null;
     const winItemTip = this.item ? formatItemTooltip(this.item, null, winItemBadge) : "";
     const title = div().flex_1().min_w(0).overflow_hidden().text_size(13).font_semibold()
       .text_color(t.foreground).truncate()
@@ -1564,6 +1575,7 @@ class WindowMode {
   }
 
   render(t) {
+    const liveCtx = this.item ? liveTerminalContext() : null;
     const root = v_flex().id("lp-window-root").track_focus(this.host.handle).size_full().bg(t.popover)
       .on_key_down((e, cx) => {
         // Open/close keys reject held repeats (a long-pressed Space must not
@@ -1574,9 +1586,9 @@ class WindowMode {
         const dir = isBare(e) ? arrowDir(e) : 0;
         if (dir !== 0 && this.gallery.length > 1) { this.page(dir); cx.stop_propagation(); }
       })
-      .child(this.topBar(t));
+      .child(this.topBar(t, liveCtx));
     if (!this.item) return root.child(this.emptyBody(t));
-    const winBottomBadge = this.item ? resolveItemBadge(this.item, liveTerminalContext(), null, t) : null;
+    const winBottomBadge = this.item ? resolveItemBadge(this.item, liveCtx, null, t) : null;
     const body = root.child(isVideoItem(this.item) ? this.videoCard(t) : this.canvas());
     // A non-oversized GIF can still be frozen on its first frame by system
     // settings or focus; point at the fix once, below the image.
@@ -1620,6 +1632,10 @@ class PanelMode {
     this.copiedFor = null;
     this.copySeq = 0;
     this.copyTimer = null;
+    this.lastLinkAt = (() => {
+      try { return Number(shared?.("loupe.last")?.at) || 0; }
+      catch (_) { return 0; }
+    })();
     this.scope = (() => {
       try { return shared?.("loupe.scope") === "current" ? "current" : "all"; }
       catch (_) { return "all"; }
@@ -1694,10 +1710,18 @@ class PanelMode {
     } catch (_) {}
     const becameVisible = !this.host.panelWasVisible;
     this.host.panelWasVisible = true;
+    let linkChanged = false;
+    try {
+      const lastAt = Number(shared?.("loupe.last")?.at) || 0;
+      if (lastAt > this.lastLinkAt) {
+        this.lastLinkAt = lastAt;
+        linkChanged = true;
+      }
+    } catch (_) {}
     const { focusKey } = this.currentFocusCtx();
     const focusChanged = Boolean(this.lastFocusKey) && focusKey !== this.lastFocusKey;
     const coldEmpty = !this.lastFocusKey && this.items.length === 0 && this.scanGen === 0;
-    if (becameVisible || focusChanged || coldEmpty) {
+    if (becameVisible || focusChanged || coldEmpty || linkChanged) {
       this.refresh(cx, { fromRender: true });
     } else if (!this.lastFocusKey && this.items.length > 0) {
       // Seed focus key when items were externally populated without an initial scan.
@@ -1919,17 +1943,44 @@ class PanelMode {
     // Clearing the cache invalidates any in-flight external open: the file it
     // is about to launch may be gone, and its key must not block a retry.
     this.invalidateExternal();
-    try { await clearAllCache({ fs, exec, appHomeDir: cleanAppHome(), writeTextFile }); this.preview = null; this.previewFor = null; }
-    catch (e) { this.error = e && e.message ? e.message : String(e); }
+    try {
+      await clearAllCache({ fs, exec, appHomeDir: cleanAppHome(), writeTextFile });
+      this.items = this.items.filter((it) => it?.source !== "hist");
+      for (const it of this.items) {
+        if (it?.relPath) it.relPath = null;
+        if (it?.cacheFile) it.cacheFile = null;
+      }
+      this.selected = this.items.length ? Math.max(0, Math.min(this.selected, this.items.length - 1)) : 0;
+      this.preview = null;
+      this.previewFor = null;
+      this.previewError = this.items.length ? "Cache cleared" : null;
+    } catch (e) { this.error = e && e.message ? e.message : String(e); }
     this.host.cxNotify();
   }
 
   async deleteOne(cx) {
     this.invalidateExternal();
     if (!this.preview) return;
-    try { await deleteCachedEntry(this.preview.cacheFile, { fs, exec, appHomeDir: cleanAppHome(), writeTextFile }); }
+    const deletedFile = this.preview.cacheFile;
+    const curItem = this.items[this.selected];
+    try { await deleteCachedEntry(deletedFile, { fs, exec, appHomeDir: cleanAppHome(), writeTextFile }); }
     catch (_) { /* ignore */ }
-    this.preview = null; this.previewFor = null;
+    this.items = this.items.filter((it) => !(it?.source === "hist" && it?.cacheFile === deletedFile));
+    for (const it of this.items) {
+      if (it?.cacheFile === deletedFile) {
+        it.relPath = null;
+        it.cacheFile = null;
+      }
+    }
+    this.selected = this.items.length ? Math.max(0, Math.min(this.selected, this.items.length - 1)) : 0;
+    this.preview = null;
+    this.previewFor = null;
+    if (curItem?.source === "hist" && this.items.length > 0) {
+      this.previewError = null;
+      this.ensurePreview(cx, { allowOccluded: true });
+    } else {
+      this.previewError = "Removed from cache";
+    }
     this.host.cxNotify();
   }
 
@@ -2084,7 +2135,10 @@ class PanelMode {
     else if (key === "up" || key === "arrowup") delta = isBare(e) ? -1 : 0;
     if (delta) {
       const i = Math.max(0, Math.min(this.items.length - 1, this.selected + delta));
-      if (i !== this.selected) this.select(i, cx);
+      if (i !== this.selected) {
+        this.select(i, cx);
+        try { this.listScroll?.scroll_to_item?.(i); } catch (_) {}
+      }
     } else if (!e.is_held && isBare(e) && (key === "enter" || isPlainSpace(e))) {
       if (key === "enter" && isVideoItem(this.items[this.selected], this.preview)) this.openExternalItem(this.items[this.selected], this.preview, cx);
       else this.openSelected();
@@ -2419,6 +2473,7 @@ export default class Loupe extends View {
       this.panelMode.inFlightGen = 0;
       this.panelMode.previewFor = null;
       this.panelMode.preview = null;
+      try { this.panelMode.listScroll?.release?.(); } catch (_) {}
       this.panelMode.invalidateOpen(); this.panelMode.invalidateExternal();
     }
     if (this.windowMode) {

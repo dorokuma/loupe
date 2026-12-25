@@ -595,7 +595,8 @@ function statLine(stdout) {
 // Probe: file exists/readable, non-empty, within the limit; mtime, size, and birth time out.
 // `stat -c %Y` (GNU) with a BSD/macOS `stat -f %m` fallback covers both worlds.
 // When `$3` (cacheDir) exists, also emit `#cached` followed by `<name>\t<bytes>`
-// for matching `*$4` files so fast-hit verifies on-disk length with zero fs.readFile.
+// for matching `*$4` (and optional `*$5` alt .mp4) files so fast-hit verifies
+// on-disk length with zero fs.readFile.
 const STAT_SCRIPT =
   'src=$1; [ -f "$src" ] && [ -r "$src" ] || exit 2; ' +
   'sz=$(wc -c < "$src" | tr -d " "); [ "$sz" -gt 0 ] || exit 3; [ "$sz" -le "$2" ] || exit 4; ' +
@@ -604,7 +605,22 @@ const STAT_SCRIPT =
   'case "$bt" in ""|0|*[!0-9]*) bt=$mt ;; esac; ' +
   'printf "%s\\t%s\\t%s\\n" "$mt" "$sz" "$bt"; ' +
   'if [ -n "$3" ] && [ -d "$3" ]; then printf "#cached\\n"; ' +
-  'for cf in "$3"/*"$4"; do if [ -f "$cf" ]; then printf "%s\\t%s\\n" "${cf##*/}" "$(wc -c < "$cf" | tr -d " ")"; fi; done; fi';
+  'for cf in "$3"/*"$4"; do if [ -f "$cf" ]; then printf "%s\\t%s\\n" "${cf##*/}" "$(wc -c < "$cf" | tr -d " ")"; fi; done; ' +
+  'if [ -n "$5" ] && [ "$5" != "$4" ]; then for cf in "$3"/*"$5"; do if [ -f "$cf" ]; then printf "%s\\t%s\\n" "${cf##*/}" "$(wc -c < "$cf" | tr -d " ")"; fi; done; fi; fi; exit 0';
+
+// Single-shot macOS BSD stat: avoids failed GNU `stat -c`, `wc -c`, and `date -r` forks.
+const STAT_SCRIPT_MACOS =
+  'src=$1; max=$2; cdir=$3; suf=$4; asuf=$5; ' +
+  '[ -f "$src" ] && [ -r "$src" ] || exit 2; ' +
+  'st=$(stat -f "%m %z %B" -- "$src" 2>/dev/null) || exit 2; ' +
+  'mt=${st%% *}; rest=${st#* }; sz=${rest%% *}; bt=${rest#* }; ' +
+  'case "$sz" in ""|*[!0-9]*) exit 2 ;; esac; ' +
+  '[ "$sz" -gt 0 ] || exit 3; [ "$sz" -le "$max" ] || exit 4; ' +
+  'case "$bt" in ""|0|*[!0-9]*) bt=$mt ;; esac; ' +
+  'printf "%s\\t%s\\t%s\\n" "$mt" "$sz" "$bt"; ' +
+  'if [ -n "$cdir" ] && [ -d "$cdir" ]; then printf "#cached\\n"; ' +
+  'for cf in "$cdir"/*"$suf"; do if [ -f "$cf" ]; then printf "%s\\t%s\\n" "${cf##*/}" "$(stat -f %z -- "$cf" 2>/dev/null || echo 0)"; fi; done; ' +
+  'if [ -n "$asuf" ] && [ "$asuf" != "$suf" ]; then for cf in "$cdir"/*"$asuf"; do if [ -f "$cf" ]; then printf "%s\\t%s\\n" "${cf##*/}" "$(stat -f %z -- "$cf" 2>/dev/null || echo 0)"; fi; done; fi; fi; exit 0';
 
 function parseCachedSizes(stdout) {
   const lines = String(stdout || "").split(/\r?\n/);
@@ -643,7 +659,9 @@ const REMOTE_PROBE_SMALL =
   'mt=$(date -r "$src" +%s 2>/dev/null || stat -c %Y "$src" 2>/dev/null || stat -f %m "$src" 2>/dev/null || echo 0); ' +
   'bt=$(stat -c %W "$src" 2>/dev/null || stat -f %B "$src" 2>/dev/null || echo 0); ' +
   'case "$bt" in ""|0|*[!0-9]*) bt=$mt ;; esac; ' +
-  'printf "%s\\t%s\\t%s\\n" "$mt" "$sz" "$bt"; head -c "$2" "$src" | base64 | tr -d "\\r\\n"';
+  'printf "%s\\t%s\\t%s\\n" "$mt" "$sz" "$bt"; ' +
+  'if [ -n "$3" ] && [ -n "$4" ] && [ "$mt" = "$3" ] && [ "$sz" = "$4" ]; then printf "#hit\\n"; exit 0; fi; ' +
+  'head -c "$2" "$src" | base64 | tr -d "\\r\\n"';
 
 async function tryFastCacheHit(fs, appHomeDir, cacheFile, info) {
   const index = await readIndex(fs, indexPathOf(appHomeDir));
@@ -687,7 +705,11 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
   const limitError = "local image exceeds 25 MiB limit";
   if (platform === "windows") return stageLocalWindows(target, deps, cacheDir, deadlineMs);
   const cacheSuffix = `-${sanitizeStem(src)}.${extOf(src)}`;
-  const probe = await exec("sh", ["-c", STAT_SCRIPT, "loupe-stat", src, String(maxBytes), cacheDir, cacheSuffix],
+  const altSuffix = extOf(src) === "mp4" ? "" : `-${sanitizeStem(src)}.mp4`;
+  const statScript = platform === "macos" ? STAT_SCRIPT_MACOS : STAT_SCRIPT;
+  const statArgs = ["-c", statScript, "loupe-stat", src, String(maxBytes), cacheDir, cacheSuffix];
+  if (altSuffix) statArgs.push(altSuffix);
+  const probe = await exec("sh", statArgs,
     { timeout: timeoutFor(deadlineMs, 15000) });
   if (probe.code !== 0) {
     if (probe.code === 4) throw new Error(limitError);
@@ -743,18 +765,33 @@ async function stageLocal(target, deps, cacheDir, deadlineMs, platform) {
   // The alternate only counts as a hit when its CONTENT is MP4: a same-length
   // renamed PNG must never masquerade as this source's video cache.
   if (destAlt && await fs.exists(destAlt)) {
-    // Repeat view of a misnamed MP4 source: the .mp4-named copy already
-    // exists; validate it instead of re-copying the source.
-    try {
-      const hit = await validateImage(fs, destAlt);
-      if (hit && hit.bytes === info.size && hit.format === "mp4") {
+    // Repeat view of a misnamed MP4 source: when the POSIX stat table already
+    // verified on-disk size, try fast-hit before reading the full file bytes.
+    if (cachedSizes !== null) {
+      if (cachedSizes.get(altCacheFile) === info.size) {
         if (target.force !== true) {
           const fast = await tryFastCacheHit(fs, deps.appHomeDir, altCacheFile, info);
-          if (fast) return fast;
+          if (fast && fast.meta?.format === "mp4") return fast;
         }
-        return { cacheFile: altCacheFile, info, meta: hit, tmp: null };
+        try {
+          const hit = await validateImage(fs, destAlt);
+          if (hit && hit.bytes === info.size && hit.format === "mp4") {
+            return { cacheFile: altCacheFile, info, meta: hit, tmp: null };
+          }
+        } catch (_) { /* corrupt / vanished alternate: re-stage below */ }
       }
-    } catch (_) { /* corrupt / vanished alternate: re-stage below */ }
+    } else {
+      try {
+        const hit = await validateImage(fs, destAlt);
+        if (hit && hit.bytes === info.size && hit.format === "mp4") {
+          if (target.force !== true) {
+            const fast = await tryFastCacheHit(fs, deps.appHomeDir, altCacheFile, info);
+            if (fast) return fast;
+          }
+          return { cacheFile: altCacheFile, info, meta: hit, tmp: null };
+        }
+      } catch (_) { /* corrupt / vanished alternate: re-stage below */ }
+    }
   }
   // Private temp allocated by the host kernel; no same-millisecond collision.
   const tmp = await allocTmp(exec, cacheDir, deadlineMs);
@@ -837,11 +874,102 @@ function buildWindowsAllocTmpCommand(tmpName, cacheDir) {
   ].join("\n");
 }
 
+function buildWindowsStatCommand(srcB64, cacheDirB64, candName, maxBytes) {
+  return [
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8;",
+    `$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(srcB64)}'));`,
+    `$d=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(cacheDirB64)}'));`,
+    `$c='${psQuote(candName)}';`,
+    `$max=${maxBytes};`,
+    "try{",
+    "  $f=[IO.FileInfo]::new($p);",
+    "  if(-not $f.Exists){ 'ERR:2'; exit 0 }",
+    "  if($f.Length -eq 0){ 'ERR:3'; exit 0 }",
+    "  if($f.Length -gt $max){ 'ERR:4'; exit 0 }",
+    "  $mt=[Math]::Floor(($f.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds);",
+    "  $bt=[Math]::Floor(($f.CreationTimeUtc-[DateTime]'1970-01-01').TotalSeconds);",
+    "  $cf=[IO.FileInfo]::new((Join-Path $d $c));",
+    "  $cs=if($cf.Exists){$cf.Length}else{-1};",
+    "  '{0}\t{1}\t{2}\t{3}\t{4}' -f $mt,$f.Length,$bt,$c,$cs",
+    "}catch{ 'ERR:5' }",
+  ].join("\n");
+}
+
+async function findIndexedCandidate(fs, appHomeDir, cacheDir, { src, machine, maxBytes = Infinity }) {
+  const index = await readIndex(fs, indexPathOf(appHomeDir));
+  const matches = index.entries
+    .filter((e) => e &&
+      e.original === src &&
+      (e.machine ?? null) === machine &&
+      Number(e.mtimeSec) > 0 &&
+      Number(e.bytes) > 0 &&
+      Number(e.bytes) <= maxBytes &&
+      !(e.format === "mp4" && !e.cacheFile.endsWith(".mp4")))
+    .sort((a, b) => (Number(b.lastAccessedAt) || 0) - (Number(a.lastAccessedAt) || 0));
+  for (const e of matches) {
+    if (await fs.exists(`${cacheDir}/${e.cacheFile}`)) return e;
+  }
+  return null;
+}
+
 async function stageLocalWindows(target, deps, cacheDir, deadlineMs) {
   const { exec, fs } = deps;
   const src = target.pathOrUrl;
   const maxBytes = MAX_LOCAL_BYTES; // route-based cap; the GIF limit is content-based
   const limitError = "local image exceeds 25 MiB limit";
+  // Check local index for an existing cached copy first: on a hit, one light
+  // PowerShell stat confirms (mtime, size, cached length) with zero alloc/copy.
+  // On a miss, skip straight to alloc + copy so cold loads keep 2 calls.
+  const cand = await findIndexedCandidate(fs, deps.appHomeDir, cacheDir, { src, machine: null, maxBytes });
+  if (cand) {
+    const statRes = await exec("powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command",
+        buildWindowsStatCommand(utf8ToBase64(src), utf8ToBase64(cacheDir), cand.cacheFile, maxBytes)],
+      { timeout: timeoutFor(deadlineMs, 15000) });
+    if (statRes && statRes.code === 0) {
+      const out = String(statRes.stdout || "").trim();
+      if (out === "ERR:2" || out === "ERR:3") throw new Error("local image not found or unreadable");
+      if (out === "ERR:4") throw new Error(limitError);
+      if (!out.startsWith("ERR:")) {
+        const parts = out.split(/\r?\n/)[0].split("\t");
+        const mtimeSec = Math.floor(Number(parts[0]));
+        const size = Number(parts[1]);
+        const birthRaw = parts.length >= 3 ? Number(parts[2]) : NaN;
+        const candName = parts.length >= 4 ? parts[3] : "";
+        const candSize = parts.length >= 5 ? Number(parts[4]) : NaN;
+        if (Number.isFinite(mtimeSec) && Number.isFinite(size) && size > 0 && size <= maxBytes) {
+          const info = {
+            mtimeSec,
+            size,
+            createdAtSec: Number.isFinite(birthRaw) && birthRaw > 0 ? Math.floor(birthRaw) : mtimeSec,
+          };
+          const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
+          const altCacheFile = extOf(src) === "mp4" ? null
+            : makeCacheFileName({ kind: "file", machine: null, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size, formatExt: "mp4" });
+          const hitName = (candName === cacheFile || (altCacheFile && candName === altCacheFile)) && candSize === info.size
+            ? candName : null;
+          if (hitName) {
+            const hitDest = `${cacheDir}/${hitName}`;
+            if (await fs.exists(hitDest)) {
+              if (target.force !== true) {
+                const fast = await tryFastCacheHit(fs, deps.appHomeDir, hitName, info);
+                if (fast && (hitName !== altCacheFile || fast.meta?.format === "mp4")) return fast;
+              }
+              try {
+                const hit = await validateImage(fs, hitDest);
+                const formatOk = hitName === altCacheFile
+                  ? hit.format === "mp4"
+                  : !(hit.format === "mp4" && !cacheFile.endsWith(".mp4"));
+                if (hit && hit.bytes === info.size && formatOk) {
+                  return { cacheFile: hitName, info, meta: hit, tmp: null };
+                }
+              } catch (_) { /* corrupt / vanished hit: fall through to copy */ }
+            }
+          }
+        }
+      }
+    }
+  }
   // One PowerShell round-trip: stat, limit check and bounded copy together,
   // so limit errors stay distinguishable (ERR:2..ERR:5) from a success.
   const tmpName = windowsTmpName();
@@ -930,7 +1058,12 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
   const machine = target.machine;
   const src = target.pathOrUrl;
   const maxBytes = MAX_REMOTE_BYTES; // route-based cap; the GIF limit is content-based
-  const probe = await exec("sh", ["-c", REMOTE_PROBE_SMALL, "loupe-remote", src, String(CHUNK_BYTES)],
+  // When an indexed <=4 MiB cached copy exists locally, pass its (mtime, size)
+  // to the remote probe so unchanged files reply with `#hit` (zero image transfer).
+  const cand = await findIndexedCandidate(fs, deps.appHomeDir, cacheDir, { src, machine, maxBytes: CHUNK_BYTES });
+  const probeArgs = ["-c", REMOTE_PROBE_SMALL, "loupe-remote", src, String(CHUNK_BYTES)];
+  if (cand) probeArgs.push(String(Math.floor(Number(cand.mtimeSec))), String(Number(cand.bytes)));
+  let probe = await exec("sh", probeArgs,
     { on: machine, timeout: timeoutFor(deadlineMs, 20000) });
   if (probe.code === 4) {
     // Large file chunk path: first get the real size, then read bounded chunks.
@@ -999,10 +1132,40 @@ async function stageRemote(target, deps, cacheDir, deadlineMs) {
     return { cacheFile: bigMeta.format === "mp4" && altCacheFile ? altCacheFile : cacheFile, info, meta: { ...bigMeta, bytes: total.length }, bytes: total };
   }
   if (probe.code !== 0) throw new Error("remote image not found or unreadable");
-  const head = probe.stdout.split("\n")[0];
-  const b64 = probe.stdout.slice(head.length + 1);
-  const info = statLine(head + "\n");
+  let head = probe.stdout.split("\n")[0];
+  let b64 = probe.stdout.slice(head.length + 1);
+  let info = statLine(head + "\n");
   if (!info) throw new Error("could not stat remote image");
+  if (b64.trim() === "#hit") {
+    const cacheFile = makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size });
+    const altCacheFile = extOf(src) === "mp4" ? null
+      : makeCacheFileName({ kind: "file", machine, pathOrUrl: src, mtimeSec: info.mtimeSec, size: info.size, formatExt: "mp4" });
+    const hitName = cand && (cand.cacheFile === cacheFile || (altCacheFile && cand.cacheFile === altCacheFile))
+      ? cand.cacheFile : null;
+    if (hitName) {
+      const hitDest = `${cacheDir}/${hitName}`;
+      if (await fs.exists(hitDest)) {
+        if (target.force !== true) {
+          const fast = await tryFastCacheHit(fs, deps.appHomeDir, hitName, info);
+          if (fast && (hitName !== altCacheFile || fast.meta?.format === "mp4")) return fast;
+        }
+        try {
+          const m = await validateImage(fs, hitDest);
+          const formatOk = hitName === altCacheFile
+            ? m.format === "mp4"
+            : !(m.format === "mp4" && !cacheFile.endsWith(".mp4"));
+          if (m && m.bytes === info.size && formatOk) return { cacheFile: hitName, info, meta: m, tmp: null };
+        } catch (_) { /* corrupt / vanished hit: fall back to full remote transfer */ }
+      }
+    }
+    probe = await exec("sh", ["-c", REMOTE_PROBE_SMALL, "loupe-remote", src, String(CHUNK_BYTES)],
+      { on: machine, timeout: timeoutFor(deadlineMs, 20000) });
+    if (probe.code !== 0) throw new Error("remote image not found or unreadable");
+    head = probe.stdout.split("\n")[0];
+    b64 = probe.stdout.slice(head.length + 1);
+    info = statLine(head + "\n");
+    if (!info) throw new Error("could not stat remote image");
+  }
   const bytes = base64ToBytes(b64);
   if (bytes.length !== info.size) throw new Error("remote transfer length mismatch");
   const meta = parseImageMeta(bytes);

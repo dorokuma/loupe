@@ -310,12 +310,15 @@ export function extractTerminalImageRefs(rawText, { cwd = null, homeDir = "", ap
     // 2) file:// URIs and http(s) URLs anywhere
     for (const m of line.matchAll(/file:\/\/[^\s`"')\]]+/gi)) addRef(m[0], refLine);
     for (const m of line.matchAll(/https?:\/\/[^\s`"')\]]+/gi)) addRef(m[0], refLine);
-    // 3) Backtick-quoted, double/single-quoted absolute or relative image paths
-    for (const m of line.matchAll(/[`"']([^`"'\s]+\.(?:png|jpe?g|webp|gif|svg|mp4))[`"']/gi)) addRef(m[1], refLine);
+    // 3) Quote-matched paths: allow spaces ONLY when starting like a real path
+    //    (/, ~/, ./, ../, C:\), while keeping space-free relative names.
+    for (const m of line.matchAll(/`((?:(?:\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/])[^`\r\n]+|[^`\r\n\s]+)\.(?:png|jpe?g|webp|gif|svg|mp4))`/gi)) addRef(m[1], refLine);
+    for (const m of line.matchAll(/"((?:(?:\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/])[^"\r\n]+|[^"\r\n\s]+)\.(?:png|jpe?g|webp|gif|svg|mp4))"/gi)) addRef(m[1], refLine);
+    for (const m of line.matchAll(/'((?:(?:\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/])[^'\r\n]+|[^'\r\n\s]+)\.(?:png|jpe?g|webp|gif|svg|mp4))'/gi)) addRef(m[1], refLine);
     // 4a) Bare Windows drive paths: C:\dir\img.png (or C:/dir/img.png)
     for (const m of line.matchAll(/[A-Za-z]:\\(?:[\w\-.() ]+(?:\\|\/))+[\w\-. ]+\.(?:png|jpe?g|webp|gif|svg|mp4)/gi)) addRef(m[0], refLine);
-    // 4b) Bare absolute paths or paths containing '/' with an image extension
-    for (const m of line.matchAll(/(?:^|[\s(,=])((?:\/|\.{1,2}\/|[\w.-]+\/)[\w.\/-]+\.(?:png|jpe?g|webp|gif|svg|mp4))/gi)) addRef(m[1], refLine);
+    // 4b) Bare absolute, ~/, or relative paths containing '/' (Unicode/CJK safe)
+    for (const m of line.matchAll(/(?:^|[\s(,=])((?:\/|~\/|\.{1,2}\/|[^\s`"'()[\],=<>:]+\/)[^\s`"'()[\],=<>:]+\.(?:png|jpe?g|webp|gif|svg|mp4))/gi)) addRef(m[1], refLine);
   }
 
   function addRef(raw, atLine) {
@@ -343,7 +346,7 @@ function isOpenPathPrefix(text) {
   // Only join a wrapped *filesystem path* that ends mid-segment (ends with '/'
   // or a partial filename). A complete URL already ends at its own line.
   if (/^https?:\/\//i.test(t) || /\.(?:png|jpe?g|webp|gif|svg|mp4)$/i.test(t)) return false;
-  return /(?:file:\/\/|\/|(?:^|[\s(,=])[\w.-]+\/|[A-Za-z]:\\)/.test(t) && !/[\s>)"'`]$/.test(t);
+  return /(?:file:\/\/|\/|~\/|(?:^|[\s(,=])[\w.-]+\/|[A-Za-z]:\\)/.test(t) && !/[\s>)"'`]$/.test(t);
 }
 
 /**
@@ -380,6 +383,7 @@ export function parseFindLine(line) {
 const PRUNE_GROUP = [
   "-name", ".system_generated", "-o", "-name", ".user_uploaded", "-o",
   "-name", "node_modules", "-o", "-name", ".git", "-o", "-name", ".cache", "-o",
+  "-name", ".venv", "-o", "-name", "venv", "-o",
   "-name", "vendor", "-o", "-name", "target", ")", "-prune", "-o",
 ];
 const NAME_GROUP = [
@@ -389,14 +393,16 @@ const NAME_GROUP = [
 
 /**
  * Build the POSIX `find` argv directly: NO `sh -c` at all, so parentheses /
- * quotes are real find primitives and never shell syntax. The directory is
- * argv[0] (after `find`), passed verbatim — a directory named `$(touch …)` is
- * inert. `style` picks the metadata emitter:
+ * quotes are real find primitives and never shell syntax. `-H` follows only
+ * symlinked scan roots without descending into nested symlinks. The directory
+ * is argv[1] (after `find -H`), passed verbatim — a directory named `$(touch …)`
+ * is inert. `style` picks the metadata emitter:
  *   "gnu"        `-exec stat -c` (GNU/Linux: birth, mtime, size, path)
  *   "bsd-remote" `-exec stat -f` (macOS/BSD: birth, mtime, size, path)
  */
 export function buildFindArgs(dir, maxDepth, days, style = "gnu") {
   const head = [
+    "-H",
     String(dir),
     "-maxdepth", String(maxDepth),
     "(", ...PRUNE_GROUP,
@@ -514,22 +520,26 @@ export function buildWindowsScanCommand(dirs, days, maxDepth) {
     "$o=@();",
     "try{$o=$a|ConvertFrom-Json}catch{$o=$null};",
     "if($null -eq $o){exit 0};",
-    "$ex=@('.system_generated','.user_uploaded','node_modules','.git','.cache','vendor','target');",
+    "$ex=@('.system_generated','.user_uploaded','node_modules','.git','.cache','.venv','venv','vendor','target');",
     "$ext=@('.png','.jpg','.jpeg','.webp','.gif','.svg','.mp4');",
     "$cut=(Get-Date).AddDays(-[double]$o.days);",
+    "$maxD=[int]$o.depth;",
     "$roots=@($o.dirs)|ForEach-Object{ if($_ -eq '$env:TEMP' -and $env:TEMP){$env:TEMP}elseif($_ -like '\\$env:*'){''}else{$_} };",
     "$roots=$roots|Where-Object{$_};",
-    "foreach($dir in $roots){",
-    "  if(-not (Test-Path -LiteralPath $dir)){continue};",
+    "$q=New-Object 'System.Collections.Generic.Queue[object]';",
+    "foreach($dir in $roots){ if(Test-Path -LiteralPath $dir){ $q.Enqueue(@($dir,0)) } }",
+    "while($q.Count -gt 0){",
+    "  $item=$q.Dequeue(); $p=$item[0]; $d=[int]$item[1];",
     "  try{",
-    "    Get-ChildItem -LiteralPath $dir -Recurse -File -Depth ([int]$o.depth) -Force -ErrorAction SilentlyContinue|",
-    "      Where-Object{",
-    "        ($ex -notcontains $_.Directory.Parent.Name) -and",
-    "        ($ext -contains $_.Extension.ToLower()) -and",
-    "        ($_.LastWriteTime -ge $cut)",
-    "      }|ForEach-Object{",
+    "    Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue|ForEach-Object{",
+    "      if($_.PSIsContainer){",
+    "        if(($d+1) -lt $maxD -and ($ex -notcontains $_.Name) -and (($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0)){",
+    "          $q.Enqueue(@($_.FullName,($d+1)))",
+    "        }",
+    "      }elseif(($ext -contains $_.Extension.ToLower()) -and ($_.LastWriteTime -ge $cut)){",
     "        '{0}\t{1}\t{2}\t{3}' -f [Math]::Floor(($_.CreationTimeUtc-[DateTime]'1970-01-01').TotalSeconds),[Math]::Floor(($_.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds),$_.Length,$_.FullName",
-    "      };",
+    "      }",
+    "    };",
     "  }catch{ }",
     "}",
   ].join("\n");
