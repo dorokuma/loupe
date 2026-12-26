@@ -249,11 +249,25 @@ export function normalizePath(path) {
   return "/" + out.join("/");
 }
 
-/** Lexical normalization of a forward-slash Windows drive path (`C:/a/./b`). */
+const EXCLUDED_DIR_NAMES = [
+  ".system_generated",
+  ".user_uploaded",
+  "node_modules",
+  ".git",
+  ".cache",
+  ".venv",
+  "venv",
+  "target",
+  "vendor",
+];
+const EXCLUDED_DIR_SEGMENTS = EXCLUDED_DIR_NAMES.map((name) => `/${name}/`);
+
+/** Lexical normalization of a Windows drive path (`C:\a\./b` or `C:/a/./b`). */
 export function normalizeWindowsPath(path) {
-  if (typeof path !== "string" || !/^[A-Za-z]:\//.test(path)) return path;
-  const drive = path.slice(0, 3); // "C:/"
-  const parts = path.slice(3).split("/");
+  if (typeof path !== "string" || !/^[A-Za-z]:[\\/]/.test(path)) return path;
+  const slashPath = path.replace(/\\/g, "/");
+  const drive = slashPath.slice(0, 3); // "C:/"
+  const parts = slashPath.slice(3).split("/");
   const out = [];
   for (const part of parts) {
     if (!part || part === ".") continue;
@@ -263,18 +277,38 @@ export function normalizeWindowsPath(path) {
   return drive + out.join("/");
 }
 
+/** Unified comparison path normalization for POSIX and Windows paths (slashes + lowercase drive). */
+function foldPath(p) {
+  if (typeof p !== "string") return "";
+  if (/^[A-Za-z]:[\\/]/.test(p)) {
+    const norm = normalizeWindowsPath(p);
+    return norm.charAt(0).toLowerCase() + norm.slice(1);
+  }
+  return normalizePath(p);
+}
+
+function isSameOrInsideDir(targetFold, dirFold, caseInsensitive) {
+  if (!targetFold || !dirFold) return false;
+  const t = caseInsensitive ? targetFold.toLowerCase() : targetFold;
+  const d = caseInsensitive ? dirFold.toLowerCase() : dirFold;
+  const prefix = d.endsWith("/") ? d : d + "/";
+  return t === d || t.indexOf(prefix) === 0;
+}
+
 /** Exclusion rules for agent-internal image directories (POSIX and Windows). */
 export function isExcludedAgentImage(absPath, { homeDir = "", appHomeDir = "" } = {}) {
   if (typeof absPath !== "string") return true;
-  const p = /^[A-Za-z]:\//.test(absPath) ? normalizeWindowsPath(absPath) : normalizePath(absPath);
-  const segments = ["/.system_generated/", "/.user_uploaded/", "/node_modules/", "/.git/", "/.cache/", "/.venv/", "/venv/", "/target/", "/vendor/"];
-  for (const seg of segments) if (p.indexOf(seg) >= 0) return true;
-  for (const seg of ["\\.system_generated\\", "\\.user_uploaded\\", "\\node_modules\\", "\\.git\\"]) {
-    if (p.indexOf(seg) >= 0) return true;
-  }
+  const p = foldPath(absPath);
+  const isWin = /^[a-z]:\//.test(p);
+  const segTarget = isWin ? p.toLowerCase() : p;
+  for (const seg of EXCLUDED_DIR_SEGMENTS) if (segTarget.indexOf(seg) >= 0) return true;
   if (p.indexOf("/tmp/herdr-") === 0 || p.indexOf("/tmp/dispatch-") === 0 || p.indexOf("/tmp/hm-") === 0 || p.indexOf("/tmp/lp-") === 0) return true;
-  if (homeDir && p.indexOf(normalizePath(homeDir) + "/.local/state/herdr-core/") === 0) return true;
-  if (appHomeDir && (p === normalizePath(appHomeDir) || p.indexOf(normalizePath(appHomeDir) + "/") === 0)) return true;
+  if (homeDir) {
+    const h = foldPath(homeDir);
+    const herdrState = (h.endsWith("/") ? h : h + "/") + ".local/state/herdr-core";
+    if (isSameOrInsideDir(p, herdrState, isWin)) return true;
+  }
+  if (appHomeDir && isSameOrInsideDir(p, foldPath(appHomeDir), isWin)) return true;
   return false;
 }
 
@@ -378,9 +412,8 @@ export function parseFindLine(line) {
 
 /** The prune group shared by every `find` branch (real argv primitives). */
 const PRUNE_GROUP = [
-  "-name", ".system_generated", "-o", "-name", ".user_uploaded", "-o",
-  "-name", "node_modules", "-o", "-name", ".git", "-o", "-name", ".cache", "-o",
-  "-name", "vendor", "-o", "-name", "target", ")", "-prune", "-o",
+  ...EXCLUDED_DIR_NAMES.flatMap((name, idx) => (idx === 0 ? ["-name", name] : ["-o", "-name", name])),
+  ")", "-prune", "-o",
 ];
 const NAME_GROUP = [
   "-iname", "*.png", "-o", "-iname", "*.jpg", "-o", "-iname", "*.jpeg", "-o",
@@ -447,25 +480,32 @@ async function runFind(exec, dir, depth, days, { on, isRemote, platform }) {
 async function scanDirs(exec, dirs, { maxDepth, days, on = null, fs = null, homeDir, appHomeDir, scanHomeDir = null, platform = "linux", tmpDirs = null }) {
   const results = [];
   const isRemote = on != null;
+  const appFold = appHomeDir ? foldPath(appHomeDir) : "";
+  const homeFold = scanHomeDir != null && scanHomeDir !== "" ? foldPath(scanHomeDir) : "";
   for (const rawDir of dirs) {
     if (!rawDir) continue;
-    if (/^[A-Za-z]:[\\/]/.test(rawDir)) {
-      if (isRemote) continue;
+    const isWinDir = /^[A-Za-z]:[\\/]/.test(rawDir);
+    if (isWinDir && isRemote) continue;
+    const dir = isWinDir ? normalizeWindowsPath(rawDir) : normalizePath(rawDir);
+    if (!dir || dir === "/" || /^[A-Za-z]:\/$/.test(dir) || dir.indexOf("\u0000") >= 0) continue;
+    if (dir.indexOf(HOME_PLACEHOLDER) >= 0) continue;
+    const dirFold = foldPath(dir);
+    if (appFold && isSameOrInsideDir(dirFold, appFold, isWinDir)) continue;
+    const isHomeRoot = Boolean(homeFold) && (isWinDir
+      ? dirFold.toLowerCase() === homeFold.toLowerCase()
+      : dirFold === homeFold);
+    const depth = isHomeRoot ? 1 : maxDepth;
+    if (isWinDir) {
       if (fs && typeof fs.exists === "function") {
         try { if (!(await fs.exists(rawDir))) continue; } catch (_) { /* probe failed: attempt scan */ }
       }
-      const win = await scanDirsWindows(exec, [rawDir], { maxDepth, days, homeDir, appHomeDir });
+      const win = await scanDirsWindows(exec, [rawDir], { maxDepth: depth, days, homeDir, appHomeDir });
       for (const e of win) results.push(e);
       continue;
     }
-    const dir = normalizePath(rawDir);
-    if (!dir || dir === "/" || dir.indexOf("\u0000") >= 0) continue;
-    if (dir.indexOf(HOME_PLACEHOLDER) >= 0) continue;
-    if (appHomeDir && dir.indexOf(normalizePath(appHomeDir) + "/") === 0) continue;
     if (!isRemote && fs && typeof fs.exists === "function") {
       try { if (!(await fs.exists(dir))) continue; } catch (_) { /* probe failed: attempt scan */ }
     }
-    const depth = scanHomeDir != null && dir === normalizePath(scanHomeDir) ? 1 : maxDepth;
     try {
       const res = await runFind(exec, dir, depth, days, { on, isRemote, platform });
       if (res.code !== 0) continue;
@@ -482,7 +522,7 @@ async function scanDirs(exec, dirs, { maxDepth, days, on = null, fs = null, home
   if (!isRemote && platform === "macos" && Array.isArray(tmpDirs)) {
     for (const alt of tmpDirs) {
       const dir = normalizePath(alt);
-      if (appHomeDir && dir.indexOf(normalizePath(appHomeDir) + "/") === 0) continue;
+      if (appFold && isSameOrInsideDir(foldPath(dir), appFold, false)) continue;
       if (fs && typeof fs.exists === "function") {
         try { if (!(await fs.exists(dir))) continue; } catch (_) { /* probe failed: attempt scan */ }
       }
@@ -508,29 +548,38 @@ async function scanDirs(exec, dirs, { maxDepth, days, on = null, fs = null, home
  */
 export function buildWindowsScanCommand(dirs, days, maxDepth) {
   const payload = utf8ToBase64(JSON.stringify({ dirs, days, depth: maxDepth }));
+  const exList = EXCLUDED_DIR_NAMES.map((name) => `'${psQuote(name)}'`).join(",");
   return [
     "[Console]::OutputEncoding=[Text.Encoding]::UTF8;",
     `$a=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(payload)}'));`,
-    "$o=@();",
+    "$o=$null;",
     "try{$o=$a|ConvertFrom-Json}catch{$o=$null};",
     "if($null -eq $o){exit 0};",
-    "$ex=@('.system_generated','.user_uploaded','node_modules','.git','.cache','vendor','target');",
+    `$ex=@(${exList});`,
     "$ext=@('.png','.jpg','.jpeg','.webp','.gif','.svg','.mp4');",
     "$cut=(Get-Date).AddDays(-[double]$o.days);",
+    "$max=[int]$o.depth;if($max -lt 1){exit 0};",
     "$roots=@($o.dirs)|ForEach-Object{ if($_ -eq '$env:TEMP' -and $env:TEMP){$env:TEMP}elseif($_ -like '\\$env:*'){''}else{$_} };",
     "$roots=$roots|Where-Object{$_};",
     "foreach($dir in $roots){",
-    "  if(-not (Test-Path -LiteralPath $dir)){continue};",
-    "  try{",
-    "    Get-ChildItem -LiteralPath $dir -Recurse -File -Depth ([int]$o.depth) -Force -ErrorAction SilentlyContinue|",
-    "      Where-Object{",
-    "        ($ex -notcontains $_.Directory.Parent.Name) -and",
-    "        ($ext -contains $_.Extension.ToLower()) -and",
-    "        ($_.LastWriteTime -ge $cut)",
-    "      }|ForEach-Object{",
-    "        '{0}\t{1}\t{2}\t{3}' -f [Math]::Floor(($_.CreationTimeUtc-[DateTime]'1970-01-01').TotalSeconds),[Math]::Floor(($_.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds),$_.Length,$_.FullName",
-    "      };",
-    "  }catch{ }",
+    "  if(-not (Test-Path -LiteralPath $dir -PathType Container)){continue};",
+    "  $bn=[IO.Path]::GetFileName($dir.TrimEnd('\\','/'));",
+    "  if($bn -and ($ex -contains $bn.ToLower())){continue};",
+    "  $q=New-Object Collections.Queue;",
+    "  $q.Enqueue(@($dir,1));",
+    "  while($q.Count -gt 0){",
+    "    $cur=$q.Dequeue();$p=$cur[0];$lvl=[int]$cur[1];",
+    "    try{",
+    "      foreach($it in (Get-ChildItem -LiteralPath $p -Force -ErrorAction SilentlyContinue)){",
+    "        if($null -eq $it){continue};",
+    "        if($it.PSIsContainer){",
+    "          if(($lvl -lt $max) -and ($ex -notcontains $it.Name.ToLower())){$q.Enqueue(@($it.FullName,($lvl+1)))};",
+    "        }elseif(($ext -contains $it.Extension.ToLower()) -and ($it.LastWriteTime -ge $cut)){",
+    "          '{0}\t{1}\t{2}\t{3}' -f [Math]::Floor(($it.CreationTimeUtc-[DateTime]'1970-01-01').TotalSeconds),[Math]::Floor(($it.LastWriteTimeUtc-[DateTime]'1970-01-01').TotalSeconds),$it.Length,$it.FullName",
+    "        }",
+    "      }",
+    "    }catch{ }",
+    "  }",
     "}",
   ].join("\n");
 }
@@ -656,14 +705,7 @@ export async function discoverRecentImages({
   }
   const machine = focusCtx.machine ?? null;
   const isWindows = machine === null && platform === "windows";
-  const foldPath = (p) => {
-    if (typeof p !== "string") return "";
-    if (/^[A-Za-z]:[\\/]/.test(p)) {
-      const norm = normalizeWindowsPath(p.replace(/\\/g, "/"));
-      return norm.charAt(0).toLowerCase() + norm.slice(1);
-    }
-    return normalizePath(p);
-  };
+
   const dedupeKey = (m, p) => `${m ?? "local"}|${foldPath(p)}`;
 
   const cwdMap = new Map();
@@ -915,7 +957,7 @@ export async function discoverRecentImages({
   const discoverCwd = async () => {
     if (currentOnly) return [];
     const cwd = focusCtx.cwd
-      ? (/^[A-Za-z]:[\\/]/.test(focusCtx.cwd) ? focusCtx.cwd.replace(/\\/g, "/") : normalizePath(focusCtx.cwd))
+      ? (/^[A-Za-z]:[\\/]/.test(focusCtx.cwd) ? normalizeWindowsPath(focusCtx.cwd) : normalizePath(focusCtx.cwd))
       : null;
     const cwdIsRootish = cwd && (cwd === "/" || /^([A-Za-z]:\/)?$/.test(cwd));
     if (!cwd || cwdIsRootish || cwd === "/tmp") return [];

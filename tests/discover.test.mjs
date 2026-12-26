@@ -1208,3 +1208,127 @@ test("batchStatFiles chunks >64 paths, drops newline-injected paths, and Windows
   assert.equal(map.size, 70, "unrequested tabless stdout noise ignored");
 });
 
+test("Windows path exclusion: backslash paths match appHomeDir, homeDir state, and all 9 excluded dirs", () => {
+  const opts = {
+    homeDir: "C:\\Users\\alice",
+    appHomeDir: "C:\\Users\\alice\\AppData\\Roaming\\herdr",
+  };
+  assert.equal(normalizeWindowsPath("C:\\Users\\alice\\..\\bob\\./img.png"), "C:/Users/bob/img.png");
+  // appHomeDir self-cache exclusion across backslash/slash and drive letter case
+  assert.equal(
+    isExcludedAgentImage("C:\\Users\\alice\\AppData\\Roaming\\herdr\\data\\loupe\\img-01.png", opts),
+    true,
+    "Windows backslash path inside appHomeDir must be excluded",
+  );
+  assert.equal(
+    isExcludedAgentImage("c:\\users\\alice\\appdata\\roaming\\herdr\\data\\loupe\\img-02.png", opts),
+    true,
+    "Windows drive/segment case differences still match appHomeDir",
+  );
+  assert.equal(
+    isExcludedAgentImage("C:\\Users\\alice\\AppData\\Roaming\\herdr-other\\img.png", opts),
+    false,
+    "sibling directory with shared prefix is not excluded",
+  );
+  // homeDir herdr-core state dir on Windows
+  assert.equal(
+    isExcludedAgentImage("c:\\Users\\alice\\.local\\state\\herdr-core\\default\\a.png", opts),
+    true,
+    "Windows homeDir .local/state/herdr-core excluded",
+  );
+  // All 9 excluded directory segments work with native Windows backslashes
+  for (const seg of [".system_generated", ".user_uploaded", "node_modules", ".git", ".cache", ".venv", "venv", "target", "vendor"]) {
+    assert.equal(
+      isExcludedAgentImage(`C:\\repo\\${seg}\\a.png`, opts),
+      true,
+      `Windows backslash path in ${seg} must be excluded`,
+    );
+  }
+  assert.equal(isExcludedAgentImage("C:\\repo\\src\\chart.png", opts), false);
+});
+
+test("local Windows scanDirs enforces appHomeDir skip and scanHomeDir depth=1 before PowerShell", async () => {
+  const decodePayload = (script) => {
+    const m = String(script).match(/FromBase64String\('([^']+)'\)/);
+    assert.ok(m, "Base64 payload present in PowerShell script");
+    return JSON.parse(Buffer.from(m[1], "base64").toString("utf8"));
+  };
+
+  // 1) cwd === homeDir on Windows -> depth clamped to 1 (not 3)
+  const homePayloads = [];
+  await discoverRecentImages({
+    exec: async (cmd, args) => {
+      if (cmd === "powershell.exe") homePayloads.push(decodePayload(args[3]));
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    homeDir: "C:\\Users\\alice",
+    appHomeDir: "C:\\Users\\alice\\AppData\\Roaming\\herdr",
+    platform: "windows",
+    focusCtx: { terminal: null, machine: null, cwd: "c:\\Users\\alice\\" },
+  });
+  const cwdHome = homePayloads.find((p) => p.dirs.some((d) => /alice$/i.test(d)));
+  assert.ok(cwdHome, "Windows home cwd scan issued");
+  assert.equal(cwdHome.depth, 1, "Windows home root cwd clamps scan depth to 1");
+
+  // 2) cwd inside appHomeDir on Windows -> skipped completely before PowerShell
+  const appPayloads = [];
+  await discoverRecentImages({
+    exec: async (cmd, args) => {
+      if (cmd === "powershell.exe") appPayloads.push(decodePayload(args[3]));
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    homeDir: "C:\\Users\\alice",
+    appHomeDir: "C:\\Users\\alice\\AppData\\Roaming\\herdr",
+    platform: "windows",
+    focusCtx: { terminal: null, machine: null, cwd: "C:\\Users\\alice\\AppData\\Roaming\\herdr\\data\\loupe" },
+  });
+  assert.equal(
+    appPayloads.some((p) => p.dirs.some((d) => /herdr/i.test(d))),
+    false,
+    "Windows cwd inside appHomeDir must never invoke PowerShell scan",
+  );
+
+  // 3) cwd is ancestor of appHomeDir -> returned files inside appHomeDir are still filtered out
+  const items = plain(await discoverRecentImages({
+    exec: async (cmd, args) => {
+      if (cmd === "powershell.exe") {
+        const p = decodePayload(args[3]);
+        if (p.dirs.some((d) => /Roaming$/i.test(d))) {
+          return {
+            code: 0,
+            stdout: [
+              "1700000100\t1700000100\t100\tC:\\Users\\alice\\AppData\\Roaming\\herdr\\data\\loupe\\cached.png",
+              "1700000200\t1700000200\t200\tC:\\Users\\alice\\AppData\\Roaming\\other\\real.png",
+            ].join("\n"),
+            stderr: "",
+          };
+        }
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    },
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    homeDir: "C:\\Users\\alice",
+    appHomeDir: "C:\\Users\\alice\\AppData\\Roaming\\herdr",
+    platform: "windows",
+    focusCtx: { terminal: null, machine: null, cwd: "C:\\Users\\alice\\AppData\\Roaming" },
+  }));
+  const paths = items.map((x) => x.pathOrUrl);
+  assert.ok(!paths.some((p) => /data\\loupe/i.test(p)), "Loupe own cache file excluded from Windows CWD results");
+  assert.ok(paths.includes("C:\\Users\\alice\\AppData\\Roaming\\other\\real.png"), "sibling file kept");
+});
+
+test("buildWindowsScanCommand prunes directories level-by-level with full 9-dir $ex and no Directory.Parent.Name bug", () => {
+  const script = buildWindowsScanCommand(["C:\\repo"], 7, 3);
+  for (const name of [".system_generated", ".user_uploaded", "node_modules", ".git", ".cache", ".venv", "venv", "target", "vendor"]) {
+    assert.ok(script.includes(`'${name}'`), `PowerShell $ex includes ${name}`);
+  }
+  assert.ok(!script.includes("Directory.Parent.Name"), "no buggy Directory.Parent.Name filter");
+  assert.ok(!script.includes("-Recurse"), "uses explicit level-by-level queue pruning instead of unpruned -Recurse");
+  assert.ok(script.includes("Collections.Queue") && script.includes("$it.PSIsContainer") && script.includes("$ex -notcontains $it.Name.ToLower()"),
+    "prunes excluded subdirectories before enqueuing them");
+  // POSIX buildFindArgs also prunes .venv and venv
+  const posixArgs = plain(buildFindArgs("/repo", 3, 7));
+  assert.ok(posixArgs.includes(".venv") && posixArgs.includes("venv"), "POSIX find prune group also includes .venv and venv");
+});
