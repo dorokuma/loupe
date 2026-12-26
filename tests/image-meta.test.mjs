@@ -92,11 +92,15 @@ test("FNV-1a 64 matches BigInt reference (incl. UTF-8)", () => {
   }
 });
 
-test("base64ToBytes decodes standard base64 without Buffer", () => {
-  for (const s of ["", "ab", "abc", "abcd", "iVBORw0KGgo=", "aGVsbG8="]) {
-    assert.deepEqual(Array.from(base64ToBytes(s)), Array.from(Buffer.from(s, "base64")), s);
+test("base64ToBytes decodes standard and multiline base64 without Buffer", () => {
+  for (const s of ["", "ab", "abc", "abcd", "iVBORw0KGgo=", "aGVsbG8=", "YWJj\nZGVm", "YWJ\n=", "YW\r\nJj\t ZGVm\n"]) {
+    assert.deepEqual(Array.from(base64ToBytes(s)), Array.from(Buffer.from(s, "base64")), JSON.stringify(s));
   }
   assert.throws(() => base64ToBytes("a"), /invalid length/);
+  assert.throws(() => base64ToBytes("YW=a"), /invalid character/);
+  assert.throws(() => base64ToBytes("YWJ==="), /invalid length/);
+  assert.throws(() => base64ToBytes("YWJ=="), /invalid length/);
+  assert.throws(() => base64ToBytes("Y==="), /invalid length/);
 });
 
 test("parseImageMeta handles PNG, GIF, WebP, JPEG and SVG", () => {

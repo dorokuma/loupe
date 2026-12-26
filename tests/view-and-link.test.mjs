@@ -350,7 +350,7 @@ test("MP4 external open: refresh selection change, clearCache and deleteOne rele
   let round = 0, gateHit = 0, hold = false, releaseHold = null;
   const launches = [];
   const exec = async (cmd, args) => {
-    if (cmd === "find" && args[0] === "/proj") {
+    if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") {
       round++;
       if (round === 1) return { code: 0, stdout: "200.0\t100\t/proj/slow.mp4\n100.0\t100\t/proj/other.png\n", stderr: "" };
       return { code: 0, stdout: "300.0\t100\t/proj/other.png\n250.0\t100\t/proj/second.mp4\n200.0\t100\t/proj/third.mp4\n", stderr: "" };
@@ -901,7 +901,7 @@ test("main.js: PanelMode refresh() actually routes remote scans to the focused m
     spaces: () => [{ id: "s1", machine: "vps/t7" }],
     hc: async () => ({ code: 0, stdout: "" }),
     exec: async (cmd, args, opts) => {
-      execCalls.push({ cmd, dir: args[0], on: opts?.on || null, marker: args[2] });
+      execCalls.push({ cmd, dir: cmd === "find" && args[0] === "-H" ? args[1] : args[0], on: opts?.on || null, marker: args[2] });
       if (cmd === "sh") return { code: 0, stdout: "/home/remote\n", stderr: "" };
       return { code: 0, stdout: "", stderr: "" };
     },
@@ -1162,7 +1162,7 @@ function shownItem(entry = WINDOW_A) {
 
 function windowExec(store, find = () => "") {
   return execWithPng(store, PNG, { custom(cmd, args) {
-    if (cmd === "find") return stdout(find(args[0]));
+    if (cmd === "find") return stdout(find(args[0] === "-H" ? args[1] : args[0]));
     if (cmd === "sh" && args[2] === "loupe-term-stat") return { code: 1, stdout: "", stderr: "" };
     if (cmd === "sh" && args[1] === 'printf "%s" "$HOME"') return stdout("/remote-home");
     throw new Error("unexpected exec " + cmd);
@@ -2509,7 +2509,7 @@ test("main.js PanelMode: failed preview shows error message instead of infinite 
   store.set("/proj", true);
   let scanRound = 0;
   const exec = async (cmd, args) => {
-    if (cmd === "find" && args[0] === "/proj") {
+    if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") {
       scanRound++;
       if (scanRound === 1) return { code: 0, stdout: "200.0\t100\t/proj/a.png\n100.0\t100\t/proj/b.png\n", stderr: "" };
       return { code: 0, stdout: "300.0\t100\t/proj/new.png\n200.0\t100\t/proj/a.png\n100.0\t100\t/proj/b.png\n", stderr: "" };
@@ -2891,6 +2891,12 @@ test("main.js: Reveal opens local files (macOS/Windows/Linux), URLs (cx.open_url
       assert.ok(psCmd.includes(`FromBase64String('${b64}')`), "windows reveal passes comma path via Base64");
       assert.ok(psCmd.includes("Start-Process -FilePath 'explorer.exe'") && psCmd.includes("exit 0"), "windows reveal wraps explorer.exe /select and exits 0");
       assert.equal(herdr.calls.some(([c]) => c === "notify"), false, "comma path on windows produces zero warning");
+    } else if (platform === "linux") {
+      assert.equal(execCalls[0][0], "sh", "linux reveal runs via detached shell wrapper");
+      assert.equal(execCalls[0][1][0], "-c");
+      assert.ok(execCalls[0][1][1].includes('xdg-open "$d" </dev/null >/dev/null 2>&1 &'), "linux reveal detaches xdg-open stdio");
+      assert.equal(execCalls[0][1][2], "loupe-reveal-dir");
+      assert.equal(execCalls[0][1][3], expArgs[0], "linux reveal passes parent dir positionally");
     } else {
       assert.deepEqual(execCalls[0].slice(0, 2), [expCmd, expArgs], `${platform} reveal command`);
     }
@@ -3083,9 +3089,9 @@ test("main.js PanelMode: one-click scope toggle defaults to All, switches to Cur
     setShared: (k, v) => { herdr.calls.push(["setShared", k, v]); if (k === "loupe.scope") savedScope = v; },
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
     exec: async (cmd, args) => {
-      if (cmd === "find" && args[0] === "/proj") return { code: 0, stdout: "1700000100\t1700000100\t10\t/proj/other.png\n", stderr: "" };
-      if (cmd === "find" && args[0] === `${brain}/${cCur}`) return { code: 0, stdout: `1700000200\t1700000200\t10\t${brain}/${cCur}/fig.png\n`, stderr: "" };
-      if (cmd === "find" && args[0] === brain) return { code: 0, stdout: `1700000200\t1700000200\t10\t${brain}/${cCur}/fig.png\n`, stderr: "" };
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") return { code: 0, stdout: "1700000100\t1700000100\t10\t/proj/other.png\n", stderr: "" };
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === `${brain}/${cCur}`) return { code: 0, stdout: `1700000200\t1700000200\t10\t${brain}/${cCur}/fig.png\n`, stderr: "" };
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === brain) return { code: 0, stdout: `1700000200\t1700000200\t10\t${brain}/${cCur}/fig.png\n`, stderr: "" };
       return { code: 0, stdout: "", stderr: "" };
     },
     nextCommand: () => {
@@ -3219,7 +3225,7 @@ test("main.js PanelMode: explicit refresh and scope commands work when window is
   store.set("/proj/pic.png", PNG);
   const exec = execWithPng(store, PNG, {
     custom: async (cmd, args) => {
-      if (cmd === "find" && args[0] === "/proj") return { code: 0, stdout: "1700000100\t1700000100\t26\t/proj/pic.png\n", stderr: "" };
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") return { code: 0, stdout: "1700000100\t1700000100\t26\t/proj/pic.png\n", stderr: "" };
       return { code: 0, stdout: "", stderr: "" };
     },
   });
@@ -3307,7 +3313,7 @@ test("main.js PanelMode: in-place v1->v2 overwrite refreshes inline preview and 
     terminals: () => [{ address: "t-zsh", state: "live", cwd: "/proj", program: dirtyProg }],
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
     exec: async (cmd, args) => {
-      if (cmd === "find" && args[0] === "/proj") {
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") {
         return { code: 0, stdout: `${fileMtime}\t${fileMtime}\t${currentBytes.length}\t/proj/plot.png\n`, stderr: "" };
       }
       if (cmd === "sh" && args[2] === "loupe-alloc") {
@@ -3471,7 +3477,7 @@ test("main.js PanelMode: row switching and scope toggle stay on fast-hit while R
     spaces: () => [{ id: "s1", machine: null }],
     hc: async () => { hcCount++; return { code: 0, stdout: "", stderr: "" }; },
     exec: async (cmd, args) => {
-      if (cmd === "find" && args[0] === "/proj") {
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") {
         return {
           code: 0,
           stdout: `1700002000\t1700002000\t${PNG.length}\t${pathA}\n1700001000\t1700001000\t${PNG_B.length}\t${pathB}\n`,
@@ -3602,5 +3608,111 @@ test("main.js PanelMode: row switching and scope toggle stay on fast-hit while R
   assert.equal(writes(), 3, "forced refresh re-commits index.json within 60s");
   assert.equal(inst.panelMode.preview.cachedAt, now);
   assert.equal(copies, 2, "valid cached copy is reused without another transfer");
+});
+
+test("main.js: clearCache/deleteOne update items, listScroll scrolls & releases, loupe.last triggers refresh, and WindowMode shares liveTerminalContext per frame", async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  const { store, fs: memoryFs } = fsMock();
+  const app = "/root/.config/herdr-app";
+  const c1 = "111111111111-one.png";
+  const c2 = "222222222222-two.png";
+  const cwdPath = "/proj/cwd.png";
+  store.set("/proj", true);
+  store.set(`${app}/data/loupe/${c1}`, PNG);
+  store.set(`${app}/data/loupe/${c2}`, PNG_B);
+  store.set(`${app}/data/loupe/index.json`, JSON.stringify({
+    entries: [
+      { cacheFile: c1, original: "/old/one.png", machine: null, mtimeSec: 1700003000, bytes: PNG.length, width: 3, height: 5, format: "png", lastAccessedAt: 1700003000000 },
+      { cacheFile: c2, original: "/old/two.png", machine: null, mtimeSec: 1700002000, bytes: PNG_B.length, width: 9, height: 7, format: "png", lastAccessedAt: 1700002000000 },
+    ],
+  }));
+
+  let lastLink = { at: 100, relPath: `data/loupe/${c1}` };
+  let findCalls = 0;
+  let scrolled = [];
+  let released = 0;
+  let termCalls = 0;
+  let paneCalls = 0;
+  const herdr = herdrMock({
+    props: () => ({}),
+    window: () => ({ visible: true, platform: "macos" }),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "/proj" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    terminals: () => { termCalls++; return [{ address: "t1", state: "live" }]; },
+    panes: () => { paneCalls++; return [{ id: "p1", terminal: "t1" }]; },
+    shared: (k) => (k === "loupe.last" ? lastLink : null),
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    exec: async (cmd, args) => {
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") {
+        findCalls++;
+        return { code: 0, stdout: `1700001000\t1700001000\t${PNG.length}\t${cwdPath}\n`, stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  }, store);
+
+  const ui = gpui([]);
+  ui["gpui-base"].ScrollHandle = {
+    new: () => ({
+      scroll_to_item: (i) => scrolled.push(i),
+      release: () => { released++; },
+    }),
+  };
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": memoryFs, ...ui }, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {}, write_to_clipboard() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+  const inst = new main.default();
+  inst.init({}, cx);
+  inst.render(cx);
+  for (let i = 0; i < 12; i++) await flush();
+
+  // 1) loupe.last bump triggers immediate refresh on next render.
+  const beforeLink = findCalls;
+  lastLink = { at: 200, relPath: `data/loupe/${c1}` };
+  inst.render(cx);
+  for (let i = 0; i < 12; i++) await flush();
+  assert.ok(findCalls > beforeLink, "advancing loupe.last.at triggers immediate PanelMode refresh");
+
+  // 2) Keyboard down scrolls list via listScroll.scroll_to_item.
+  inst.panelMode.selected = 0;
+  inst.panelMode.onKeyDown({ key: "down", modifiers: {} }, cx);
+  assert.deepEqual(scrolled, [1], "keyboard arrow navigation scrolls list to active item");
+
+  // 3) deleteOne on HIST item removes it immediately and previews the next item.
+  inst.panelMode.selected = 0;
+  inst.panelMode.preview = { ...inst.panelMode.items[0] };
+  await inst.panelMode.deleteOne(cx);
+  for (let i = 0; i < 10; i++) await flush();
+  assert.equal(inst.panelMode.items.some((it) => it.cacheFile === c1), false, "deleted HIST item removed immediately");
+  assert.equal(inst.panelMode.items[0].pathOrUrl, "/old/two.png");
+  assert.equal(inst.panelMode.previewError, null);
+
+  // 4) clearCache removes remaining HIST items, keeps CWD item without re-caching it.
+  await inst.panelMode.clearCache(cx);
+  assert.deepEqual(Array.from(inst.panelMode.items, (it) => it.pathOrUrl), [cwdPath]);
+  assert.equal(inst.panelMode.items[0].relPath ?? null, null);
+  assert.equal(inst.panelMode.previewError, "Cache cleared");
+
+  // 5) Loupe.close() releases ScrollHandle.
+  await inst.close();
+  assert.equal(released, 1, "Loupe.close() releases PanelMode.listScroll");
+
+  // 6) WindowMode.render queries terminals()/panes() only once per frame.
+  termCalls = 0;
+  paneCalls = 0;
+  const winItem = { displayPath: "/old/one.png", pathOrUrl: "/old/one.png", relPath: `data/loupe/${c1}`, width: 3, height: 5, bytes: PNG.length, machine: null };
+  const winHerdr = herdrMock({
+    props: () => ({ mode: "window", overlay: "ov1", item: winItem }),
+    window: () => ({ visible: true, platform: "macos" }),
+    terminals: () => { termCalls++; return [{ address: "t1", state: "live" }]; },
+    panes: () => { paneCalls++; return [{ id: "p1", terminal: "t1" }]; },
+  }, store);
+  const winMain = (await loadModule("main.js", makeContext(), { herdr: winHerdr, "fs/promises": memoryFs, ...gpui([]) }, { fresh: true })).namespace;
+  const winInst = new winMain.default();
+  winInst.init({}, cx);
+  winInst.render(cx);
+  assert.equal(termCalls, 1, "WindowMode.render fetches terminals() once per frame");
+  assert.equal(paneCalls, 1, "WindowMode.render fetches panes() once per frame");
 });
 
