@@ -2369,37 +2369,39 @@ test("local destAlt fast-hits with zero dest reads when STAT_SCRIPT #cached matc
   assert.equal(destReads, 0, "destAlt fast-hit skips full file read when #cached size matches");
 });
 
-test("macOS local STAT_SCRIPT_MACOS runs single-shot BSD stat and handles empty cache dir", { skip: process.platform !== "darwin" ? "macOS BSD stat only" : false }, async () => {
-  const { execFileSync } = await import("node:child_process");
-  const os = await import("node:os");
-  const nodePath = await import("node:path");
-  const nodeFs = await import("node:fs");
-  const root = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "loupe-macstat-"));
-  try {
-    const src = nodePath.join(root, "pic.png");
-    const cdir = nodePath.join(root, "cache");
+test("macOS local STAT_SCRIPT_MACOS runs single-shot BSD stat and handles empty cache dir", async () => {
+  const isDarwin = process.platform === "darwin";
+  let capturedArgs = null;
+  let firstStatStdout = "";
+  let src = "/tmp/pic.png";
+  let root = null;
+  let cdir = null;
+  let nodeFs = null;
+  let nodePath = null;
+  let execFileSync = null;
+  if (isDarwin) {
+    ({ execFileSync } = await import("node:child_process"));
+    const os = await import("node:os");
+    nodePath = await import("node:path");
+    nodeFs = await import("node:fs");
+    root = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "loupe-macstat-"));
+    src = nodePath.join(root, "pic.png");
+    cdir = nodePath.join(root, "cache");
     nodeFs.writeFileSync(src, PNG);
     nodeFs.mkdirSync(cdir);
-    let capturedArgs = null;
-    const { fs } = memFs();
+  }
+  try {
     const { cacheImageSource } = await loadCache();
-    const exec = execStub(fs, async (cmd, args) => {
-      if (cmd === "sh" && args[2] === "loupe-stat") {
-        capturedArgs = Array.from(args);
-        const out = execFileSync("sh", args, { encoding: "utf8" });
-        return { code: 0, stdout: out, stderr: "" };
-      }
-      if (cmd === "sh" && args[2] === "loupe-copy") {
-        return { code: 0, stdout: `${PNG.length}\n`, stderr: "" };
-      }
-      throw new Error("unexpected " + cmd);
-    });
     const mem = memFs({ [src]: PNG });
-    const exec2 = execStub(mem.fs, async (cmd, args) => {
+    const exec = execStub(mem.fs, async (cmd, args) => {
       if (cmd === "sh" && args[2] === "loupe-stat") {
         capturedArgs = Array.from(args);
-        const out = execFileSync("sh", [args[0], args[1], args[2], src, args[4], cdir, args[6], args[7]], { encoding: "utf8" });
-        return { code: 0, stdout: out, stderr: "" };
+        if (isDarwin) {
+          firstStatStdout = execFileSync("sh", [args[0], args[1], args[2], src, args[4], cdir, args[6], args[7]], { encoding: "utf8" });
+          return { code: 0, stdout: firstStatStdout, stderr: "" };
+        }
+        firstStatStdout = `1700001000\t${PNG.length}\t1700000500\n#cached\n`;
+        return { code: 0, stdout: firstStatStdout, stderr: "" };
       }
       if (cmd === "sh" && args[2] === "loupe-copy") {
         mem.store.set(args[4], PNG);
@@ -2409,15 +2411,26 @@ test("macOS local STAT_SCRIPT_MACOS runs single-shot BSD stat and handles empty 
     });
     const res = await cacheImageSource(
       { kind: "file", pathOrUrl: src, machine: null, previewOnly: true },
-      { exec: exec2, fs: mem.fs, appHomeDir: APP, platform: "macos", writeTextFile: mem.fs.writeTextFile },
+      { exec, fs: mem.fs, appHomeDir: APP, platform: "macos", writeTextFile: mem.fs.writeTextFile },
     );
     assert.equal(res.bytes, PNG.length);
     assert.ok(capturedArgs[1].includes('stat -f "%m %z %B"'), "macOS uses single-shot BSD stat -f");
     assert.ok(!capturedArgs[1].includes("stat -c"), "macOS avoids failing GNU stat -c");
     assert.ok(!capturedArgs[1].includes("wc -c"), "macOS avoids redundant wc -c");
-    void exec;
+    assert.equal(capturedArgs[7], "-pic.mp4", "macOS stat script receives optional alt .mp4 suffix in $5");
+    assert.ok(capturedArgs[1].trimEnd().endsWith("exit 0"), "macOS stat script exits 0 cleanly");
+    if (isDarwin) {
+      assert.ok(firstStatStdout.endsWith("#cached\n"), "empty cache dir emits #cached with no unmatched glob entry");
+      nodeFs.writeFileSync(nodePath.join(cdir, res.cacheFile), PNG);
+      const hitStdout = execFileSync(
+        "sh",
+        [capturedArgs[0], capturedArgs[1], capturedArgs[2], src, capturedArgs[4], cdir, capturedArgs[6], capturedArgs[7]],
+        { encoding: "utf8" },
+      );
+      assert.ok(hitStdout.includes(`${res.cacheFile}\t${PNG.length}\n`), "BSD stat -f %z reports matching cached file size");
+    }
   } finally {
-    nodeFs.rmSync(root, { recursive: true, force: true });
+    if (root) nodeFs.rmSync(root, { recursive: true, force: true });
   }
 });
 
