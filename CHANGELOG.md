@@ -6,6 +6,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-26
+
+### Fixed
+
+- **Unified Windows/POSIX path exclusion & PowerShell directory pruning (`mods/loupe/discover.js`, `tests/discover.test.mjs`)**: unified Windows and POSIX path folding and the 9-directory exclusion table across `isExcludedAgentImage()` and `scanDirs()`, applied the `appHomeDir` skip and `scanHomeDir` `depth=1` clamp before entering the Windows scan branch, and replaced `Get-ChildItem -Recurse` / `Directory.Parent.Name` in `buildWindowsScanCommand()` with level-by-level queue pruning against the full 9-directory exclusion list.
+
 ## [0.3.3] - 2026-12-21
 
 Thanks to [@KOP-XIAO](https://github.com/KOP-XIAO) for contributing the PanelMode force-refresh alignment and the non-Linux release-gate fix in [#2](https://github.com/dorokuma/loupe/pull/2).
