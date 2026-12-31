@@ -350,7 +350,7 @@ test("MP4 external open: refresh selection change, clearCache and deleteOne rele
   let round = 0, gateHit = 0, hold = false, releaseHold = null;
   const launches = [];
   const exec = async (cmd, args) => {
-    if (cmd === "find" && args[0] === "/proj") {
+    if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") {
       round++;
       if (round === 1) return { code: 0, stdout: "200.0\t100\t/proj/slow.mp4\n100.0\t100\t/proj/other.png\n", stderr: "" };
       return { code: 0, stdout: "300.0\t100\t/proj/other.png\n250.0\t100\t/proj/second.mp4\n200.0\t100\t/proj/third.mp4\n", stderr: "" };
@@ -562,7 +562,7 @@ function makeEl(log) {
 
 const gpui = (log) => ({
   "gpui-kit": { View: class {}, div: () => makeEl(log), svg: () => makeEl(log), image: () => makeEl(log) },
-  "gpui-base": { v_flex: () => makeEl(log), h_flex: () => makeEl(log), Scrollbar: { vertical: () => makeEl(log) }, ScrollHandle: { new: () => ({}) } },
+  "gpui-base": { v_flex: () => makeEl(log), h_flex: () => makeEl(log), Scrollbar: { vertical: () => makeEl(log) }, ScrollHandle: { new: () => ({}) }, Popup: { new: () => makeEl(log) } },
 });
 
 test("handleLink: caches, opens a keyed window with props.item, sets shared, returns handled", async () => {
@@ -673,7 +673,7 @@ test("main.js: panel list uses Scrollbar.vertical('loupe-list') and the preview 
   const mocks = {
     herdr, "fs/promises": fsMock().fs,
     "gpui-kit": { View: class {}, div: () => makeEl(calls), svg: () => makeEl(calls), image: () => makeEl(calls) },
-    "gpui-base": { v_flex: () => makeEl(calls), h_flex: () => makeEl(calls), Scrollbar: { vertical: (id) => { scrollbarArgs.push(id); return makeEl(calls); } }, ScrollHandle: { new: () => ({}) } },
+    "gpui-base": { v_flex: () => makeEl(calls), h_flex: () => makeEl(calls), Scrollbar: { vertical: (id) => { scrollbarArgs.push(id); return makeEl(calls); } }, ScrollHandle: { new: () => ({}) }, Popup: { new: () => makeEl(calls) } },
   };
   const ctx = makeContext();
   const main = (await loadModule("main.js", ctx, mocks, { fresh: true })).namespace;
@@ -707,7 +707,7 @@ test("main.js: PanelMode resolves focused machine via spaces(); portal width use
   const mocks = {
     herdr, "fs/promises": fsMock().fs,
     "gpui-kit": { View: class {}, div: el, svg: el, image: el },
-    "gpui-base": { v_flex: el, h_flex: el, Scrollbar: { vertical: el }, ScrollHandle: { new: () => ({}) } },
+    "gpui-base": { v_flex: el, h_flex: el, Scrollbar: { vertical: el }, ScrollHandle: { new: () => ({}) }, Popup: { new: el } },
   };
   const ctx = makeContext();
   const main = (await loadModule("main.js", ctx, mocks, { fresh: true })).namespace;
@@ -901,7 +901,7 @@ test("main.js: PanelMode refresh() actually routes remote scans to the focused m
     spaces: () => [{ id: "s1", machine: "vps/t7" }],
     hc: async () => ({ code: 0, stdout: "" }),
     exec: async (cmd, args, opts) => {
-      execCalls.push({ cmd, dir: args[0], on: opts?.on || null, marker: args[2] });
+      execCalls.push({ cmd, dir: cmd === "find" && args[0] === "-H" ? args[1] : args[0], on: opts?.on || null, marker: args[2] });
       if (cmd === "sh") return { code: 0, stdout: "/home/remote\n", stderr: "" };
       return { code: 0, stdout: "", stderr: "" };
     },
@@ -1045,7 +1045,7 @@ test("main.js: an empty floating window keeps a closable top bar (drag, Refresh,
   assert.ok(calls.some(([m]) => m === "cursor_grab"), "empty top bar is still a drag handle");
   assert.ok(calls.some(([m]) => m === "track_focus"), "empty window tracks focus so keys reach it");
   assert.ok(!ids.includes("lp-prev") && !ids.includes("lp-next"), "no paging controls without a gallery");
-  const imageActions = ["lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-jump", "lp-reveal", "lp-copy"];
+  const imageActions = ["lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-jump", "lp-reveal", "lp-copy-img", "lp-copy"];
   assert.deepEqual(ids.filter((id) => imageActions.includes(id)), [], "the empty top bar has no zoom or copy controls");
 
   const keyHandlers = calls.filter(([m]) => m === "on_key_down").map(([, fn]) => fn);
@@ -1162,7 +1162,7 @@ function shownItem(entry = WINDOW_A) {
 
 function windowExec(store, find = () => "") {
   return execWithPng(store, PNG, { custom(cmd, args) {
-    if (cmd === "find") return stdout(find(args[0]));
+    if (cmd === "find") return stdout(find(args[0] === "-H" ? args[1] : args[0]));
     if (cmd === "sh" && args[2] === "loupe-term-stat") return { code: 1, stdout: "", stderr: "" };
     if (cmd === "sh" && args[1] === 'printf "%s" "$HOME"') return stdout("/remote-home");
     throw new Error("unexpected exec " + cmd);
@@ -2027,7 +2027,7 @@ test("main.js WindowMode: narrow top bar (420px / 336px) splits into two rows wi
     return el;
   };
   const navIds = ["lp-prev", "lp-page-index", "lp-next", "lp-refresh", "lp-close"];
-  const actionIds = ["lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-jump", "lp-reveal", "lp-copy"];
+  const actionIds = ["lp-minus", "lp-plus", "lp-fit", "lp-one", "lp-jump", "lp-reveal", "lp-copy-img", "lp-copy"];
   const idOf = (node) => node?.attrs?.get("id");
   const idsOf = (row) => row.kids.map(idOf).filter(Boolean);
   const readouts = (nodes) => [
@@ -2053,6 +2053,7 @@ test("main.js WindowMode: narrow top bar (420px / 336px) splits into two rows wi
       "gpui-base": {
         v_flex: mkEl("v_flex"), h_flex: mkEl("h_flex"),
         Scrollbar: { vertical: mkEl("scrollbar") }, ScrollHandle: { new: () => ({}) },
+        Popup: { new: mkEl("popup") },
       },
     };
     const main = (await loadModule("main.js", ctx, mocks, { fresh: true })).namespace;
@@ -2448,7 +2449,7 @@ test("main.js: props.mode==='trigger' renders the pure-icon 43px gallery trigger
   const main = (await loadModule("main.js", ctx, {
     herdr, "fs/promises": fsMock().fs,
     "gpui-kit": { View: class {}, div: makeNode, svg: (src) => { calls.push(["svg", src]); return makeNode(); }, image: makeNode },
-    "gpui-base": { v_flex: makeNode, h_flex: makeNode, Scrollbar: { vertical: makeNode }, ScrollHandle: { new: () => ({}) } },
+    "gpui-base": { v_flex: makeNode, h_flex: makeNode, Scrollbar: { vertical: makeNode }, ScrollHandle: { new: () => ({}) }, Popup: { new: makeNode } },
   }, { fresh: true })).namespace;
   let focusGrabs = 0;
   const cx = {
@@ -2509,7 +2510,7 @@ test("main.js PanelMode: failed preview shows error message instead of infinite 
   store.set("/proj", true);
   let scanRound = 0;
   const exec = async (cmd, args) => {
-    if (cmd === "find" && args[0] === "/proj") {
+    if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") {
       scanRound++;
       if (scanRound === 1) return { code: 0, stdout: "200.0\t100\t/proj/a.png\n100.0\t100\t/proj/b.png\n", stderr: "" };
       return { code: 0, stdout: "300.0\t100\t/proj/new.png\n200.0\t100\t/proj/a.png\n100.0\t100\t/proj/b.png\n", stderr: "" };
@@ -2528,7 +2529,7 @@ test("main.js PanelMode: failed preview shows error message instead of infinite 
   const main = (await loadModule("main.js", ctx, {
     herdr, "fs/promises": fs,
     "gpui-kit": { View: class {}, div: makeNode, svg: makeNode, image: makeNode },
-    "gpui-base": { v_flex: makeNode, h_flex: makeNode, Scrollbar: { vertical: makeNode }, ScrollHandle: { new: () => ({}) } },
+    "gpui-base": { v_flex: makeNode, h_flex: makeNode, Scrollbar: { vertical: makeNode }, ScrollHandle: { new: () => ({}) }, Popup: { new: makeNode } },
   }, { fresh: true })).namespace;
   const tasks = [];
   const cx = {
@@ -2572,7 +2573,7 @@ test("main.js PanelMode: header renders the optical logo and switches logo-dark 
       View: class {}, div: makeNode, svg: makeNode,
       image: (src) => { imageSrcs.push(src); return makeNode(); },
     },
-    "gpui-base": { v_flex: makeNode, h_flex: makeNode, Scrollbar: { vertical: makeNode }, ScrollHandle: { new: () => ({}) } },
+    "gpui-base": { v_flex: makeNode, h_flex: makeNode, Scrollbar: { vertical: makeNode }, ScrollHandle: { new: () => ({}) }, Popup: { new: makeNode } },
   }, { fresh: true })).namespace;
   const cx = { focus_handle: () => ({ focus() {} }), notify() {}, timer: { every() {} }, spawn() {}, write_to_clipboard() {} };
   const inst = new main.default();
@@ -2628,6 +2629,16 @@ function makeTrackers() {
       h_flex: makeNode("h_flex"),
       Scrollbar: { vertical: makeNode("scrollbar") },
       ScrollHandle: { new: () => ({}) },
+      Popup: {
+        new: (id, trigger) => {
+          calls.push(["Popup.new", id, trigger]);
+          const own = [["Popup.new", id, trigger], ["id", id]];
+          const node = makeEl({ push(c) { calls.push(c); own.push(c); } });
+          nodeCalls.set(node, own);
+          allNodes.push(node);
+          return node;
+        },
+      },
     },
   };
   const findById = (id) => {
@@ -2754,7 +2765,7 @@ test("main.js: iconButton, barButton, rows, preview stage, and floating window r
   inst.panelMode.preview = item;
   inst.render(cx);
 
-  for (const id of ["lp-panel-refresh", "lp-panel-clear", "lp-panel-close", "lp-pv-open", "lp-pv-jump", "lp-pv-reveal", "lp-pv-copy", "lp-pv-del"]) {
+  for (const id of ["lp-panel-refresh", "lp-panel-clear", "lp-panel-close", "lp-pv-open", "lp-pv-jump", "lp-pv-reveal", "lp-pv-copy-img", "lp-pv-copy", "lp-pv-del"]) {
     const calls = t.findById(id);
     assert.ok(calls, `${id} rendered`);
     const tip = calls.find(([m]) => m === "tooltip")?.[1];
@@ -2762,12 +2773,30 @@ test("main.js: iconButton, barButton, rows, preview stage, and floating window r
     assert.ok(typeof tip === "string" && tip.length > 0, `${id} has tooltip`);
     assert.equal(aria, tip, `${id} sets matching accessibility_label`);
   }
-  for (const id of ["lp-row-0", "loupe-preview-stage"]) {
-    const tip = t.findById(id)?.find(([m]) => m === "tooltip")?.[1] || "";
-    for (const part of ["shot.png", "/remote/shot.png", "800x600 PNG", "4.0 KB", "remote:vps/a", "Created:", "Modified:", "Last viewed:"]) {
-      assert.ok(tip.includes(part), `${id} tooltip includes '${part}': ${tip}`);
-    }
-    assert.ok(tip.includes("\n"), `${id} tooltip is multi-line`);
+  const stageCalls = t.findById("loupe-preview-stage");
+  assert.equal(stageCalls?.find(([m]) => m === "tooltip"), undefined, "previewable stage has no blocking plain tooltip");
+  assert.ok(t.findById("lp-stage-pop"), "preview stage is wrapped in lp-stage-pop");
+  for (const id of ["lp-pv-name-pop", "lp-pv-meta-pop", "lp-row-pop-0", "lp-row-pop-1", "lp-row-time-pop-0", "lp-row-time-pop-1"]) {
+    assert.ok(t.findById(id), `${id} Popup wrapper rendered`);
+  }
+  for (const id of ["lp-row-0", "lp-row-main-0", "lp-row-main-1", "lp-row-time-0", "lp-row-time-1", "lp-pv-name", "lp-pv-meta"]) {
+    assert.equal(t.findById(id)?.find(([m]) => m === "tooltip"), undefined, `${id} has no plain-text blanket tooltip`);
+  }
+  // Open rich Info card on row 0 time cell
+  inst.panelMode.hoverOpen = { kind: "info", id: "time-0", key: inst.panelMode.previewKey(item) };
+  t.reset();
+  inst.render(cx);
+  const infoCard = t.findById("lp-info-card");
+  assert.ok(infoCard, "info hover renders lp-info-card");
+  assert.ok(infoCard.some(([m, v]) => m === "w" && v === 280), "info card uses compact fixed width 280");
+  assert.ok(t.findById("lp-info-title")?.some(([m]) => m === "font_semibold"), "info card title is semibold");
+  assert.ok(t.calls.some(([m, v]) => m === "child" && v === "shot.png"), "info card shows filename");
+  assert.ok(t.calls.some(([m, v]) => m === "child" && v === "PNG"), "info card shows PNG format badge");
+  assert.ok(t.calls.some(([m, v]) => m === "child" && v === "4.0 KB"), "info card shows formatted size");
+  assert.ok(t.calls.some(([m, v]) => m === "child" && v === "remote:vps/a"), "info card shows remote location pill");
+  assert.ok(t.calls.some(([m, v]) => m === "child" && v === "/remote"), "info card shows compact folder path");
+  for (const lbl of ["Created", "Modified", "Viewed"]) {
+    assert.ok(t.calls.some(([m, v]) => m === "child" && v === lbl), `info card includes ${lbl} timestamp row`);
   }
 
   // Floating window tooltips on barButton & window root bottom bar / title
@@ -2784,7 +2813,7 @@ test("main.js: iconButton, barButton, rows, preview stage, and floating window r
   instWin.windowMode.gallery = [item, item2];
   instWin.windowMode.index = 0;
   instWin.render(cx);
-  for (const id of ["lp-prev", "lp-next", "lp-minus", "lp-fit", "lp-one", "lp-plus", "lp-jump", "lp-reveal", "lp-copy", "lp-close"]) {
+  for (const id of ["lp-prev", "lp-next", "lp-minus", "lp-fit", "lp-one", "lp-plus", "lp-jump", "lp-reveal", "lp-copy-img", "lp-copy", "lp-close"]) {
     const calls = tw.findById(id);
     assert.ok(calls?.some(([m, v]) => m === "tooltip" && typeof v === "string" && v.length > 0), `Window ${id} has tooltip`);
     assert.ok(calls?.some(([m, v]) => m === "accessibility_label" && typeof v === "string" && v.length > 0), `Window ${id} has accessibility_label`);
@@ -2891,6 +2920,12 @@ test("main.js: Reveal opens local files (macOS/Windows/Linux), URLs (cx.open_url
       assert.ok(psCmd.includes(`FromBase64String('${b64}')`), "windows reveal passes comma path via Base64");
       assert.ok(psCmd.includes("Start-Process -FilePath 'explorer.exe'") && psCmd.includes("exit 0"), "windows reveal wraps explorer.exe /select and exits 0");
       assert.equal(herdr.calls.some(([c]) => c === "notify"), false, "comma path on windows produces zero warning");
+    } else if (platform === "linux") {
+      assert.equal(execCalls[0][0], "sh", "linux reveal runs via detached shell wrapper");
+      assert.equal(execCalls[0][1][0], "-c");
+      assert.ok(execCalls[0][1][1].includes('xdg-open "$d" </dev/null >/dev/null 2>&1 &'), "linux reveal detaches xdg-open stdio");
+      assert.equal(execCalls[0][1][2], "loupe-reveal-dir");
+      assert.equal(execCalls[0][1][3], expArgs[0], "linux reveal passes parent dir positionally");
     } else {
       assert.deepEqual(execCalls[0].slice(0, 2), [expCmd, expArgs], `${platform} reveal command`);
     }
@@ -3059,7 +3094,7 @@ test("handleLink persists terminal program metadata into index.json", async () =
   assert.deepEqual(idx.entries[0].program, codexProg);
 });
 
-test("main.js PanelMode: one-click scope toggle defaults to All, switches to Current, handles empty state and nextCommand", async () => {
+test("main.js PanelMode: three-state scope toggle cycles All -> Smart -> Current -> All, handles empty state and nextCommand", async () => {
   const cCur = "81273295-19be-47a4-bc09-bada762b2a78";
   const brain = "/root/.gemini/antigravity-cli/brain";
   const app = "/root/.config/herdr-app";
@@ -3083,9 +3118,9 @@ test("main.js PanelMode: one-click scope toggle defaults to All, switches to Cur
     setShared: (k, v) => { herdr.calls.push(["setShared", k, v]); if (k === "loupe.scope") savedScope = v; },
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
     exec: async (cmd, args) => {
-      if (cmd === "find" && args[0] === "/proj") return { code: 0, stdout: "1700000100\t1700000100\t10\t/proj/other.png\n", stderr: "" };
-      if (cmd === "find" && args[0] === `${brain}/${cCur}`) return { code: 0, stdout: `1700000200\t1700000200\t10\t${brain}/${cCur}/fig.png\n`, stderr: "" };
-      if (cmd === "find" && args[0] === brain) return { code: 0, stdout: `1700000200\t1700000200\t10\t${brain}/${cCur}/fig.png\n`, stderr: "" };
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") return { code: 0, stdout: "1700000100\t1700000100\t10\t/proj/other.png\n", stderr: "" };
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === `${brain}/${cCur}`) return { code: 0, stdout: `1700000200\t1700000200\t10\t${brain}/${cCur}/fig.png\n`, stderr: "" };
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === brain) return { code: 0, stdout: `1700000200\t1700000200\t10\t${brain}/${cCur}/fig.png\n`, stderr: "" };
       return { code: 0, stdout: "", stderr: "" };
     },
     nextCommand: () => {
@@ -3117,6 +3152,18 @@ test("main.js PanelMode: one-click scope toggle defaults to All, switches to Cur
     clickToggle({}, cx);
     for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
 
+    assert.equal(inst.panelMode.scope, "smart");
+    assert.equal(savedScope, "smart");
+    assert.equal(inst.panelMode.items.length, 2, "Smart mode keeps fallback items below active session");
+    assert.equal(inst.panelMode.items[0].pathOrUrl, `${brain}/${cCur}/fig.png`, "Smart mode pins active session image first");
+
+    tr.reset();
+    inst.render(cx);
+    const smartBtn = tr.findById("lp-scope-toggle");
+    assert.ok(smartBtn?.some(([m, v]) => m === "child" && v === "Smart"), "Smart pill displayed");
+    smartBtn.find(([m]) => m === "on_click")[1]({}, cx);
+    for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+
     assert.equal(inst.panelMode.scope, "current");
     assert.equal(savedScope, "current");
     assert.equal(inst.panelMode.items.length, 1, "Current mode filters out shared /proj CWD image");
@@ -3139,9 +3186,16 @@ test("main.js PanelMode: one-click scope toggle defaults to All, switches to Cur
     showAllBtn.find(([m]) => m === "on_click")[1]({}, cx);
     assert.equal(inst.panelMode.scope, "all");
 
-    // nextCommand toggles back to current, then closes loop cleanly
+    // nextCommand supports scope_smart and scope_current, then closes loop cleanly
     assert.ok(cmdWaiter, "nextCommand loop waiting for command");
-    const deliver = cmdWaiter;
+    let deliver = cmdWaiter;
+    cmdWaiter = null;
+    deliver("scope_smart");
+    for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+    assert.equal(inst.panelMode.scope, "smart");
+
+    assert.ok(cmdWaiter, "nextCommand loop waiting for scope_current");
+    deliver = cmdWaiter;
     cmdWaiter = null;
     deliver("scope_current");
     for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
@@ -3207,10 +3261,11 @@ test("main.js PanelMode: list rows render native App icons + terminal ID badges 
   assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "HIST"), "shows HIST fallback label");
   assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "AGY"), "shows AGY fallback label for closed conversation");
 
-  const row0Calls = tr.findById("lp-row-0");
-  const row0Tip = row0Calls.find(([m]) => m === "tooltip")?.[1] || "";
-  assert.ok(row0Tip.includes("App: Antigravity"), "tooltip includes app name");
-  assert.ok(row0Tip.includes("Terminal: t1q (Coding / Herdr-Plugins)"), "tooltip includes terminal id & space context");
+  inst.panelMode.hoverOpen = { kind: "info", id: "time-0", key: inst.panelMode.previewKey(inst.panelMode.items[0]) };
+  tr.reset();
+  inst.render(cx);
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "Antigravity · t1q"), "info card includes app and terminal id");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "Coding / Herdr-Plugins"), "info card includes space context");
 });
 
 test("main.js PanelMode: explicit refresh and scope commands work when window is locked while background polling pauses and hidden panel stays gated", async () => {
@@ -3219,7 +3274,7 @@ test("main.js PanelMode: explicit refresh and scope commands work when window is
   store.set("/proj/pic.png", PNG);
   const exec = execWithPng(store, PNG, {
     custom: async (cmd, args) => {
-      if (cmd === "find" && args[0] === "/proj") return { code: 0, stdout: "1700000100\t1700000100\t26\t/proj/pic.png\n", stderr: "" };
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") return { code: 0, stdout: "1700000100\t1700000100\t26\t/proj/pic.png\n", stderr: "" };
       return { code: 0, stdout: "", stderr: "" };
     },
   });
@@ -3307,7 +3362,7 @@ test("main.js PanelMode: in-place v1->v2 overwrite refreshes inline preview and 
     terminals: () => [{ address: "t-zsh", state: "live", cwd: "/proj", program: dirtyProg }],
     hc: async () => ({ code: 0, stdout: "", stderr: "" }),
     exec: async (cmd, args) => {
-      if (cmd === "find" && args[0] === "/proj") {
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") {
         return { code: 0, stdout: `${fileMtime}\t${fileMtime}\t${currentBytes.length}\t/proj/plot.png\n`, stderr: "" };
       }
       if (cmd === "sh" && args[2] === "loupe-alloc") {
@@ -3471,7 +3526,7 @@ test("main.js PanelMode: row switching and scope toggle stay on fast-hit while R
     spaces: () => [{ id: "s1", machine: null }],
     hc: async () => { hcCount++; return { code: 0, stdout: "", stderr: "" }; },
     exec: async (cmd, args) => {
-      if (cmd === "find" && args[0] === "/proj") {
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") {
         return {
           code: 0,
           stdout: `1700002000\t1700002000\t${PNG.length}\t${pathA}\n1700001000\t1700001000\t${PNG_B.length}\t${pathB}\n`,
@@ -3602,5 +3657,900 @@ test("main.js PanelMode: row switching and scope toggle stay on fast-hit while R
   assert.equal(writes(), 3, "forced refresh re-commits index.json within 60s");
   assert.equal(inst.panelMode.preview.cachedAt, now);
   assert.equal(copies, 2, "valid cached copy is reused without another transfer");
+});
+
+test("main.js: clearCache/deleteOne update items, listScroll scrolls & releases, loupe.last triggers refresh, and WindowMode shares liveTerminalContext per frame", async () => {
+  const flush = () => new Promise((r) => setImmediate(r));
+  const { store, fs: memoryFs } = fsMock();
+  const app = "/root/.config/herdr-app";
+  const c1 = "111111111111-one.png";
+  const c2 = "222222222222-two.png";
+  const cwdPath = "/proj/cwd.png";
+  store.set("/proj", true);
+  store.set(`${app}/data/loupe/${c1}`, PNG);
+  store.set(`${app}/data/loupe/${c2}`, PNG_B);
+  store.set(`${app}/data/loupe/index.json`, JSON.stringify({
+    entries: [
+      { cacheFile: c1, original: "/old/one.png", machine: null, mtimeSec: 1700003000, bytes: PNG.length, width: 3, height: 5, format: "png", lastAccessedAt: 1700003000000 },
+      { cacheFile: c2, original: "/old/two.png", machine: null, mtimeSec: 1700002000, bytes: PNG_B.length, width: 9, height: 7, format: "png", lastAccessedAt: 1700002000000 },
+    ],
+  }));
+
+  let lastLink = { at: 100, relPath: `data/loupe/${c1}` };
+  let findCalls = 0;
+  let scrolled = [];
+  let released = 0;
+  let termCalls = 0;
+  let paneCalls = 0;
+  const herdr = herdrMock({
+    props: () => ({}),
+    window: () => ({ visible: true, platform: "macos" }),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+    focused: () => ({ space: "s1", terminal: "t1", cwd: "/proj" }),
+    spaces: () => [{ id: "s1", machine: null }],
+    terminals: () => { termCalls++; return [{ address: "t1", state: "live" }]; },
+    panes: () => { paneCalls++; return [{ id: "p1", terminal: "t1" }]; },
+    shared: (k) => (k === "loupe.last" ? lastLink : null),
+    hc: async () => ({ code: 0, stdout: "", stderr: "" }),
+    exec: async (cmd, args) => {
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") {
+        findCalls++;
+        return { code: 0, stdout: `1700001000\t1700001000\t${PNG.length}\t${cwdPath}\n`, stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  }, store);
+
+  const ui = gpui([]);
+  ui["gpui-base"].ScrollHandle = {
+    new: () => ({
+      scroll_to_item: (i) => scrolled.push(i),
+      release: () => { released++; },
+    }),
+  };
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": memoryFs, ...ui }, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {}, write_to_clipboard() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+  const inst = new main.default();
+  inst.init({}, cx);
+  inst.render(cx);
+  for (let i = 0; i < 12; i++) await flush();
+
+  // 1) loupe.last bump triggers immediate refresh on next render.
+  const beforeLink = findCalls;
+  lastLink = { at: 200, relPath: `data/loupe/${c1}` };
+  inst.render(cx);
+  for (let i = 0; i < 12; i++) await flush();
+  assert.ok(findCalls > beforeLink, "advancing loupe.last.at triggers immediate PanelMode refresh");
+
+  // 2) Keyboard down scrolls list via listScroll.scroll_to_item.
+  inst.panelMode.selected = 0;
+  inst.panelMode.onKeyDown({ key: "down", modifiers: {} }, cx);
+  assert.deepEqual(scrolled, [1], "keyboard arrow navigation scrolls list to active item");
+
+  // 3) deleteOne on HIST item removes it immediately and previews the next item.
+  inst.panelMode.selected = 0;
+  inst.panelMode.preview = { ...inst.panelMode.items[0] };
+  await inst.panelMode.deleteOne(cx);
+  for (let i = 0; i < 10; i++) await flush();
+  assert.equal(inst.panelMode.items.some((it) => it.cacheFile === c1), false, "deleted HIST item removed immediately");
+  assert.equal(inst.panelMode.items[0].pathOrUrl, "/old/two.png");
+  assert.equal(inst.panelMode.previewError, null);
+
+  // 4) clearCache removes remaining HIST items, keeps CWD item without re-caching it.
+  await inst.panelMode.clearCache(cx);
+  assert.deepEqual(Array.from(inst.panelMode.items, (it) => it.pathOrUrl), [cwdPath]);
+  assert.equal(inst.panelMode.items[0].relPath ?? null, null);
+  assert.equal(inst.panelMode.previewError, "Cache cleared");
+
+  // 5) Loupe.close() releases ScrollHandle.
+  await inst.close();
+  assert.equal(released, 1, "Loupe.close() releases PanelMode.listScroll");
+
+  // 6) WindowMode.render queries terminals()/panes() only once per frame.
+  termCalls = 0;
+  paneCalls = 0;
+  const winItem = { displayPath: "/old/one.png", pathOrUrl: "/old/one.png", relPath: `data/loupe/${c1}`, width: 3, height: 5, bytes: PNG.length, machine: null };
+  const winHerdr = herdrMock({
+    props: () => ({ mode: "window", overlay: "ov1", item: winItem }),
+    window: () => ({ visible: true, platform: "macos" }),
+    terminals: () => { termCalls++; return [{ address: "t1", state: "live" }]; },
+    panes: () => { paneCalls++; return [{ id: "p1", terminal: "t1" }]; },
+  }, store);
+  const winMain = (await loadModule("main.js", makeContext(), { herdr: winHerdr, "fs/promises": memoryFs, ...gpui([]) }, { fresh: true })).namespace;
+  const winInst = new winMain.default();
+  winInst.init({}, cx);
+  winInst.render(cx);
+  assert.equal(termCalls, 1, "WindowMode.render fetches terminals() once per frame");
+  assert.equal(paneCalls, 1, "WindowMode.render fetches panes() once per frame");
+});
+
+test("main.js PanelMode: smart scope persists via localStorage, renders group headers / fallback notice, auto-selects 0 on terminal switch, and offsets scroll_to_item", async () => {
+  const lsMap = new Map([["loupe.scope", "smart"]]);
+  const ls = {
+    getItem: (k) => (lsMap.has(k) ? lsMap.get(k) : null),
+    setItem: (k, v) => { lsMap.set(k, String(v)); },
+  };
+  let curFocus = { space: "s1", terminal: "t1", cwd: "/proj" };
+  let termImages = ["/proj/t1-old.png"];
+  const scrolled = [];
+  const { store, fs } = fsMock();
+  store.set("/proj/t1-old.png", PNG);
+  store.set("/proj/t2-new.png", PNG_B);
+  store.set("/proj/other.png", PNG);
+  store.set("/proj", true);
+  let sharedScope = null;
+  const herdr = herdrMock({
+    props: () => ({}),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+    focused: () => curFocus,
+    spaces: () => [{ id: "s1", machine: null }],
+    terminals: () => [
+      { address: "t1", state: "live", cwd: "/proj" },
+      { address: "t2", state: "live", cwd: "/proj" },
+      { address: "t3", state: "live", cwd: "/empty" },
+    ],
+    shared: (k) => (k === "loupe.scope" ? sharedScope : null),
+    setShared: (k, v) => { if (k === "loupe.scope") sharedScope = v; },
+    hc: async (_args) => ({ code: 0, stdout: termImages.join("\n"), stderr: "" }),
+    exec: async (cmd, args) => {
+      if (cmd === "find" && (args[0] === "-H" ? args[1] : args[0]) === "/proj") {
+        return { code: 0, stdout: "1700009000\t1700009000\t10\t/proj/other.png\n", stderr: "" };
+      }
+      if (cmd === "sh" && args[2] === "loupe-stat") {
+        return { code: 0, stdout: `1700001000\t${PNG.length}\t1700001000\n`, stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  }, store);
+
+  const tr = makeTrackers();
+  tr.ui["gpui-base"].ScrollHandle = { new: () => ({ scroll_to_item: (i) => scrolled.push(i), release() {} }) };
+  const main = (await loadModule("main.js", makeContext({ localStorage: ls }), { herdr, "fs/promises": fs, ...tr.ui }, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = { focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {}, write_to_clipboard() {}, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+  const drain = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)); };
+
+  const inst = new main.default();
+  inst.init({}, cx);
+  assert.equal(inst.panelMode.scope, "smart", "restores persisted smart scope from localStorage");
+  assert.equal(sharedScope, "smart", "syncs restored scope into shared state");
+
+  tr.reset();
+  inst.render(cx);
+  await drain();
+  assert.equal(inst.panelMode.items[0].pathOrUrl, "/proj/t1-old.png");
+  assert.equal(inst.panelMode.items[1].pathOrUrl, "/proj/other.png");
+
+  tr.reset();
+  inst.render(cx);
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "This session (1)"), "renders current session group header");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "Other recent"), "renders other recent group header");
+
+  // Offset mapping: listChildren = [group-current(0), row0(1), group-other(2), row1(3)]
+  inst.panelMode.selected = 0;
+  inst.panelMode.onKeyDown({ key: "down", modifiers: {} }, cx);
+  assert.deepEqual(scrolled, [3], "scroll_to_item accounts for both group headers");
+
+  // Same-terminal refresh preserves user selection (row 1 = other.png)
+  inst.panelMode.refresh(cx, { rescan: true });
+  await drain();
+  assert.equal(inst.panelMode.selected, 1, "same-terminal refresh keeps selected item");
+
+  // Switching terminal in smart mode auto-selects index 0 (new session's image)
+  curFocus = { space: "s1", terminal: "t2", cwd: "/proj" };
+  termImages = ["/proj/t2-new.png"];
+  inst.render(cx);
+  await drain();
+  assert.equal(inst.panelMode.selected, 0, "terminal switch auto-selects index 0 in smart mode");
+  assert.equal(inst.panelMode.items[0].pathOrUrl, "/proj/t2-new.png");
+  assert.equal(scrolled[scrolled.length - 1], 0, "terminal switch scrolls list back to top");
+
+  // Empty session fallback notice
+  curFocus = { space: "s1", terminal: "t3", cwd: "/proj" };
+  termImages = [];
+  inst.render(cx);
+  await drain();
+  assert.equal(inst.panelMode.items[0].pathOrUrl, "/proj/other.png", "empty session falls back to recent list");
+  tr.reset();
+  inst.render(cx);
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "No images in t3 · showing recent"), "renders fallback notice");
+
+  // Switching scope persists to localStorage
+  inst.panelMode.setScope("current", cx);
+  assert.equal(lsMap.get("loupe.scope"), "current", "scope change persists to localStorage");
+});
+
+test("main.js PanelMode: preview stage single-click focuses panel and double-click opens floating window or external MP4 player", async () => {
+  const pngItem = {
+    kind: "file", pathOrUrl: "/tmp/a.png", displayPath: "/tmp/a.png",
+    source: "terminal", machine: null, relPath: "data/loupe/0123456789ab-a.png", cacheFile: "0123456789ab-a.png",
+    width: 100, height: 80, format: "png", bytes: PNG.length,
+  };
+  const mp4Item = {
+    kind: "file", pathOrUrl: "/tmp/v.mp4", displayPath: "/tmp/v.mp4",
+    source: "terminal", machine: null, relPath: "data/loupe/0123456789ab-v.mp4", cacheFile: "0123456789ab-v.mp4",
+    width: 320, height: 240, format: "mp4", bytes: MP4.length,
+  };
+  const app = "/root/.config/herdr-app";
+  const { store, fs } = fsMock();
+  store.set(`${app}/${pngItem.relPath}`, PNG);
+  store.set(`${app}/${mp4Item.relPath}`, MP4);
+  store.set(`${app}/data/loupe/index.json`, JSON.stringify({
+    entries: [
+      { ...pngItem, original: pngItem.pathOrUrl, previewOnly: true },
+      { ...mp4Item, original: mp4Item.pathOrUrl, previewOnly: true },
+    ],
+  }));
+  const launches = [];
+  const herdr = herdrMock({
+    props: () => ({}),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+    window: () => ({ visible: true, platform: "macos" }),
+    exec: async (cmd, args) => { launches.push([cmd, args]); return { code: 0, stdout: "", stderr: "" }; },
+  }, store);
+  const tr = makeTrackers();
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...tr.ui }, { fresh: true })).namespace;
+  let focusCalls = 0;
+  const tasks = [];
+  const cx = {
+    focus_handle: () => ({ focus() { focusCalls++; } }),
+    notify() {}, stop_propagation() {}, write_to_clipboard() {},
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  inst.panelMode.items = [pngItem, mp4Item];
+  inst.panelMode.selected = 0;
+  inst.panelMode.preview = pngItem;
+  inst.panelMode.previewFor = inst.panelMode.previewKey(pngItem);
+
+  // Single-click focuses panel without opening overlay
+  inst.render(cx);
+  const pngStage = tr.findById("loupe-preview-stage");
+  assert.ok(pngStage.some(([m]) => m === "cursor_pointer"), "preview stage shows pointer cursor");
+  assert.equal(pngStage.find(([m]) => m === "tooltip"), undefined, "previewable stage uses large preview Popup instead of plain tooltip");
+  assert.equal(typeof pngStage.find(([m]) => m === "on_hover")?.[1], "function", "preview stage wires on_hover for large preview");
+  const mdPng = pngStage.find(([m]) => m === "on_mouse_down")?.[2];
+  assert.equal(typeof mdPng, "function");
+  mdPng({ click_count: 1 }, cx);
+  assert.equal(focusCalls, 1, "single-click focuses panel handle");
+  assert.equal(herdr.calls.some(([c]) => c === "openOverlay"), false, "single-click does not open overlay");
+
+  // Double-click opens floating window
+  mdPng({ click_count: 2 }, cx);
+  for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(focusCalls, 2);
+  assert.equal(herdr.calls.some(([c]) => c === "openOverlay"), true, "double-click opens floating window");
+
+  // MP4 preview stage shows MP4 hint and double-click launches external player
+  inst.panelMode.selected = 1;
+  inst.panelMode.preview = mp4Item;
+  inst.panelMode.previewFor = inst.panelMode.previewKey(mp4Item);
+  tr.reset();
+  inst.render(cx);
+  const mp4Stage = tr.findById("loupe-preview-stage");
+  assert.equal(mp4Stage.find(([m]) => m === "tooltip")?.[1], "Double-click or press Enter to open in external player");
+  mp4Stage.find(([m]) => m === "on_mouse_down")[2]({ click_count: 2 }, cx);
+  await Promise.all(tasks);
+  assert.equal(launches.length, 1, "double-click on MP4 preview launches external player");
+  assert.equal(launches[0][0], "sh");
+});
+
+test("main.js PanelMode: unified hover renders large stage preview, compact aspect-fit row thumbs, styled fixed-width info card, warm hand-off, and scope reset", async () => {
+  const cachedItem = {
+    kind: "file", pathOrUrl: "/Users/me/very/deep/nested/workspace/screenshots/设计稿预览-超长文件名-版本迭代对比审查-2026-12-30-final-v2.png",
+    displayPath: "/Users/me/very/deep/nested/workspace/screenshots/设计稿预览-超长文件名-版本迭代对比审查-2026-12-30-final-v2.png",
+    source: "hist", machine: null, relPath: "data/loupe/0123456789ab-cached.png", cacheFile: "0123456789ab-cached.png",
+    width: 1200, height: 600, format: "png", bytes: PNG.length, mtimeSec: 1700000200, createdAtSec: 1700000100, hasRealStat: true,
+  };
+  const localItem = {
+    kind: "file", pathOrUrl: "/tmp/lazy.png", displayPath: "/tmp/lazy.png",
+    source: "cwd", machine: null, mtimeSec: 90, bytes: PNG.length, hasRealStat: true,
+  };
+  const portraitItem = {
+    kind: "file", pathOrUrl: "/tmp/portrait.png", displayPath: "/tmp/portrait.png",
+    source: "hist", machine: null, relPath: "data/loupe/0123456789ab-port.png", cacheFile: "0123456789ab-port.png",
+    width: 400, height: 800, format: "png", bytes: PNG.length, mtimeSec: 85, hasRealStat: true,
+  };
+  const remoteItem = {
+    kind: "file", pathOrUrl: "/srv/remote.png", displayPath: "/srv/remote.png",
+    source: "terminal", machine: "vps/a", mtimeSec: 80, bytes: PNG.length, hasRealStat: true,
+  };
+  const urlItem = {
+    kind: "url", pathOrUrl: "https://example.com/web.png", displayPath: "https://example.com/web.png",
+    source: "terminal", machine: null, mtimeSec: 70, bytes: 0,
+  };
+  const app = "/root/.config/herdr-app";
+  const { store, fs } = fsMock();
+  store.set("/tmp/lazy.png", PNG_B);
+  store.set(`${app}/${cachedItem.relPath}`, PNG);
+  store.set(`${app}/${portraitItem.relPath}`, PNG);
+  store.set(`${app}/data/loupe/index.json`, JSON.stringify({
+    entries: [
+      { ...cachedItem, original: cachedItem.pathOrUrl, previewOnly: true },
+      { ...portraitItem, original: portraitItem.pathOrUrl, previewOnly: true },
+    ],
+  }));
+  let copyCalls = 0;
+  let remoteCalls = 0;
+  const clipboard = [];
+  const timers = [];
+  const timer = {
+    after(ms, fn) {
+      const entry = { ms, fn, cancelled: false, cancel() { entry.cancelled = true; } };
+      timers.push(entry);
+      return entry;
+    },
+    every() { return { cancel() {} }; },
+  };
+  const runTimer = (entry) => { if (!entry.cancelled) entry.fn(cx); };
+  const herdr = herdrMock({
+    home: () => "/Users/me",
+    props: () => ({}),
+    layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+    exec: async (cmd, args, opts) => {
+      if (opts?.on) { remoteCalls++; return { code: 1, stdout: "", stderr: "" }; }
+      if (cmd === "sh" && args[2] === "loupe-alloc") {
+        if (store.has(args[3])) return { code: 9, stdout: "", stderr: "" };
+        store.set(args[3], new Uint8Array(0));
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "rm") { store.delete(args[args.length - 1]); return { code: 0, stdout: "", stderr: "" }; }
+      if (cmd === "sh" && args[2] === "loupe-stat") return { code: 0, stdout: `90\t${PNG_B.length}\t90\n`, stderr: "" };
+      if (cmd === "sh" && args[2] === "loupe-copy") { copyCalls++; store.set(args[4], PNG_B); return { code: 0, stdout: `${PNG_B.length}\n`, stderr: "" }; }
+      return { code: 1, stdout: "", stderr: "" };
+    },
+  }, store);
+
+  const tr = makeTrackers();
+  const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...tr.ui }, { fresh: true })).namespace;
+  const tasks = [];
+  const cx = {
+    focus_handle: () => ({ focus() {} }),
+    notify() {}, stop_propagation() {}, write_to_clipboard(text) { clipboard.push(text); },
+    timer,
+    spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); },
+  };
+  const inst = new main.default();
+  inst.init({}, cx);
+  inst.panelMode.items = [cachedItem, localItem, portraitItem, remoteItem, urlItem];
+  inst.panelMode.selected = 0;
+  inst.panelMode.preview = cachedItem;
+  inst.panelMode.previewFor = inst.panelMode.previewKey(cachedItem);
+  await Promise.all(tasks.splice(0));
+
+  // 1) Top preview stage hover opens large preview Popup with 200ms delay & tight p(4) frame
+  inst.panelMode.onHoverTrigger("large", "stage", cachedItem, true, cx);
+  assert.equal(timers[timers.length - 1].ms, 200, "large preview uses 200ms open delay");
+  runTimer(timers[timers.length - 1]);
+  tr.reset();
+  inst.render(cx);
+  const largeCard = tr.findById("lp-hover-large");
+  assert.ok(largeCard, "renders lp-hover-large on top stage hover");
+  assert.ok(largeCard.some(([m, v]) => m === "p" && v === 4), "large preview uses compact p(4) frame");
+  const largeW = largeCard.find(([m]) => m === "w")?.[1];
+  const largeStageH = tr.findById("lp-hv-large-stage")?.find(([m]) => m === "h")?.[1];
+  assert.equal(largeW, 827, "default panelHeight=0 scales 1200x600 to availW=819 + 8px padding");
+  assert.equal(largeStageH, 410, "default large preview keeps exact 2:1 aspect ratio");
+  assert.ok(tr.calls.some(([m, v]) => m === "id" && String(v).startsWith("lp-hv-large-img:")));
+
+  // Measuring panelHeight=1000 via lp-panel-root expands large preview up to 920px wide
+  const rootSizeCb = tr.findById("lp-panel-root")?.find(([m]) => m === "on_size_change")?.[1];
+  assert.equal(typeof rootSizeCb, "function", "lp-panel-root tracks panel height");
+  rootSizeCb({ width: 320, height: 1000 }, cx);
+  tr.reset();
+  inst.render(cx);
+  assert.equal(tr.findById("lp-hover-large")?.find(([m]) => m === "w")?.[1], 928, "tall window expands large preview to 920 + 8px padding");
+  assert.equal(tr.findById("lp-hv-large-stage")?.find(([m]) => m === "h")?.[1], 460, "tall window keeps exact 2:1 ratio");
+
+  // Active row removes redundant inline buttons, uses left accent bar, and top toolbar uses compact 22px buttons
+  for (const id of ["lp-row-jump-0", "lp-row-reveal-0", "lp-row-copy-0"]) {
+    assert.equal(tr.findById(id), null, `${id} removed from active list row`);
+  }
+  for (const id of ["lp-pv-open", "lp-pv-jump", "lp-pv-reveal", "lp-pv-copy-img", "lp-pv-copy", "lp-pv-del"]) {
+    assert.ok(tr.findById(id)?.some(([m, v]) => m === "size" && v === 22), `${id} uses compact 22px toolbar button`);
+  }
+  const activeRowCalls = tr.findById("lp-row-0");
+  assert.ok(activeRowCalls?.some(([m, v]) => m === "border_l" && v === 2), "active row shows 2px left accent bar");
+  assert.ok(activeRowCalls?.some(([m, v]) => m === "py" && v === 5), "active row uses balanced py(5)");
+  assert.ok(activeRowCalls?.some(([m, v]) => m === "pl" && v === 8) && activeRowCalls?.some(([m, v]) => m === "pr" && v === 10), "active row keeps text aligned");
+  const inactiveRowCalls = tr.findById("lp-row-1");
+  assert.ok(inactiveRowCalls?.some(([m, v]) => m === "px" && v === 10), "inactive row uses px(10)");
+  assert.ok(inactiveRowCalls?.some(([m, v]) => m === "py" && v === 5), "inactive row uses balanced py(5)");
+  assert.ok(tr.calls.some(([m, v]) => m === "line_height" && v === 1.3), "row filename uses balanced line_height(1.3)");
+  assert.ok(tr.calls.some(([m, v]) => m === "line_height" && v === 1.25), "row path uses balanced line_height(1.25)");
+
+  // Dynamic badge column width adapts tightly to label length: 2 -> 31, 3 -> 38, 4 -> 42
+  const savedItems = inst.panelMode.items;
+  inst.panelMode.items = [{ ...cachedItem, source: "terminal", terminal: "t5" }];
+  tr.reset(); inst.render(cx);
+  assert.equal(tr.findById("lp-row-badge-0")?.find(([m]) => m === "w")?.[1], 31, "2-char badge uses w(31)");
+  inst.panelMode.items = [{ ...cachedItem, source: "cwd", terminal: null }];
+  tr.reset(); inst.render(cx);
+  assert.equal(tr.findById("lp-row-badge-0")?.find(([m]) => m === "w")?.[1], 38, "3-char badge uses w(38)");
+  inst.panelMode.items = [{ ...cachedItem, source: "hist", terminal: null }];
+  tr.reset(); inst.render(cx);
+  assert.equal(tr.findById("lp-row-badge-0")?.find(([m]) => m === "w")?.[1], 42, "4-char badge uses w(42)");
+  inst.panelMode.items = savedItems;
+  inst.panelMode.onHoverTrigger("large", "stage", cachedItem, true, cx);
+  runTimer(timers[timers.length - 1]);
+
+  // 2) Warm hand-off: sliding from large preview to active row 0 thumb uses 40ms delay and single popup
+  inst.panelMode.onHoverTrigger("thumb", "row-0", cachedItem, true, cx);
+  assert.equal(timers[timers.length - 1].ms, 40, "warm hand-off uses 40ms delay");
+  runTimer(timers[timers.length - 1]);
+  tr.reset();
+  inst.render(cx);
+  assert.equal(tr.findById("lp-hover-large"), null, "only one hover popup open at a time");
+  assert.ok(tr.findById("lp-hover-card"), "active row 0 also renders thumb Popup uniformly");
+
+  // 3) Portrait row adapts narrowly (no horizontal pillarbox padding)
+  inst.panelMode.onHoverTrigger("thumb", "row-2", portraitItem, true, cx);
+  runTimer(timers[timers.length - 1]);
+  tr.reset();
+  inst.render(cx);
+  const portCard = tr.findById("lp-hover-card");
+  assert.ok(portCard, "portrait row renders thumb card");
+  const portW = portCard.find(([m]) => m === "w")?.[1];
+  const portH = tr.findById("lp-hv-stage")?.find(([m]) => m === "h")?.[1];
+  assert.equal(portH, 260, "400x800 portrait scales to max height 260");
+  assert.equal(portW, 176, "portrait card shrinks to min stage 168 + 8px frame instead of wide 340px box");
+
+  // 4) Quick hover + leave cancels open timer -> zero popup, zero I/O
+  inst.panelMode.clearHoverPreview();
+  inst.panelMode.onRowHover(localItem, true, cx);
+  const cancelEntry = timers[timers.length - 1];
+  assert.equal(cancelEntry.ms, 160, "cold thumb hover uses 160ms delay");
+  inst.panelMode.onRowHover(localItem, false, cx);
+  assert.equal(cancelEntry.cancelled, true, "leaving before delay cancels hover open timer");
+  runTimer(cancelEntry);
+  assert.equal(inst.panelMode.hoverOpen, null);
+  assert.equal(copyCalls, 0);
+
+  // 5) Sustained hover on uncached local row lazy-caches previewOnly and renders Popup content
+  inst.panelMode.onRowHover(localItem, true, cx);
+  runTimer(timers[timers.length - 1]);
+  await Promise.all(tasks.splice(0));
+  for (let i = 0; i < 6; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(copyCalls, 1, "local hover lazily caches image once");
+  assert.ok(inst.panelMode.hoverPreview?.relPath, "hoverPreview populated");
+  tr.reset();
+  inst.render(cx);
+  assert.ok(tr.findById("lp-hover-card"), "Popup renders lp-hover-card for hovered row");
+  assert.ok(tr.calls.some(([m, v]) => m === "id" && String(v).startsWith("lp-hv-img:")), "hover card renders preview image");
+
+  // 6) Moving onto hover card keeps it alive across close grace timer
+  inst.panelMode.onRowHover(localItem, false, cx);
+  const closeEntry = timers[timers.length - 1];
+  assert.equal(closeEntry.ms, 180);
+  inst.panelMode.onHoverCardHover(true, cx);
+  assert.equal(closeEntry.cancelled, true, "hovering card cancels close timer");
+  runTimer(closeEntry);
+  assert.ok(inst.panelMode.hoverOpen, "hover card stays open while pointer is over it");
+
+  // 7) Leaving hover card clears popup after grace timer
+  inst.panelMode.onHoverCardHover(false, cx);
+  runTimer(timers[timers.length - 1]);
+  assert.equal(inst.panelMode.hoverOpen, null);
+
+  // 8) Cached item hits instantly with zero extra cache copy
+  inst.panelMode.onRowHover(localItem, true, cx);
+  runTimer(timers[timers.length - 1]);
+  assert.equal(copyCalls, 1, "second hover reuses memory previewCache with zero extra copy");
+
+  // 9) Warm hand-off to Info card on row 0 time cell compacts long CJK filename & deep path
+  inst.panelMode.onHoverTrigger("info", "time-0", cachedItem, true, cx);
+  assert.equal(timers[timers.length - 1].ms, 40, "sliding thumb->info uses 40ms warm hand-off");
+  runTimer(timers[timers.length - 1]);
+  tr.reset();
+  inst.render(cx);
+  const infoCard = tr.findById("lp-info-card");
+  assert.ok(infoCard, "renders lp-info-card on time cell hover");
+  assert.ok(infoCard.some(([m, v]) => m === "w" && v === 280), "info card stays fixed at 280px");
+  const titleText = tr.findById("lp-info-title")?.find(([m]) => m === "child")?.[1] || "";
+  assert.ok(titleText.includes("…") && Array.from(titleText).length <= 32, `CJK filename middle-truncated cleanly: ${titleText}`);
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && typeof v === "string" && v.startsWith("~/") && v.includes("…")), "deep local folder compacted with ~ and ellipsis");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "1200 × 600"), "resolution highlighted");
+  assert.ok(!tr.calls.some(([m, v]) => m === "child" && v === "local"), "local items omit redundant local pill");
+  const infoSpecs = tr.findById("lp-info-specs");
+  assert.ok(infoSpecs?.some(([m]) => m === "bg"), "lp-info-specs uses tonal background");
+  assert.ok(!infoSpecs?.some(([m]) => m === "border"), "lp-info-specs drops outer border");
+  assert.ok(tr.findById("lp-info-details"), "lp-info-details wraps metadata rows");
+  assert.ok(tr.calls.some(([m]) => m === "justify_between"), "metadata rows right-align values with justify_between");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "Created"), "different created/modified shows Created");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "Modified"), "different created/modified shows Modified");
+  const infoActions = tr.findById("lp-info-actions");
+  assert.ok(infoActions, "lp-info-actions rendered");
+  assert.ok(infoActions?.some(([m]) => m === "bg") && infoActions?.some(([m, v]) => m === "p" && v === 2), "lp-info-actions is a single segmented tonal tray with p(2)");
+  assert.ok(infoActions?.some(([m]) => m === "justify_between"), "lp-info-actions spaces single-row buttons evenly");
+  assert.ok(!infoActions?.some(([m]) => m === "border_t"), "lp-info-actions drops top hairline divider");
+  assert.equal(tr.findById("lp-info-copy-row"), null, "removed second row lp-info-copy-row");
+  assert.equal(tr.findById("lp-info-nav-row"), null, "removed second row lp-info-nav-row");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "Image"), "info card includes compact Image label");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "Path"), "info card includes compact Path label");
+  assert.ok(!tr.findById("lp-info-copy")?.some(([m]) => m === "border"), "segmented action buttons drop individual borders");
+  assert.ok(!tr.findById("lp-info-copy-img")?.some(([m]) => m === "border"), "Copy Image button drops individual border");
+
+  // Timestamp deduplication: identical Created and Modified shows only Created
+  const sameTsItem = { ...cachedItem, mtimeSec: cachedItem.createdAtSec };
+  inst.panelMode.items = [sameTsItem, localItem, portraitItem, remoteItem, urlItem];
+  inst.panelMode.preview = sameTsItem;
+  inst.panelMode.hoverOpen = { kind: "info", id: "time-0", key: inst.panelMode.previewKey(sameTsItem) };
+  tr.reset();
+  inst.render(cx);
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "Created"), "identical timestamps still show Created");
+  assert.ok(!tr.calls.some(([m, v]) => m === "child" && v === "Modified"), "identical timestamps omit duplicate Modified row");
+  inst.panelMode.items = [cachedItem, localItem, portraitItem, remoteItem, urlItem];
+  inst.panelMode.preview = cachedItem;
+  inst.panelMode.hoverOpen = { kind: "info", id: "time-0", key: inst.panelMode.previewKey(cachedItem) };
+  tr.reset();
+  inst.render(cx);
+
+  // 9b) Info card hover bridge & 4 interactive action buttons (Copy / Finder / Jump / Open)
+  const bridge = tr.findById("lp-info-bridge");
+  assert.ok(bridge?.some(([m, v]) => m === "pr" && v === 8), "lp-info-bridge spans the 8px gap seamlessly");
+  assert.equal(typeof bridge?.find(([m]) => m === "on_hover")?.[1], "function", "lp-info-bridge owns hover keep-alive");
+  assert.equal(typeof bridge?.find(([m]) => m === "on_mouse_down")?.[2], "function", "lp-info-bridge stops click-through");
+  for (const id of ["lp-info-copy-img", "lp-info-copy", "lp-info-reveal", "lp-info-jump", "lp-info-open"]) {
+    assert.ok(tr.findById(id), `${id} action button rendered inside lp-info-card`);
+  }
+  // Clicking Copy writes full path, keeps info card open, flips tooltip/icon, and keeps Path label stable
+  tr.findById("lp-info-copy").find(([m]) => m === "on_click")[1]({}, cx);
+  assert.equal(clipboard[clipboard.length - 1], cachedItem.pathOrUrl, "info Copy writes full path to clipboard");
+  assert.ok(inst.panelMode.hoverOpen, "clicking Copy keeps info card open to show feedback");
+  tr.reset();
+  inst.render(cx);
+  const copyAfter = tr.findById("lp-info-copy");
+  assert.ok(copyAfter?.some(([m, v]) => m === "tooltip" && v === "Copied!"), "Copy button tooltip switches to Copied!");
+  assert.ok(tr.calls.some(([m, v]) => m === "child" && v === "Path"), "Copy button keeps stable Path label without shifting row width");
+  assert.ok(tr.calls.some(([m, v]) => m === "svg" && v === "mods/loupe/icons/check.svg"), "Copy button swaps to check.svg");
+
+  // Clicking Reveal and Jump closes the info card cleanly
+  tr.findById("lp-info-reveal").find(([m]) => m === "on_click")[1]({}, cx);
+  assert.equal(inst.panelMode.hoverOpen, null, "clicking Reveal closes info card");
+  inst.panelMode.hoverOpen = { kind: "info", id: "time-0", key: inst.panelMode.previewKey(cachedItem) };
+  tr.reset(); inst.render(cx);
+  tr.findById("lp-info-jump").find(([m]) => m === "on_click")[1]({}, cx);
+  assert.equal(inst.panelMode.hoverOpen, null, "clicking Jump closes info card");
+
+  // Clicking Open on unselected row 2 (portraitItem) opens portraitItem overlay WITHOUT changing selected=0
+  inst.panelMode.selected = 0;
+  inst.panelMode.hoverOpen = { kind: "info", id: "time-2", key: inst.panelMode.previewKey(portraitItem) };
+  tr.reset(); inst.render(cx);
+  herdr.calls.length = 0;
+  tr.findById("lp-info-open").find(([m]) => m === "on_click")[1]({}, cx);
+  await Promise.all(tasks.splice(0));
+  for (let i = 0; i < 8; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(inst.panelMode.hoverOpen, null, "clicking Open closes info card");
+  assert.equal(inst.panelMode.selected, 0, "opening unselected row from Info card keeps panel selection intact");
+  assert.ok(
+    herdr.calls.some(([c, spec]) => c === "openOverlay" && spec?.props?.item?.displayPath === portraitItem.pathOrUrl),
+    "info Open pops floating window for the hovered unselected item",
+  );
+
+  // 10) Remote & uncached URL show click-to-load hint with zero remote/network transfer
+  inst.panelMode.onRowHover(remoteItem, true, cx);
+  runTimer(timers[timers.length - 1]);
+  assert.equal(remoteCalls, 0, "hover never fetches remote files");
+  assert.equal(inst.panelMode.hoverPreviewError, "Remote file — click to load preview");
+
+  inst.panelMode.onRowHover(urlItem, true, cx);
+  runTimer(timers[timers.length - 1]);
+  assert.equal(inst.panelMode.hoverPreviewError, "Web image — click to load preview");
+
+  // 11) Selecting a row / hiding / closing clears hover preview immediately
+  inst.panelMode.select(1, cx);
+  assert.equal(inst.panelMode.hoverOpen, null, "select() clears active hover preview");
+  inst.panelMode.onRowHover(remoteItem, true, cx);
+  runTimer(timers[timers.length - 1]);
+  inst.notePanelHidden();
+  assert.equal(inst.panelMode.hoverOpen, null, "notePanelHidden() clears active hover preview");
+  await inst.close();
+  assert.equal(inst.panelMode.hoverOpen, null, "close() clears active hover preview");
+
+  // 12) Changing scope to smart resets selection to 0 (even on same terminal)
+  const inst2 = new main.default();
+  inst2.init({}, cx);
+  inst2.panelMode.items = [cachedItem, localItem];
+  inst2.panelMode.selected = 1;
+  inst2.panelMode.setScope("smart", cx);
+  await Promise.all(tasks.splice(0));
+  assert.equal(inst2.panelMode.selected, 0, "switching All -> Smart resets selection to index 0");
+});
+
+test("main.js: Copy Image works across macOS/Windows/Linux, caches remote/URL items, rejects MP4, updates feedback, and supports Cmd/Ctrl+C", async () => {
+  const makeTimer = () => {
+    const entries = [];
+    return {
+      entries,
+      after(ms, fn) {
+        const entry = { ms, fn, cancelled: false, cancel() { entry.cancelled = true; } };
+        entries.push(entry);
+        return entry;
+      },
+      every() { return { cancel() {} }; },
+      runLast(cx) {
+        const e = entries[entries.length - 1];
+        if (e && !e.cancelled) e.fn(cx);
+      },
+    };
+  };
+
+  // 1) macOS: local PNG, JPEG, and SVG pass positional args safely (never interpolated)
+  for (const [path, fmt] of [
+    ["/tmp/a 'quoted' $shot.png", "png"],
+    ["/tmp/photo.jpg", "jpeg"],
+    ["/tmp/icon.svg", "svg"],
+  ]) {
+    const { store, fs } = fsMock();
+    store.set(path, PNG);
+    const execs = [];
+    const timer = makeTimer();
+    const tasks = [];
+    const herdr = herdrMock({
+      window: () => ({ visible: true, platform: "macos" }),
+      layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+      exec: async (...a) => { execs.push(a); return { code: 0, stdout: "", stderr: "" }; },
+    }, store);
+    const tr = makeTrackers();
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...tr.ui }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {}, write_to_clipboard() {}, timer, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+    const inst = new main.default();
+    inst.init({}, cx);
+    await Promise.all(tasks.splice(0));
+    const item = { kind: "file", pathOrUrl: path, displayPath: path, machine: null, source: "cwd", format: fmt === "jpeg" ? "jpeg" : fmt };
+    inst.panelMode.items = [item];
+    inst.panelMode.selected = 0;
+    inst.panelMode.preview = item;
+    inst.panelMode.copyImageItem(item, item, cx);
+    await Promise.all(tasks.splice(0));
+    const osa = execs.filter(([c]) => c === "osascript");
+    assert.equal(osa.length, 1, `macOS ${fmt} runs osascript once`);
+    const [cmd, args, opts] = osa[0];
+    assert.equal(cmd, "osascript");
+    assert.equal(opts.on, undefined, "clipboard exec is always local");
+    assert.deepEqual([...args.slice(0, 3)], ["-l", "JavaScript", "-e"]);
+    assert.equal(args[3].includes(path), false, "path is never interpolated into JXA script");
+    assert.equal(args[4], path);
+    assert.equal(args[5], fmt);
+  }
+
+  // 2) Windows: Base64-encoded path and STA WinForms PNG clipboard command
+  {
+    const winPath = "C:\\Users\\me\\pic 'quote'.png";
+    const { store, fs } = fsMock();
+    store.set(winPath, PNG);
+    const execs = [];
+    const tasks = [];
+    const timer = makeTimer();
+    const herdr = herdrMock({
+      window: () => ({ visible: true, platform: "windows" }),
+      appHome: () => "C:\\Users\\me\\.config\\herdr-app",
+      layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+      exec: async (...a) => { execs.push(a); return { code: 0, stdout: "", stderr: "" }; },
+    }, store);
+    const tr = makeTrackers();
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...tr.ui }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {}, write_to_clipboard() {}, timer, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+    const inst = new main.default();
+    inst.init({}, cx);
+    await Promise.all(tasks.splice(0));
+    const item = { kind: "file", pathOrUrl: winPath, displayPath: winPath, machine: null, source: "cwd", format: "png" };
+    inst.panelMode.copyImageItem(item, item, cx);
+    await Promise.all(tasks.splice(0));
+    const ps = execs.filter(([c]) => c === "powershell.exe");
+    assert.equal(ps.length, 1, "Windows copy runs powershell once");
+    const [cmd, args] = ps[0];
+    assert.equal(cmd, "powershell.exe");
+    assert.ok(args.includes("-STA"), "Windows clipboard uses -STA");
+    const script = args[args.length - 1];
+    assert.ok(script.includes("System.Windows.Forms") && script.includes("SetDataObject") && script.includes("'PNG'"));
+    const b64 = script.match(/FromBase64String\('([^']+)'\)/)[1];
+    assert.equal(Buffer.from(b64, "base64").toString("utf8"), winPath);
+  }
+
+  // 3) Linux: sh positional args + exit 127 warning
+  {
+    const linuxPath = "/tmp/pic.png";
+    const { store, fs } = fsMock();
+    store.set(linuxPath, PNG);
+    const execs = [];
+    const tasks = [];
+    const herdr = herdrMock({
+      window: () => ({ visible: true, platform: "linux" }),
+      layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+      exec: async (...a) => { execs.push(a); return { code: 127, stdout: "", stderr: "" }; },
+    }, store);
+    const tr = makeTrackers();
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...tr.ui }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {}, write_to_clipboard() {}, timer: makeTimer(), spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+    const inst = new main.default();
+    inst.init({}, cx);
+    await Promise.all(tasks.splice(0));
+    const item = { kind: "file", pathOrUrl: linuxPath, displayPath: linuxPath, machine: null, source: "cwd", format: "png" };
+    inst.panelMode.copyImageItem(item, item, cx);
+    await Promise.all(tasks.splice(0));
+    const shCopy = execs.filter(([c, a]) => c === "sh" && a?.[2] === "loupe-copy-image");
+    assert.equal(shCopy.length, 1, "Linux copy runs loupe-copy-image once");
+    assert.equal(shCopy[0][1][3], linuxPath);
+    assert.equal(shCopy[0][1][4], "png");
+    assert.ok(herdr.calls.some(([c, n]) => c === "notify" && /wl-copy|xclip/.test(n?.body || "")), "exit 127 warns user to install wl-copy/xclip");
+  }
+
+  // 4) Remote item: caches locally first on first copy, reuses cache on second copy
+  {
+    const app = "/root/.config/herdr-app";
+    const { store, fs } = fsMock();
+    let remoteFetches = 0;
+    const clipExecs = [];
+    const tasks = [];
+    const timer = makeTimer();
+    const b64Png = Buffer.from(PNG).toString("base64");
+    const herdr = herdrMock({
+      window: () => ({ visible: true, platform: "macos" }),
+      appHome: () => app,
+      layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+      exec: async (cmd, args, opts) => {
+        if (opts?.on === "vps/a") {
+          remoteFetches++;
+          return { code: 0, stdout: `100\t${PNG.length}\t100\n${b64Png}\n`, stderr: "" };
+        }
+        if (cmd === "sh" && args[2] === "loupe-alloc") {
+          if (store.has(args[3])) return { code: 9, stdout: "", stderr: "" };
+          store.set(args[3], new Uint8Array(0));
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "osascript") {
+          clipExecs.push(args);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    }, store);
+    const tr = makeTrackers();
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...tr.ui }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {}, write_to_clipboard() {}, timer, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+    const inst = new main.default();
+    inst.init({}, cx);
+    await Promise.all(tasks.splice(0));
+    const remoteItem = { kind: "file", pathOrUrl: "/srv/remote.png", displayPath: "/srv/remote.png", machine: "vps/a", source: "terminal", format: "png" };
+    inst.panelMode.items = [remoteItem];
+    inst.panelMode.selected = 0;
+    inst.panelMode.copyImageItem(remoteItem, null, cx);
+    await Promise.all(tasks.splice(0));
+    assert.equal(remoteFetches, 1, "uncached remote image fetched once");
+    assert.equal(clipExecs.length, 1, "cached remote copy sent to clipboard");
+    assert.ok(clipExecs[0][4].startsWith(`${app}/data/loupe/`), "clipboard copies local cached file");
+    inst.panelMode.copyImageItem(remoteItem, null, cx);
+    await Promise.all(tasks.splice(0));
+    assert.equal(remoteFetches, 1, "second copy reuses remembered local cache without re-fetching");
+    assert.equal(clipExecs.length, 2);
+  }
+
+  // 5) MP4 hides copy-image buttons & warns without invoking clipboard; PNG toolbar + Info + Window + Cmd+C/Cmd+Shift+C feedback
+  {
+    const { store, fs } = fsMock();
+    store.set("/tmp/a.png", PNG);
+    const clipExecs = [];
+    const clipboard = [];
+    const tasks = [];
+    const timer = makeTimer();
+    const herdr = herdrMock({
+      window: () => ({ visible: true, platform: "macos" }),
+      layout: () => ({ id: "loupe", type: "block", hidden: false, content: { mod: "loupe" } }),
+      exec: async (cmd, args) => {
+        if (cmd === "osascript") { clipExecs.push(args); return { code: 0, stdout: "", stderr: "" }; }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    }, store);
+    const tr = makeTrackers();
+    const main = (await loadModule("main.js", makeContext(), { herdr, "fs/promises": fs, ...tr.ui }, { fresh: true })).namespace;
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {}, stop_propagation() {}, write_to_clipboard(s) { clipboard.push(s); }, timer, spawn(fn) { tasks.push(Promise.resolve().then(() => fn(cx))); } };
+    const inst = new main.default();
+    inst.init({}, cx);
+    await Promise.all(tasks.splice(0));
+    const pngItem = { kind: "file", pathOrUrl: "/tmp/a.png", displayPath: "/tmp/a.png", machine: null, source: "cwd", format: "png", width: 10, height: 10, bytes: PNG.length };
+    const mp4Item = { kind: "file", pathOrUrl: "/tmp/v.mp4", displayPath: "/tmp/v.mp4", machine: null, source: "cwd", format: "mp4", width: 10, height: 10, bytes: MP4.length };
+    inst.panelMode.items = [mp4Item, pngItem];
+    inst.panelMode.selected = 0;
+    inst.panelMode.preview = mp4Item;
+    inst.panelMode.hoverOpen = { kind: "info", id: "time-0", key: inst.panelMode.previewKey(mp4Item) };
+    inst.render(cx);
+    assert.equal(tr.findById("lp-pv-copy-img"), null, "MP4 hides lp-pv-copy-img");
+    assert.equal(tr.findById("lp-info-copy-img"), null, "MP4 hides lp-info-copy-img");
+    inst.panelMode.copyImageItem(mp4Item, mp4Item, cx);
+    await Promise.all(tasks.splice(0));
+    assert.equal(clipExecs.length, 0, "MP4 copy image never invokes clipboard script");
+    assert.ok(herdr.calls.some(([c, n]) => c === "notify" && /Cannot copy MP4 video as an image.*Cmd\+Shift\+C/.test(n?.body || "")), "MP4 copy image warns user with path shortcut");
+
+    // Cmd+C on MP4 row in PanelMode warns instead of swallowing silently
+    herdr.calls.length = 0;
+    let panelStop = false;
+    inst.panelMode.onKeyDown({ key: "c", is_held: false, modifiers: { platform: true } }, { ...cx, stop_propagation() { panelStop = true; } });
+    await Promise.all(tasks.splice(0));
+    assert.equal(panelStop, true, "PanelMode Cmd+C on MP4 stops propagation");
+    assert.equal(clipExecs.length, 0, "PanelMode Cmd+C on MP4 never invokes clipboard script");
+    assert.ok(herdr.calls.some(([c, n]) => c === "notify" && /Cannot copy MP4 video as an image.*Cmd\+Shift\+C/.test(n?.body || "")), "PanelMode Cmd+C on MP4 warns user");
+
+    // Select PNG and click lp-pv-copy-img -> Image copied! + check.svg -> resets after 1500ms
+    inst.panelMode.selected = 1;
+    inst.panelMode.preview = pngItem;
+    inst.panelMode.hoverOpen = { kind: "info", id: "time-1", key: inst.panelMode.previewKey(pngItem) };
+    tr.reset(); inst.render(cx);
+    tr.findById("lp-pv-copy-img").find(([m]) => m === "on_click")[1]({}, cx);
+    await Promise.all(tasks.splice(0));
+    assert.equal(clipExecs.length, 1);
+    tr.reset(); inst.render(cx);
+    assert.equal(tr.findById("lp-pv-copy-img")?.find(([m]) => m === "tooltip")?.[1], "Image copied!");
+    assert.equal(tr.findById("lp-info-copy-img")?.find(([m]) => m === "tooltip")?.[1], "Image copied!");
+    assert.ok(tr.calls.some(([m, v]) => m === "svg" && v === "mods/loupe/icons/check.svg"));
+    timer.runLast(cx);
+    tr.reset(); inst.render(cx);
+    assert.equal(tr.findById("lp-pv-copy-img")?.find(([m]) => m === "tooltip")?.[1], "Copy image");
+
+    // Cmd+C triggers Copy Image; Cmd+Shift+C triggers Copy Path
+    inst.panelMode.onKeyDown({ key: "c", is_held: false, modifiers: { platform: true } }, cx);
+    await Promise.all(tasks.splice(0));
+    assert.equal(clipExecs.length, 2, "Cmd+C invokes Copy Image on macOS");
+    inst.panelMode.onKeyDown({ key: "c", is_held: false, modifiers: { platform: true, shift: true } }, cx);
+    assert.equal(clipboard[clipboard.length - 1], "/tmp/a.png", "Cmd+Shift+C copies path on macOS");
+
+    // Floating window lp-copy-img feedback + Cmd+C
+    const herdrWin = herdrMock({
+      props: () => ({ mode: "window", overlay: "ov1", item: pngItem }),
+      window: () => ({ visible: true, platform: "macos" }),
+      exec: async (cmd, args) => {
+        if (cmd === "osascript") { clipExecs.push(args); return { code: 0, stdout: "", stderr: "" }; }
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    }, store);
+    const tw = makeTrackers();
+    const mainWin = (await loadModule("main.js", makeContext(), { herdr: herdrWin, "fs/promises": fs, ...tw.ui }, { fresh: true })).namespace;
+    const winInst = new mainWin.default();
+    winInst.init({}, cx);
+    await Promise.all(tasks.splice(0));
+    winInst.windowMode.winWidth = 900;
+    winInst.windowMode.item = pngItem;
+    winInst.render(cx);
+    tw.findById("lp-copy-img").find(([m]) => m === "on_click")[1]({}, cx);
+    await Promise.all(tasks.splice(0));
+    assert.equal(clipExecs.length, 3, "window lp-copy-img copies image");
+    tw.reset(); winInst.render(cx);
+    assert.equal(tw.findById("lp-copy-img")?.find(([m]) => m === "tooltip")?.[1], "Image copied!");
+    timer.runLast(cx);
+    tw.reset(); winInst.render(cx);
+    assert.equal(tw.findById("lp-copy-img")?.find(([m]) => m === "tooltip")?.[1], "Copy image");
+
+    // Cmd+C on MP4 in WindowMode warns instead of swallowing silently
+    herdrWin.calls.length = 0;
+    winInst.windowMode.item = mp4Item;
+    tw.reset(); winInst.render(cx);
+    const winKeyHandler = tw.findById("lp-window-root")?.find(([m]) => m === "on_key_down")?.[1];
+    assert.equal(typeof winKeyHandler, "function", "WindowMode exposes on_key_down");
+    let winStop = false;
+    winKeyHandler({ key: "c", is_held: false, modifiers: { platform: true } }, { ...cx, stop_propagation() { winStop = true; } });
+    await Promise.all(tasks.splice(0));
+    assert.equal(winStop, true, "WindowMode Cmd+C on MP4 stops propagation");
+    assert.equal(clipExecs.length, 3, "WindowMode Cmd+C on MP4 never invokes clipboard script");
+    assert.ok(herdrWin.calls.some(([c, n]) => c === "notify" && /Cannot copy MP4 video as an image.*Cmd\+Shift\+C/.test(n?.body || "")), "WindowMode Cmd+C on MP4 warns user");
+
+    // Monochrome currentColor SVG renders via svg().text_color() with 4x vector upscale (24->96), while PNG uses image()
+    const monoSvg = {
+      kind: "file", pathOrUrl: "/tmp/copy-image.svg", displayPath: "/tmp/copy-image.svg",
+      machine: null, source: "cwd", format: "svg", monochrome: true, width: 24, height: 24, bytes: 375,
+      cacheFile: "0123456789ab-copy-image.svg", relPath: "data/loupe/0123456789ab-copy-image.svg",
+    };
+    inst.panelMode.items = [monoSvg, pngItem];
+    inst.panelMode.selected = 0;
+    inst.panelMode.preview = monoSvg;
+    tr.reset(); inst.render(cx);
+    const monoEl = tr.findById(`lp-pv-img:${monoSvg.cacheFile}`);
+    assert.ok(monoEl, "monochrome SVG renders in preview stage");
+    assert.ok(monoEl.some(([m, v]) => m === "w" && v === 96) && monoEl.some(([m, v]) => m === "h" && v === 96), "24x24 SVG upscales 4x to 96x96 in preview stage");
+    assert.ok(monoEl.some(([m]) => m === "text_color"), "monochrome SVG applies theme text_color");
+    assert.ok(tr.calls.some(([m, v]) => m === "svg" && v === monoSvg.relPath), "monochrome SVG uses svg() element");
+    assert.ok(!tr.calls.some(([m, v]) => m === "image" && v === monoSvg.relPath), "monochrome SVG does not use image() element");
+  }
 });
 

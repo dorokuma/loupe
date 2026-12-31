@@ -62,18 +62,18 @@ $env:LOUPE_UNINSTALL=1; try { irm https://dorokuma.github.io/loupe.ps1 | iex } f
 
 1. **点击终端链接**：终端输出的图片路径或图片直链，点击即可弹出悬浮预览窗。
 2. **开关 Loupe 侧边栏画廊**：布局包含 `sidebar-footer`（如 Magpie）时，安装器会在侧边栏底部的设置图标旁加入常驻的画廊图标按钮；如果 `Ctrl+Shift+I` 未被占用且未设置过 Loupe 快捷键，也会自动绑定。点击图标或按 `Ctrl+Shift+I`，随时展开或收起右侧 **Loupe** 近期图片画廊。
-3. **画廊里空格预览**：先点击一行聚焦面板，再用 `↑` / `↓` 选图，按 `Space` 或 `Enter` 弹出大图（也可以双击该行或点击展开按钮），操作方式和 macOS 空格预览一致。
+3. **画廊里空格预览**：先点击一行聚焦面板，再用 `↑` / `↓` 选图，按 `Space` 或 `Enter` 弹出大图（也可以双击列表行、双击顶部预览区或点击展开按钮），操作方式和 macOS 空格预览一致。
 
 画廊筛选与快捷操作：
 
-- **`All` / 当前会话（`Current`）一键切换**：点击面板顶栏的范围胶囊按钮，可在全部近期图片（`All`）与当前聚焦会话之间切换，切换后直接显示当前终端短 ID。
-- **原生应用图标、终端徽章与悬停详情**：列表行显示来源应用的原生图标与终端 ID 徽章（当前聚焦终端高亮显示），鼠标悬停可查看分辨率、格式、体积、来源终端与文件时间。
-- **跳回对话、打开目录与复制路径**：点击定位按钮可一键跳回所属对话终端并选中对应输出行（Jump to conversation）；点击文件夹按钮可在 Finder、Explorer 或 Linux 文件管理器中定位图片（网页图片直接在浏览器打开）；复制路径按钮带即时 `Copied!` 状态反馈。
+- **`All` / `Smart` / `Current` 三态一键切换**：点击面板顶栏的范围胶囊按钮，可在全部近期图片（`All`，默认）、智能排序（`Smart`：优先把当前会话图片放在 `This session` 分组，其余放在 `Other recent`，当前会话无图时自动回退为按时间倒序并显示提示）与仅当前会话（`Current`，显示当前终端短 ID）之间循环切换，选择会跨会话持久化。
+- **原生应用图标、终端徽章、悬停预览与详情卡**：列表行显示来源应用的原生图标与终端 ID 徽章（当前聚焦终端高亮显示）。悬停顶部预览区可看大图预览；悬停列表行可看缩略图预览（未缓存的本机图片会懒缓存为 `previewOnly`，不会写入查看历史；远端和网页图片悬停时不自动拉取）；悬停时间列或预览标题栏可弹出可交互详情卡，提供单行操作（`Image`、`Path`、`Finder` / `Folder` / `Web`、`Jump`、`Open` / `Play`）。
+- **跳回对话、打开目录、复制图片与复制路径**：点击定位按钮可一键跳回所属对话终端并选中对应输出行（Jump to conversation）；点击文件夹按钮可在 Finder、Explorer 或 Linux 文件管理器中定位图片（网页图片直接在浏览器打开）；支持复制路径（带 `Copied!` 反馈）和**复制图片**（macOS 通过 AppKit、Windows 通过 PowerShell `-STA`、Linux 通过 `wl-copy` 或 `xclip` 写入系统剪贴板；远端与网页图会先缓存到本机；SVG 写入矢量 SVG 数据；MP4 不支持作为图片复制并给出提示）。快捷键：`Cmd+C`（Windows/Linux 为 `Ctrl+C`）复制图片，`Cmd+Shift+C`（`Ctrl+Shift+C`）复制路径。
 
 悬浮预览窗操作与跨平台特性：
 
 - `Ctrl` + 滚轮（macOS 为 `Cmd` + 滚轮）以鼠标位置为中心缩放；图片超出窗口后可按住左键拖拽或滚动滚轮平移。
-- 顶栏提供 `Fit`、`1:1`、`-` / `+` 缩放、`←` / `→` 翻页（点刷新加载列表后可用）、跳回对话、打开所在文件夹、复制路径（`Copied!`）与关闭按钮（`Space`、`Esc` 或 `×`）。
+- 顶栏提供 `Fit`、`1:1`、`-` / `+` 缩放、`←` / `→` 翻页（点刷新加载列表后可用）、跳回对话、打开所在文件夹、复制图片（`Cmd+C` / `Ctrl+C`）、复制路径（`Cmd+Shift+C` / `Ctrl+Shift+C`，带 `Copied!` 反馈）与关闭按钮（`Space`、`Esc` 或 `×`）。
 - **本机、远端与网页图片，零 Node.js 依赖**：运行在 Herdr 内置 QuickJS 引擎上，支持 macOS、Linux、Windows 客户端及 `herdr-core` 远端主机；预览副本保存在 `data/loupe/`，绝不修改或删除原图。
 
 ## 支持格式与扫描来源
@@ -83,9 +83,9 @@ $env:LOUPE_UNINSTALL=1; try { irm https://dorokuma.github.io/loupe.ps1 | iex } f
 - **终端链接点击**：识别终端可点击的文件链接（`file://` URI、`/path/to/img.png` 或 `~/img.png` 等 POSIX 路径、`C:\path\img.png` 等 Windows 盘符路径，兼容末尾 `:行号` 与 `#L` 后缀），以及路径以图片扩展名结尾的 `http(s)` 链接（如 `https://example.com/plot.png?raw=1`）。
 - **`Loupe` 画廊扫描来源**：合并以下全部来源后，统一按文件真实时间戳（网页图为首次缓存时间）排序保留最新 **40 张**，自动跳过 `.git`、`node_modules` 与缓存目录；再次查看旧图不会篡改排序时间：
   - `TERM`：当前聚焦终端最近 150 行输出中真实存在的图片路径与网页直链（支持 Markdown 语法、带引号路径与软换行路径）。
-  - `AGY`：本机 Antigravity / `agy` 的 `brain` 目录（`All` 范围扫描最近 14 天；当前会话范围仅扫描当前活跃会话最近 30 天）。
-  - `CWD`：当前聚焦终端的工作目录（最近 7 天；切换为当前会话范围时跳过共享工作目录 `CWD`）。
-  - `HIST`：之前在 Loupe 中打开过的图片历史（记录在 `data/loupe/index.json`，当前会话范围下仅保留所属会话记录）。
+  - `AGY`：本机 Antigravity / `agy` 的 `brain` 目录（`All` 与 `Smart` 范围扫描最近 14 天；`Current` 范围仅扫描当前活跃会话最近 30 天）。
+  - `CWD`：当前聚焦终端的工作目录（最近 7 天；`All` 与 `Smart` 范围包含，`Current` 范围跳过共享工作目录 `CWD`）。
+  - `HIST`：之前在 Loupe 中打开过的图片历史（记录在 `data/loupe/index.json`，`Smart` 范围优先排序，`Current` 范围下仅保留所属会话记录）。
 
 ## 本地开发
 

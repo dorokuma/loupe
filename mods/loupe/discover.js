@@ -344,12 +344,15 @@ export function extractTerminalImageRefs(rawText, { cwd = null, homeDir = "", ap
     // 2) file:// URIs and http(s) URLs anywhere
     for (const m of line.matchAll(/file:\/\/[^\s`"')\]]+/gi)) addRef(m[0], refLine);
     for (const m of line.matchAll(/https?:\/\/[^\s`"')\]]+/gi)) addRef(m[0], refLine);
-    // 3) Backtick-quoted, double/single-quoted absolute or relative image paths
-    for (const m of line.matchAll(/[`"']([^`"'\s]+\.(?:png|jpe?g|webp|gif|svg|mp4))[`"']/gi)) addRef(m[1], refLine);
+    // 3) Quote-matched paths: allow spaces ONLY when starting like a real path
+    //    (/, ~/, ./, ../, C:\), while keeping space-free relative names.
+    for (const m of line.matchAll(/`((?:(?:\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/])[^`\r\n]+|[^`\r\n\s]+)\.(?:png|jpe?g|webp|gif|svg|mp4))`/gi)) addRef(m[1], refLine);
+    for (const m of line.matchAll(/"((?:(?:\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/])[^"\r\n]+|[^"\r\n\s]+)\.(?:png|jpe?g|webp|gif|svg|mp4))"/gi)) addRef(m[1], refLine);
+    for (const m of line.matchAll(/'((?:(?:\/|~\/|\.{1,2}\/|[A-Za-z]:[\\/])[^'\r\n]+|[^'\r\n\s]+)\.(?:png|jpe?g|webp|gif|svg|mp4))'/gi)) addRef(m[1], refLine);
     // 4a) Bare Windows drive paths: C:\dir\img.png (or C:/dir/img.png)
     for (const m of line.matchAll(/[A-Za-z]:\\(?:[\w\-.() ]+(?:\\|\/))+[\w\-. ]+\.(?:png|jpe?g|webp|gif|svg|mp4)/gi)) addRef(m[0], refLine);
-    // 4b) Bare absolute paths or paths containing '/' with an image extension
-    for (const m of line.matchAll(/(?:^|[\s(,=])((?:\/|\.{1,2}\/|[\w.-]+\/)[\w.\/-]+\.(?:png|jpe?g|webp|gif|svg|mp4))/gi)) addRef(m[1], refLine);
+    // 4b) Bare absolute, ~/, or relative paths containing '/' (Unicode/CJK safe)
+    for (const m of line.matchAll(/(?:^|[\s(,=])((?:\/|~\/|\.{1,2}\/|[^\s`"'()[\],=<>:]+\/)[^\s`"'()[\],=<>:]+\.(?:png|jpe?g|webp|gif|svg|mp4))/gi)) addRef(m[1], refLine);
   }
 
   function addRef(raw, atLine) {
@@ -377,7 +380,7 @@ function isOpenPathPrefix(text) {
   // Only join a wrapped *filesystem path* that ends mid-segment (ends with '/'
   // or a partial filename). A complete URL already ends at its own line.
   if (/^https?:\/\//i.test(t) || /\.(?:png|jpe?g|webp|gif|svg|mp4)$/i.test(t)) return false;
-  return /(?:file:\/\/|\/|(?:^|[\s(,=])[\w.-]+\/|[A-Za-z]:\\)/.test(t) && !/[\s>)"'`]$/.test(t);
+  return /(?:file:\/\/|\/|~\/|(?:^|[\s(,=])[\w.-]+\/|[A-Za-z]:\\)/.test(t) && !/[\s>)"'`]$/.test(t);
 }
 
 /**
@@ -422,14 +425,16 @@ const NAME_GROUP = [
 
 /**
  * Build the POSIX `find` argv directly: NO `sh -c` at all, so parentheses /
- * quotes are real find primitives and never shell syntax. The directory is
- * argv[0] (after `find`), passed verbatim — a directory named `$(touch …)` is
- * inert. `style` picks the metadata emitter:
+ * quotes are real find primitives and never shell syntax. `-H` follows only
+ * symlinked scan roots without descending into nested symlinks. The directory
+ * is argv[1] (after `find -H`), passed verbatim — a directory named `$(touch …)`
+ * is inert. `style` picks the metadata emitter:
  *   "gnu"        `-exec stat -c` (GNU/Linux: birth, mtime, size, path)
  *   "bsd-remote" `-exec stat -f` (macOS/BSD: birth, mtime, size, path)
  */
 export function buildFindArgs(dir, maxDepth, days, style = "gnu") {
   const head = [
+    "-H",
     String(dir),
     "-maxdepth", String(maxDepth),
     "(", ...PRUNE_GROUP,
@@ -694,6 +699,7 @@ export async function discoverRecentImages({
   const seen = new Set();
   const byKey = new Map();
   const currentOnly = scope === "current";
+  const smartOrder = scope === "smart";
   const { convToTerminal, terminalToConvs } = buildTerminalConvMap(liveTerminals);
   const focusTerm = focusCtx.terminal || null;
   const focusConvSet = focusTerm ? (terminalToConvs.get(focusTerm) || new Set()) : new Set();
@@ -754,6 +760,9 @@ export async function discoverRecentImages({
       if (existing) {
         if (entry.source === "terminal" && existing.source !== "terminal") {
           existing.source = "terminal";
+        }
+        if (entry.source === "terminal" || (entry.source === "agy" && entry.terminal)) {
+          existing.weakOwner = false;
         }
         if (existing.weakOwner && entry.source === "hist" && (entry.terminal || entry.program)) {
           if (entry.terminal) existing.terminal = entry.terminal;
@@ -1045,6 +1054,7 @@ export async function discoverRecentImages({
           width: Number(e.width) || 0,
           height: Number(e.height) || 0,
           format: typeof e.format === "string" ? e.format : "",
+          ...(e.monochrome ? { monochrome: true } : {}),
           terminal: itemTerm,
           convId,
           program: liveProg || storedProg || null,
@@ -1071,6 +1081,29 @@ export async function discoverRecentImages({
     for (const item of list) add(item);
   }
 
-  out.sort((a, b) => ((b.mtimeSec || b.createdAtSec || 0) - (a.mtimeSec || a.createdAtSec || 0)));
+  for (const item of out) {
+    if (!focusTerm) {
+      item.sessionTier = 0;
+    } else if (
+      item.source === "terminal" ||
+      (item.terminal === focusTerm && item.weakOwner !== true) ||
+      (item.convId && focusConvSet.has(item.convId))
+    ) {
+      item.sessionTier = 2;
+    } else if (item.terminal === focusTerm && item.weakOwner === true) {
+      item.sessionTier = 1;
+    } else {
+      item.sessionTier = 0;
+    }
+  }
+
+  if (smartOrder) {
+    out.sort((a, b) =>
+      ((b.sessionTier || 0) - (a.sessionTier || 0)) ||
+      ((b.mtimeSec || b.createdAtSec || 0) - (a.mtimeSec || a.createdAtSec || 0))
+    );
+  } else {
+    out.sort((a, b) => ((b.mtimeSec || b.createdAtSec || 0) - (a.mtimeSec || a.createdAtSec || 0)));
+  }
   return out.slice(0, 40);
 }

@@ -62,18 +62,18 @@ Three ways to open an image:
 
 1. **Click a link in the terminal.** Click any image path or direct image URL printed in Herdr to open a floating preview window over your terminal.
 2. **Toggle the Loupe side gallery.** When your layout includes a `sidebar-footer` (such as Magpie), the installer places a gallery icon button beside the settings gear at the bottom of the sidebar. `Ctrl+Shift+I` is also bound if that key is free and no Loupe shortcut exists yet. Click the icon or press `Ctrl+Shift+I` to show or hide the right-side **Loupe** recent gallery.
-3. **Quick Look from the gallery.** Click a row once to focus the panel, then move with `↑` / `↓` and press `Space` or `Enter` (or double-click the row, or click its expand icon) to open the floating window, similar to macOS Quick Look.
+3. **Quick Look from the gallery.** Click a row once to focus the panel, then move with `↑` / `↓` and press `Space` or `Enter` (or double-click a row, double-click the top preview stage, or click its expand icon) to open the floating window, similar to macOS Quick Look.
 
 Gallery controls and item actions:
 
-- **One-click `All` / `Current` scope toggle**: switch the panel header pill between `All` recent images and the focused conversation (`Current`, labeled with the active terminal ID).
-- **Native app icons, badges, and hover details**: each item displays its originating app icon and terminal ID badge (highlighted when active), with a hover tooltip showing dimensions, file size, source, terminal context, and timestamps.
-- **Jump, reveal, and copy**: click **Jump to conversation** to focus the originating terminal and select the matching line in scrollback, reveal the file in Finder / Explorer / your Linux file manager (or open web URLs in your browser), or copy the path with instant `Copied!` confirmation.
+- **Three-state `All` / `Smart` / `Current` scope toggle**: click the panel header pill to cycle between `All` recent images (default), `Smart` (prioritizes images from the active conversation under `This session` and groups others under `Other recent`, falling back to recent time order with a notice when the active session has none), and `Current` (strictly filtered to the active terminal ID). The selected scope persists across sessions.
+- **Native app icons, badges, hover previews, and Info card**: each item displays its originating app icon and terminal ID badge (highlighted when active). Hover the top preview stage for a larger preview, hover a list row for a compact thumbnail preview (local uncached files are lazily cached as `previewOnly` without entering viewing history; remote and web images are never fetched on hover), and hover a row timestamp or the preview header for an interactive Info card with metadata and single-row actions (`Image`, `Path`, `Finder` / `Folder` / `Web`, `Jump`, and `Open` / `Play`).
+- **Jump, reveal, Copy Image, and Copy Path**: click **Jump to conversation** to focus the originating terminal and select the matching line in scrollback, reveal the file in Finder / Explorer / your Linux file manager (or open web URLs in your browser), copy the path with instant `Copied!` confirmation, or **Copy Image** to place the image on your system clipboard (macOS via AppKit, Windows via PowerShell `-STA`, Linux via `wl-copy` or `xclip`; remote and web images are cached locally first; SVGs are copied as SVG data; MP4 videos show a warning). Press `Cmd+C` (`Ctrl+C` on Windows/Linux) to copy the image, or `Cmd+Shift+C` (`Ctrl+Shift+C`) to copy the path.
 
 Inside the floating window:
 
 - Zoom with `Ctrl` + scroll wheel (`Cmd` + scroll on macOS), centered on your pointer. Drag oversized images with the left mouse button or scroll normally to pan.
-- Top-bar controls include `Fit`, `1:1`, `-` / `+` zoom, `←` / `→` paging (after Refresh loads the gallery), Jump to conversation, Reveal, Copy path (`Copied!`), and Close (`Space`, `Esc`, or `×`).
+- Top-bar controls include `Fit`, `1:1`, `-` / `+` zoom, `←` / `→` paging (after Refresh loads the gallery), Jump to conversation, Reveal, Copy image (`Cmd+C` / `Ctrl+C`), Copy path (`Cmd+Shift+C` / `Ctrl+Shift+C`, with `Copied!` feedback), and Close (`Space`, `Esc`, or `×`).
 - **Local, remote, and web images with zero Node.js**: runs on Herdr's built-in QuickJS runtime across macOS, Linux, and Windows, plus remote `herdr-core` hosts. Preview copies live under `data/loupe/` and never alter originals.
 
 ## Formats and Sources
@@ -83,9 +83,9 @@ Inside the floating window:
 - **Terminal link clicks**: handles clickable terminal file links (`file://` URIs, POSIX paths like `/path/to/img.png` or `~/img.png`, Windows drive paths like `C:\path\img.png`, including trailing `:line` or `#L` anchors) and `http(s)` URLs ending in a supported image extension (such as `https://example.com/plot.png?raw=1`).
 - **`Loupe` gallery scan sources**: merges all sources below, sorts them together by real file timestamp (or first-cached time for web URLs) to keep the **40 newest** images, and skips `.git`, `node_modules`, and cache folders. Viewing an older image again never bumps its sort order:
   - `TERM`: existing image paths and URLs in the last 150 lines of the focused terminal (Markdown links, quoted paths, and soft-wrapped paths).
-  - `AGY`: local Antigravity / `agy` `brain` directories (last 14 days in `All` scope, or last 30 days for the active conversation in `Current` scope).
-  - `CWD`: the focused terminal's working directory (last 7 days; skipped in `Current` scope so unrelated workspace files stay out).
-  - `HIST`: images previously opened in Loupe from `data/loupe/index.json` (filtered to the active conversation in `Current` scope).
+  - `AGY`: local Antigravity / `agy` `brain` directories (last 14 days in `All` and `Smart` scopes, or last 30 days for the active conversation in `Current` scope).
+  - `CWD`: the focused terminal's working directory (last 7 days; included in `All` and `Smart`, skipped in `Current` scope so unrelated workspace files stay out).
+  - `HIST`: images previously opened in Loupe from `data/loupe/index.json` (prioritized in `Smart` and filtered to the active conversation in `Current` scope).
 
 ## Development
 

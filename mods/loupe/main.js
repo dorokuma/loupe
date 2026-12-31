@@ -1,7 +1,7 @@
 // Loupe: right-side "recent images" panel + draggable floating window.
 // Pure QuickJS ESM. All process/file work happens via injected herdr APIs only.
 import { View, div, svg, image } from "gpui-kit";
-import { v_flex, h_flex, Scrollbar, ScrollHandle } from "gpui-base";
+import { v_flex, h_flex, Scrollbar, ScrollHandle, Popup } from "gpui-base";
 import {
   theme, settings, props, checking, run, closeOverlay, openOverlay,
   exec, hc, home, appHome, shared, setShared, notify, focused, spaces,
@@ -29,6 +29,13 @@ function isGifItem(item, pv = null) {
 }
 function isOversizedGif(item, pv = null) {
   return isGifItem(item, pv) && (Number(pv?.bytes || item?.bytes) || 0) > MAX_GIF_BYTES;
+}
+function renderMediaElement(media, id, drawW, drawH, t, pos = null) {
+  const el = (media?.monochrome && String(media?.format || "").toLowerCase() === "svg")
+    ? svg(media.relPath).id(id).text_color(t.foreground)
+    : image(media.relPath).id(id);
+  if (pos) return el.absolute().left(pos.left).top(pos.top).w(drawW).h(drawH);
+  return el.w(drawW).h(drawH).flex_none();
 }
 function hasValidCachedMeta(item) {
   return Boolean(item?.cacheFile && item.relPath && (item.width > 0 || item.format === "mp4"));
@@ -233,6 +240,39 @@ function loupeLogo(t, size) {
 const PANEL_REFRESH_MS = 5000;
 const PREVIEW_BUDGET_MS = 25000;
 const PREVIEW_STAGE_H = 180;
+const HOVER_OPEN_DELAY_MS = 160;
+const HOVER_LARGE_DELAY_MS = 200;
+const HOVER_WARM_DELAY_MS = 40;
+const HOVER_CLOSE_DELAY_MS = 180;
+const PREVIEW_CACHE_MAX = 40;
+
+const VALID_SCOPES = new Set(["all", "smart", "current"]);
+const SCOPE_CYCLE = { all: "smart", smart: "current", current: "all" };
+function normalizeScope(v) {
+  return VALID_SCOPES.has(v) ? v : "all";
+}
+function readSavedScope() {
+  try {
+    const sh = shared?.("loupe.scope");
+    if (VALID_SCOPES.has(sh)) return sh;
+  } catch (_) {}
+  try {
+    if (typeof localStorage !== "undefined" && typeof localStorage.getItem === "function") {
+      const saved = localStorage.getItem("loupe.scope");
+      if (VALID_SCOPES.has(saved)) return saved;
+    }
+  } catch (_) {}
+  return "all";
+}
+function persistScope(val) {
+  const v = normalizeScope(val);
+  try { if (!checking?.()) setShared?.("loupe.scope", v); } catch (_) {}
+  try {
+    if (!checking?.() && typeof localStorage !== "undefined" && typeof localStorage.setItem === "function") {
+      localStorage.setItem("loupe.scope", v);
+    }
+  } catch (_) {}
+}
 
 // A GIF can sit frozen on its first frame when the OS has reduced motion on
 // or the Herdr window lacks focus. The floating window points at the fix in
@@ -403,6 +443,34 @@ function baseName(p) {
   const i = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"));
   return i >= 0 ? s.slice(i + 1) : s;
 }
+function middleTruncate(text, maxChars = 36, tailChars = 12) {
+  const chars = Array.from(String(text || ""));
+  if (chars.length <= maxChars) return chars.join("");
+  const tail = Math.max(1, Math.min(tailChars, maxChars - 2));
+  const head = Math.max(1, maxChars - tail - 1);
+  return `${chars.slice(0, head).join("")}…${chars.slice(chars.length - tail).join("")}`;
+}
+function compactDisplayPath(rawPath, maxChars = 34, isLocal = true) {
+  const s = String(rawPath || "");
+  if (!s) return "";
+  if (/^https?:\/\//i.test(s)) {
+    return middleTruncate(s.replace(/^https?:\/\//i, ""), maxChars, 14);
+  }
+  const dir = parentDirOf(s);
+  let shown = dir && dir !== "." ? dir : s;
+  if (isLocal) {
+    try {
+      const h = String(home?.() || "").replace(/[\\/]+$/, "");
+      if (h) {
+        const normShown = shown.replace(/\\/g, "/");
+        const normHome = h.replace(/\\/g, "/");
+        if (normShown === normHome) shown = "~";
+        else if (normShown.startsWith(normHome + "/")) shown = `~${normShown.slice(normHome.length)}`;
+      }
+    } catch (_) {}
+  }
+  return middleTruncate(shown, maxChars, 16);
+}
 function isVisibleInLayout(root, modName, fallback = true) {
   if (!root || typeof root !== "object") return fallback;
   let found = false, visible = false;
@@ -486,6 +554,15 @@ function arrowDir(e) {
   return 0;
 }
 
+function copyShortcutKind(e) {
+  if (e?.is_held || keyName(e) !== "c") return null;
+  const m = e?.modifiers || {};
+  const isMac = localPlatform() === "macos";
+  const primary = isMac ? (m.platform && !m.control && !m.alt) : (m.control && !m.platform && !m.alt);
+  if (!primary) return null;
+  return m.shift ? "path" : "image";
+}
+
 /** A small icon button used in both modes. */
 function iconButton(id, iconName, tip, onClick, t, opts = null) {
   const size = opts?.size || 26;
@@ -545,6 +622,16 @@ function buildWindowsOpenUrlCommand(url) {
   ].join(" ");
 }
 
+const LINUX_REVEAL_DIR_SCRIPT =
+  'd=$1; [ -d "$d" ] || exit 2; ' +
+  '[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || exit 5; ' +
+  'command -v xdg-open >/dev/null 2>&1 || exit 127; ' +
+  'xdg-open "$d" </dev/null >/dev/null 2>&1 & pid=$!; ' +
+  'for _ in 1 2 3 4; do ' +
+  'if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; exit $?; fi; ' +
+  'sleep 0.1 2>/dev/null || { sleep 1; break; }; done; ' +
+  'if ! kill -0 "$pid" 2>/dev/null; then wait "$pid"; exit $?; fi; exit 0';
+
 async function revealLocalPath(filePath) {
   const plat = localPlatform();
   const raw = String(filePath || "");
@@ -557,7 +644,7 @@ async function revealLocalPath(filePath) {
   }
   const dir = parentDirOf(raw);
   const safeDir = dir.startsWith("-") ? `./${dir}` : dir;
-  return exec("xdg-open", [safeDir], { timeout: 5000 });
+  return exec("sh", ["-c", LINUX_REVEAL_DIR_SCRIPT, "loupe-reveal-dir", safeDir], { timeout: 5000 });
 }
 
 async function revealItem(item, pv, cx, onMissingCache = null) {
@@ -608,6 +695,196 @@ async function revealItem(item, pv, cx, onMissingCache = null) {
     }
   } catch (e) {
     notify({ title: "Loupe", body: e && e.message ? e.message : String(e), level: "warning" });
+  }
+}
+
+function inferImageFormat(item, pv = null, filePath = "") {
+  const rawFmt = String(pv?.format || item?.format || "").toLowerCase();
+  if (rawFmt === "jpg") return "jpeg";
+  if (rawFmt === "png" || rawFmt === "jpeg" || rawFmt === "webp" || rawFmt === "gif" || rawFmt === "svg" || rawFmt === "mp4") {
+    return rawFmt;
+  }
+  const src = String(filePath || item?.displayPath || item?.pathOrUrl || "").replace(/[?#].*$/, "");
+  const m = src.match(/\.([A-Za-z0-9]+)$/);
+  const ext = m ? m[1].toLowerCase() : "";
+  if (ext === "jpg") return "jpeg";
+  if (ext === "png" || ext === "jpeg" || ext === "webp" || ext === "gif" || ext === "svg" || ext === "mp4") return ext;
+  return "png";
+}
+
+function resolveLocalCachePath(item) {
+  const name = item?.cacheFile;
+  if (!isGeneratedCacheName(name) || item?.relPath !== `data/loupe/${name}`) return null;
+  const root = cleanAppHome();
+  const isWin = localPlatform() === "windows";
+  const absolute = isWin ? /^[A-Za-z]:[\\/]/.test(root) : root.startsWith("/");
+  if (!absolute || /[\x00-\x1f]/.test(root) || root.split(/[\\/]/).some((part) => part === "." || part === "..")) {
+    return null;
+  }
+  const full = `${root}/data/loupe/${name}`;
+  return isWin ? full.replace(/\//g, "\\") : full;
+}
+
+const MACOS_COPY_IMAGE_JXA = [
+  'ObjC.import("AppKit");',
+  "function run(argv) {",
+  "  var p = argv[0];",
+  '  var fmt = String(argv[1] || "png").toLowerCase();',
+  "  var data = $.NSData.dataWithContentsOfFile(p);",
+  '  if (!data || Number(data.length) === 0) throw new Error("Image file not found or empty");',
+  "  var pb = $.NSPasteboard.generalPasteboard;",
+  "  var item = $.NSPasteboardItem.alloc.init;",
+  '  if (fmt === "svg") {',
+  '    var svgText = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);',
+  '    item.setDataForType(data, "public.svg-image");',
+  "    if (svgText) item.setStringForType(svgText, $.NSPasteboardTypeString);",
+  "  } else {",
+  "    var img = $.NSImage.alloc.initWithData(data);",
+  '    if (!img || !img.isValid) throw new Error("Could not decode image data");',
+  "    var tiff = img.TIFFRepresentation;",
+  '    var png = fmt === "png" ? data : null;',
+  "    if (!png && tiff) {",
+  "      var rep = $.NSBitmapImageRep.imageRepWithData(tiff);",
+  "      if (rep) png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());",
+  "    }",
+  '    if (!png && !tiff) throw new Error("Could not encode image for clipboard");',
+  "    if (png) item.setDataForType(png, $.NSPasteboardTypePNG);",
+  "    if (tiff) item.setDataForType(tiff, $.NSPasteboardTypeTIFF);",
+  "  }",
+  "  pb.clearContents;",
+  "  var ok = pb.writeObjects($.NSArray.arrayWithObject(item));",
+  '  if (!ok) throw new Error("Failed to write image to clipboard");',
+  "}",
+].join("\n");
+
+function buildWindowsCopyImageCommand(filePath, format) {
+  const b64 = utf8ToBase64(String(filePath));
+  if (format === "svg") {
+    return [
+      "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Stop';",
+      `$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(b64)}')).Replace('/','\\');`,
+      "if(-not [IO.File]::Exists($p)){ [Console]::Error.WriteLine('Image file not found'); exit 2 };",
+      "Add-Type -AssemblyName System.Windows.Forms;",
+      "$txt=[IO.File]::ReadAllText($p, [Text.Encoding]::UTF8);",
+      "[Windows.Forms.Clipboard]::SetText($txt);",
+      "exit 0",
+    ].join(" ");
+  }
+  return [
+    "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $ErrorActionPreference='Stop';",
+    `$p=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${psQuote(b64)}')).Replace('/','\\');`,
+    "if(-not [IO.File]::Exists($p)){ [Console]::Error.WriteLine('Image file not found'); exit 2 };",
+    "Add-Type -AssemblyName System.Windows.Forms, System.Drawing;",
+    "$img=$null; $bmp=$null; $ms=$null;",
+    "try{",
+    "  $img=[Drawing.Image]::FromFile($p);",
+    "  $bmp=New-Object Drawing.Bitmap $img;",
+    "  $ms=New-Object IO.MemoryStream;",
+    "  $bmp.Save($ms, [Drawing.Imaging.ImageFormat]::Png);",
+    "  $ms.Position=0;",
+    "  $do=New-Object Windows.Forms.DataObject;",
+    "  $do.SetImage($bmp);",
+    "  $do.SetData('PNG', $false, $ms);",
+    "  [Windows.Forms.Clipboard]::SetDataObject($do, $true);",
+    "}catch{ [Console]::Error.WriteLine($_.Exception.Message); exit 3 }",
+    "finally{ if($ms){$ms.Dispose()}; if($bmp){$bmp.Dispose()}; if($img){$img.Dispose()} };",
+    "exit 0",
+  ].join(" ");
+}
+
+const LINUX_COPY_IMAGE_SCRIPT =
+  'p=$1; fmt=$2; [ -f "$p" ] && [ -r "$p" ] || exit 2; ' +
+  '[ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || exit 5; ' +
+  'case "$fmt" in ' +
+  'png) mime="image/png" ;; ' +
+  'jpeg|jpg) mime="image/jpeg" ;; ' +
+  'webp) mime="image/webp" ;; ' +
+  'gif) mime="image/gif" ;; ' +
+  'svg) mime="image/svg+xml" ;; ' +
+  '*) mime="image/png" ;; ' +
+  'esac; ' +
+  'src="$p"; tmp=""; ' +
+  'cleanup() { [ -n "$tmp" ] && rm -f "$tmp"; }; trap cleanup EXIT; ' +
+  'case "$fmt" in jpeg|jpg|webp|gif) ' +
+  'if command -v magick >/dev/null 2>&1; then tmp=$(mktemp 2>/dev/null) && magick "$p" "png:$tmp" >/dev/null 2>&1 && { src="$tmp"; mime="image/png"; }; ' +
+  'elif command -v convert >/dev/null 2>&1; then tmp=$(mktemp 2>/dev/null) && convert "$p" "png:$tmp" >/dev/null 2>&1 && { src="$tmp"; mime="image/png"; }; ' +
+  'fi ;; esac; ' +
+  'if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then ' +
+  'wl-copy --type "$mime" < "$src" >/dev/null 2>&1; exit $?; ' +
+  'fi; ' +
+  'if [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null 2>&1; then ' +
+  'xclip -selection clipboard -t "$mime" -i < "$src" >/dev/null 2>&1; exit $?; ' +
+  'fi; ' +
+  'exit 127';
+
+async function copyLocalImageToClipboard(filePath, format) {
+  const plat = localPlatform();
+  const raw = String(filePath || "");
+  const fmt = inferImageFormat(null, { format }, raw);
+  if (plat === "macos") {
+    return exec("osascript", ["-l", "JavaScript", "-e", MACOS_COPY_IMAGE_JXA, raw, fmt], { timeout: 8000 });
+  }
+  if (plat === "windows") {
+    return exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-STA", "-Command", buildWindowsCopyImageCommand(raw, fmt)], { timeout: 8000 });
+  }
+  const safePath = raw.startsWith("-") ? `./${raw}` : raw;
+  return exec("sh", ["-c", LINUX_COPY_IMAGE_SCRIPT, "loupe-copy-image", safePath, fmt], { timeout: 8000 });
+}
+
+async function copyImageToClipboard(item, pv, onCached = null) {
+  if (!item || checking?.()) return false;
+  if (isVideoItem(item, pv)) {
+    const pathShortcut = localPlatform() === "macos" ? "Cmd+Shift+C" : "Ctrl+Shift+C";
+    notify({ title: "Loupe", body: `Cannot copy MP4 video as an image (use ${pathShortcut} to copy path)`, level: "warning" });
+    return false;
+  }
+  try {
+    const cachedCandidate = resolveLocalCachePath(pv) || resolveLocalCachePath(item);
+    let localPath = null;
+    if (cachedCandidate && typeof fs?.exists === "function" && await fs.exists(cachedCandidate)) {
+      localPath = cachedCandidate;
+    }
+    const target = item.displayPath || item.pathOrUrl || "";
+    const isUrl = item.kind === "url" || /^https?:\/\//i.test(target);
+    if (!localPath && !isUrl && item.machine == null && target && typeof fs?.exists === "function" && await fs.exists(target)) {
+      localPath = target;
+    }
+    if (!localPath) {
+      const deps = { exec, fs, appHomeDir: cleanAppHome(), platform: localPlatform(), writeTextFile };
+      const cached = await cacheImageSource({
+        kind: item.kind || "file",
+        pathOrUrl: item.pathOrUrl || item.displayPath,
+        machine: item.machine ?? null,
+        label: item.source,
+        terminal: item.terminal || null,
+        raw: item.raw || null,
+        program: sanitizeProgram(item.program),
+        previewOnly: true,
+      }, deps, Date.now() + PREVIEW_BUDGET_MS);
+      if (typeof onCached === "function") onCached(cached);
+      localPath = resolveLocalCachePath(cached);
+    }
+    if (!localPath) {
+      notify({ title: "Loupe", body: "Could not resolve local image file to copy", level: "warning" });
+      return false;
+    }
+    const fmt = inferImageFormat(item, pv, localPath);
+    const res = await copyLocalImageToClipboard(localPath, fmt);
+    if (res && res.code !== 0) {
+      let msg = String(res.stderr || "").trim();
+      if (!msg) {
+        if (res.code === 2) msg = "Image file not found on disk";
+        else if (res.code === 5) msg = "No graphical display available for clipboard";
+        else if (res.code === 127) msg = "Install wl-copy (Wayland) or xclip (X11) to copy images";
+        else msg = "Could not copy image to clipboard";
+      }
+      notify({ title: "Loupe", body: msg, level: "warning" });
+      return false;
+    }
+    return true;
+  } catch (e) {
+    notify({ title: "Loupe", body: e && e.message ? e.message : String(e), level: "warning" });
+    return false;
   }
 }
 
@@ -1000,6 +1277,10 @@ class WindowMode {
     this.copied = false;
     this.copySeq = 0;
     this.copyTimer = null;
+    this.copiedImg = false;
+    this.copyImgSeq = 0;
+    this.copyImgTimer = null;
+    this.copyingImg = false;
   }
 
   close() {
@@ -1007,6 +1288,7 @@ class WindowMode {
     this.invalidateExternal();
     this.loadSeq++; this.scanGen++;
     try { this.copyTimer?.cancel?.(); } catch (_) {}
+    try { this.copyImgTimer?.cancel?.(); } catch (_) {}
     this.item = null;
     closeOverlay(props()?.overlay);
   }
@@ -1085,10 +1367,14 @@ class WindowMode {
     // during the wait be inherited by the new one.
     const keepView = opts?.preserveView === true && this.targetKey === this.itemIdentity(this.item);
     const forceRefresh = Boolean(opts && opts.force === true);
-    if (!keepView && this.copied) {
+    if (!keepView && (this.copied || this.copiedImg || this.copyingImg)) {
       this.copied = false;
       this.copySeq++;
       try { this.copyTimer?.cancel?.(); } catch (_) {}
+      this.copiedImg = false;
+      this.copyingImg = false;
+      this.copyImgSeq++;
+      try { this.copyImgTimer?.cancel?.(); } catch (_) {}
     }
     this.host.cxNotify();
     const seq = ++this.loadSeq;
@@ -1128,6 +1414,10 @@ class WindowMode {
           this.dragging = false;
           this.copied = false;
           this.copySeq++;
+          this.copiedImg = false;
+          this.copyingImg = false;
+          this.copyImgSeq++;
+          try { this.copyImgTimer?.cancel?.(); } catch (_) {}
         }
         this.item = cached;
         this.panTo(this.panX, this.panY);
@@ -1173,10 +1463,7 @@ class WindowMode {
     // the scan runs, the refresh must respect the NEW choice, not re-select the
     // item that was showing when the scan started.
     const selectSeqAtStart = this.userSelectSeq;
-    const scope = (() => {
-      try { return shared?.("loupe.scope") === "current" ? "current" : "all"; }
-      catch (_) { return "all"; }
-    })();
+    const scope = readSavedScope();
     const ctx = {
       exec, hc, fs,
       homeDir: home(), appHomeDir: cleanAppHome(),
@@ -1386,6 +1673,59 @@ class WindowMode {
     }
   }
 
+  copyImage(cx) {
+    const item = this.item;
+    if (!item || this.host.closed || this.copyingImg) return;
+    const seq = ++this.copyImgSeq;
+    this.copyingImg = true;
+    const notifyView = (c) => {
+      if (typeof c?.notify === "function") {
+        try { c.notify(); return; } catch (_) {}
+      }
+      this.host.cxNotify();
+    };
+    const resetCopied = (cx2) => {
+      if (this.host.closed || seq !== this.copyImgSeq) return;
+      this.copiedImg = false;
+      notifyView(cx2);
+    };
+    notifyView(cx);
+    const started = this.host.spawn(async (cx2) => {
+      let ok = false;
+      try {
+        ok = await copyImageToClipboard(item, item);
+      } finally {
+        if (seq === this.copyImgSeq) this.copyingImg = false;
+      }
+      if (!ok || this.host.closed || seq !== this.copyImgSeq) {
+        if (!this.host.closed && seq === this.copyImgSeq) notifyView(cx2);
+        return;
+      }
+      this.copiedImg = true;
+      notifyView(cx2);
+      try { this.copyImgTimer?.cancel?.(); } catch (_) {}
+      const timerObj = typeof cx2?.timer?.after === "function" ? cx2.timer
+        : (typeof cx?.timer?.after === "function" ? cx.timer
+          : (typeof this.host.cxRef?.timer?.after === "function" ? this.host.cxRef.timer : null));
+      if (timerObj) {
+        try {
+          this.copyImgTimer = timerObj.after(1500, (cx3) => resetCopied(cx3));
+          return;
+        } catch (_) {}
+      }
+      const sleeper = typeof cx2?.sleep === "function" ? cx2
+        : (typeof cx?.sleep === "function" ? cx : this.host.cxRef);
+      if (typeof sleeper?.sleep === "function") {
+        await sleeper.sleep(1500);
+        resetCopied(cx2);
+      }
+    }, cx);
+    if (!started && seq === this.copyImgSeq) {
+      this.copyingImg = false;
+      notifyView(cx);
+    }
+  }
+
   revealCurrent(cx) {
     if (!this.item || this.host.closed) return;
     const item = this.item;
@@ -1403,11 +1743,12 @@ class WindowMode {
    * the title, Refresh and the × that closes it. Paging controls appear only
    * when there is more than one image to page through.
    */
-  topBar(t) {
+  topBar(t, liveCtx = null) {
     if (isVideoItem(this.item)) return this.videoTopBar(t);
     const canPage = this.gallery.length > 1;
-    const narrow = (this.winWidth > 0 ? this.winWidth / zoom() : 420) < 580;
-    const winItemBadge = this.item ? resolveItemBadge(this.item, liveTerminalContext(), null, t) : null;
+    const narrow = (this.winWidth > 0 ? this.winWidth / zoom() : 420) < 612;
+    const ctx = liveCtx || (this.item ? liveTerminalContext() : null);
+    const winItemBadge = this.item ? resolveItemBadge(this.item, ctx, null, t) : null;
     const winItemTip = this.item ? formatItemTooltip(this.item, null, winItemBadge) : "";
     const title = div().flex_1().min_w(0).overflow_hidden().text_size(13).font_semibold()
       .text_color(t.foreground).truncate()
@@ -1416,6 +1757,9 @@ class WindowMode {
     const copyOpts = this.copied ? { color: t.accent, hoverColor: t.accent } : null;
     const copyTip = this.copied ? "Copied!" : "Copy path";
     const copyIcon = this.copied ? "check" : "copy";
+    const copyImgOpts = this.copiedImg ? { color: t.accent, hoverColor: t.accent } : null;
+    const copyImgTip = this.copiedImg ? "Image copied!" : (this.copyingImg ? "Copying image…" : "Copy image");
+    const copyImgIcon = this.copiedImg ? "check" : "copy-image";
     const revealTip = revealTooltipFor(this.item, this.item);
     if (!narrow) {
       const bar = h_flex().flex_none().h(40).px(12).gap(8).items_center().cursor_grab()
@@ -1443,6 +1787,7 @@ class WindowMode {
           .child(div().w(1).h(16).bg(t.border).flex_none())
           .child(iconButton("lp-jump", "locate", "Jump to conversation", (cx) => this.jumpCurrent(cx), t))
           .child(iconButton("lp-reveal", "folder", revealTip, (cx) => this.revealCurrent(cx), t))
+          .child(iconButton("lp-copy-img", copyImgIcon, copyImgTip, (cx) => this.copyImage(cx), t, copyImgOpts))
           .child(iconButton("lp-copy", copyIcon, copyTip, (cx) => this.copyPath(cx), t, copyOpts));
         bar.child(div().text_size(11).text_color(t.dim).w(44).flex_none()
           .child(this.mode === "fit" ? "Fit" : `${Math.round(this.scale * 100)}%`));
@@ -1466,7 +1811,7 @@ class WindowMode {
       .child(iconButton("lp-close", "close", "Close window", () => this.close(), t));
     if (!this.item) return row1;
 
-    // Row 2: the compact action row -, +, Fit, 1:1, jump, reveal and copy path.
+    // Row 2: the compact action row -, +, Fit, 1:1, jump, reveal, copy image and copy path.
     const row2 = h_flex().flex_none().h(36).px(12).gap(6).items_center()
       .border_b(1).border_color(t.border)
       .child(barButton(t, "lp-minus", "-", () => this.zoomBy(1 / 1.25), "Zoom out"))
@@ -1476,6 +1821,7 @@ class WindowMode {
       .child(div().w(1).h(16).bg(t.border).flex_none())
       .child(iconButton("lp-jump", "locate", "Jump to conversation", (cx) => this.jumpCurrent(cx), t))
       .child(iconButton("lp-reveal", "folder", revealTip, (cx) => this.revealCurrent(cx), t))
+      .child(iconButton("lp-copy-img", copyImgIcon, copyImgTip, (cx) => this.copyImage(cx), t, copyImgOpts))
       .child(iconButton("lp-copy", copyIcon, copyTip, (cx) => this.copyPath(cx), t, copyOpts));
     return v_flex().flex_none().child(row1).child(row2);
   }
@@ -1525,7 +1871,7 @@ class WindowMode {
         .cursor_pointer().on_click((_e, cx) => { this.refresh(cx); }).child("Refresh"));
   }
 
-  canvas() {
+  canvas(t) {
     const box = this.canvasBox();
     const { imgLeft, imgTop } = this.imagePosition(box);
     const canvas = div().id("lp-canvas").relative().flex_1().min_h(0).overflow_hidden()
@@ -1552,7 +1898,7 @@ class WindowMode {
       else canvas.cursor_grab();
     }
     if (isOversizedGif(this.item)) return canvas.child(div().size_full().flex().items_center().justify_center().child("GIF exceeds 16 MiB inline animation limit"));
-    return canvas.child(image(this.item.relPath).id(`lp-win-img:${this.item.cacheFile || this.item.relPath}`).absolute().left(imgLeft).top(imgTop).w(box.drawW).h(box.drawH));
+    return canvas.child(renderMediaElement(this.item, `lp-win-img:${this.item.cacheFile || this.item.relPath}`, box.drawW, box.drawH, t, { left: imgLeft, top: imgTop }));
   }
 
   /** One dim line under the canvas: how to unfreeze a GIF that shows only its first frame. */
@@ -1564,6 +1910,7 @@ class WindowMode {
   }
 
   render(t) {
+    const liveCtx = this.item ? liveTerminalContext() : null;
     const root = v_flex().id("lp-window-root").track_focus(this.host.handle).size_full().bg(t.popover)
       .on_key_down((e, cx) => {
         // Open/close keys reject held repeats (a long-pressed Space must not
@@ -1571,13 +1918,20 @@ class WindowMode {
         // any modifier chord; arrows page only as bare keys.
         if (!e.is_held && isBare(e) && (keyName(e) === "escape" || isPlainSpace(e))) { this.close(); cx.stop_propagation(); return; }
         if (!e.is_held && isBare(e) && keyName(e) === "enter" && isVideoItem(this.item)) { this.openExternalCurrent(cx); cx.stop_propagation(); return; }
+        const copyKind = copyShortcutKind(e);
+        if (copyKind && this.item) {
+          if (copyKind === "path") this.copyPath(cx);
+          else this.copyImage(cx);
+          cx.stop_propagation();
+          return;
+        }
         const dir = isBare(e) ? arrowDir(e) : 0;
         if (dir !== 0 && this.gallery.length > 1) { this.page(dir); cx.stop_propagation(); }
       })
-      .child(this.topBar(t));
+      .child(this.topBar(t, liveCtx));
     if (!this.item) return root.child(this.emptyBody(t));
-    const winBottomBadge = this.item ? resolveItemBadge(this.item, liveTerminalContext(), null, t) : null;
-    const body = root.child(isVideoItem(this.item) ? this.videoCard(t) : this.canvas());
+    const winBottomBadge = this.item ? resolveItemBadge(this.item, liveCtx, null, t) : null;
+    const body = root.child(isVideoItem(this.item) ? this.videoCard(t) : this.canvas(t));
     // A non-oversized GIF can still be frozen on its first frame by system
     // settings or focus; point at the fix once, below the image.
     if (isGifItem(this.item) && !isOversizedGif(this.item)) body.child(this.gifHintRow(t));
@@ -1608,7 +1962,20 @@ class PanelMode {
     this.error = null;
     this.listScroll = ScrollHandle.new();
     this.lastFocusKey = "";
+    this.lastFocusTerm = "";
     this.lastValidFocus = null; // keep last real terminal focus when sidebar/panel is clicked
+    this.listItemOffset = [];
+    this.previewCache = new Map();
+    this.hoverTarget = null; // { kind: "large" | "thumb" | "info", id, key }
+    this.hoverOpen = null;   // { kind: "large" | "thumb" | "info", id, key }
+    this.hoverCardOver = false;
+    this.hoverPreview = null;
+    this.hoverPreviewFor = null;
+    this.hoverPreviewPending = false;
+    this.hoverPreviewError = null;
+    this.hoverSeq = 0;
+    this.hoverOpenTimer = null;
+    this.hoverCloseTimer = null;
     this.termFirstSeen = new Map();
     this.scanGen = 0;       // monotonically increasing focus generation
     this.scanInFlight = 0;  // active scan counter
@@ -1617,36 +1984,452 @@ class PanelMode {
     this.externalSeq = 0; this.openingExternalKey = null;
     this.openSeq = 0;       // monotonically increasing Quick Look open request id
     this.panelWidth = 320;  // overridden by measured width via on_size_change
+    this.panelHeight = 0;   // overridden by measured height via on_size_change
     this.copiedFor = null;
     this.copySeq = 0;
     this.copyTimer = null;
-    this.scope = (() => {
-      try { return shared?.("loupe.scope") === "current" ? "current" : "all"; }
-      catch (_) { return "all"; }
+    this.copiedImgFor = null;
+    this.copyImgSeq = 0;
+    this.copyImgTimer = null;
+    this.copyingImgFor = null;
+    this.lastLinkAt = (() => {
+      try { return Number(shared?.("loupe.last")?.at) || 0; }
+      catch (_) { return 0; }
     })();
+    this.scope = readSavedScope();
+    if (!checking?.() && this.scope !== "all") {
+      try { if (!shared?.("loupe.scope")) setShared?.("loupe.scope", this.scope); } catch (_) {}
+    }
+  }
+
+  rememberPreview(key, cached) {
+    if (!key || !cached) return;
+    if (this.previewCache.has(key)) this.previewCache.delete(key);
+    this.previewCache.set(key, cached);
+    if (this.previewCache.size > PREVIEW_CACHE_MAX) {
+      const oldest = this.previewCache.keys().next().value;
+      if (oldest !== undefined) this.previewCache.delete(oldest);
+    }
+  }
+
+  scheduleHoverTimer(cx, ms, fn) {
+    const timerObj = typeof cx?.timer?.after === "function"
+      ? cx.timer
+      : (typeof this.host.cxRef?.timer?.after === "function" ? this.host.cxRef.timer : null);
+    if (timerObj) {
+      try { return timerObj.after(ms, (cx2) => fn(cx2)); } catch (_) {}
+    }
+    let cancelled = false;
+    Promise.resolve().then(() => { if (!cancelled) fn(cx); });
+    return { cancel() { cancelled = true; } };
+  }
+
+  isHoverOpen(kind, id, key) {
+    return Boolean(
+      this.hoverOpen
+      && this.hoverOpen.kind === kind
+      && this.hoverOpen.id === id
+      && this.hoverOpen.key === key
+    );
+  }
+
+  clearHoverPreview(notify = false) {
+    try { this.hoverOpenTimer?.cancel?.(); } catch (_) {}
+    try { this.hoverCloseTimer?.cancel?.(); } catch (_) {}
+    this.hoverOpenTimer = null;
+    this.hoverCloseTimer = null;
+    this.hoverSeq++;
+    const hadAny = Boolean(
+      this.hoverTarget || this.hoverOpen || this.hoverPreview || this.hoverPreviewFor || this.hoverPreviewPending || this.hoverPreviewError
+    );
+    this.hoverTarget = null;
+    this.hoverOpen = null;
+    this.hoverCardOver = false;
+    this.hoverPreview = null;
+    this.hoverPreviewFor = null;
+    this.hoverPreviewPending = false;
+    this.hoverPreviewError = null;
+    if (notify && hadAny && !this.host.closed) this.host.cxNotify();
+  }
+
+  scheduleHoverClose(cx) {
+    try { this.hoverCloseTimer?.cancel?.(); } catch (_) {}
+    this.hoverCloseTimer = this.scheduleHoverTimer(cx, HOVER_CLOSE_DELAY_MS, () => {
+      this.hoverCloseTimer = null;
+      if (!this.hoverTarget && !this.hoverCardOver) this.clearHoverPreview(true);
+    });
+  }
+
+  onHoverTrigger(kind, id, item, hovered, cx) {
+    if (checking?.() || this.host.closed || !item) return;
+    const key = this.previewKey(item);
+    if (hovered) {
+      try { this.hoverCloseTimer?.cancel?.(); } catch (_) {}
+      this.hoverCloseTimer = null;
+      if (this.isHoverOpen(kind, id, key)) {
+        this.hoverTarget = { kind, id, key };
+        return;
+      }
+      this.hoverTarget = { kind, id, key };
+      try { this.hoverOpenTimer?.cancel?.(); } catch (_) {}
+      const delay = this.hoverOpen !== null
+        ? HOVER_WARM_DELAY_MS
+        : (kind === "large" ? HOVER_LARGE_DELAY_MS : HOVER_OPEN_DELAY_MS);
+      this.hoverOpenTimer = this.scheduleHoverTimer(cx, delay, (cx2) => {
+        this.hoverOpenTimer = null;
+        if (
+          this.host.closed
+          || !this.hoverTarget
+          || this.hoverTarget.kind !== kind
+          || this.hoverTarget.id !== id
+          || this.hoverTarget.key !== key
+        ) return;
+        this.hoverOpen = { kind, id, key };
+        if (kind === "thumb") this.ensureHoverPreview(item, cx2);
+        this.host.cxNotify();
+      });
+    } else if (
+      this.hoverTarget
+      && this.hoverTarget.kind === kind
+      && this.hoverTarget.id === id
+      && this.hoverTarget.key === key
+    ) {
+      this.hoverTarget = null;
+      try { this.hoverOpenTimer?.cancel?.(); } catch (_) {}
+      this.hoverOpenTimer = null;
+      this.scheduleHoverClose(cx);
+    }
+  }
+
+  onRowHover(item, hovered, cx) {
+    const idx = this.items.indexOf(item);
+    this.onHoverTrigger("thumb", idx >= 0 ? `row-${idx}` : "row", item, hovered, cx);
+  }
+
+  onHoverCardHover(hovered, cx) {
+    this.hoverCardOver = Boolean(hovered);
+    if (hovered) {
+      try { this.hoverCloseTimer?.cancel?.(); } catch (_) {}
+      this.hoverCloseTimer = null;
+    } else {
+      this.scheduleHoverClose(cx);
+    }
+  }
+
+  ensureHoverPreview(item, cx) {
+    if (!item || this.host.closed) return;
+    const key = this.previewKey(item);
+    if (this.hoverPreviewFor === key && (this.hoverPreview || this.hoverPreviewPending)) return;
+    this.hoverPreviewFor = key;
+    this.hoverPreview = null;
+    this.hoverPreviewError = null;
+    this.hoverPreviewPending = false;
+    const memHit = this.previewCache.get(key);
+    if (memHit && memHit.relPath) {
+      this.hoverPreview = memHit;
+      return;
+    }
+    if (hasValidCachedMeta(item)) {
+      this.hoverPreview = {
+        cacheFile: item.cacheFile,
+        relPath: item.relPath,
+        width: item.width,
+        height: item.height || 0,
+        format: item.format || "",
+        bytes: item.bytes || 0,
+        createdAtSec: item.createdAtSec || 0,
+        mtimeSec: item.mtimeSec || 0,
+        firstCachedAt: item.firstCachedAt || 0,
+        lastAccessedAt: item.lastAccessedAt || 0,
+        terminal: item.terminal || null,
+        raw: item.raw || null,
+        program: sanitizeProgram(item.program),
+        displayPath: item.pathOrUrl,
+        sourceTag: item.source || "hist",
+        machine: item.machine ?? null,
+      };
+      return;
+    }
+    if (isVideoItem(item) || isOversizedGif(item)) return;
+    if (item.machine != null || item.kind === "url") {
+      this.hoverPreviewError = item.machine != null
+        ? "Remote file — click to load preview"
+        : "Web image — click to load preview";
+      return;
+    }
+    this.hoverPreviewPending = true;
+    const seq = ++this.hoverSeq;
+    const deadlineMs = Date.now() + PREVIEW_BUDGET_MS;
+    const started = this.host.spawn(async () => {
+      try {
+        const itemProg = sanitizeProgram(item.program)
+          || (item.terminal ? sanitizeProgram(liveTerminalContext().byAddr.get(item.terminal)?.program) : null);
+        const cached = await cacheImageSource(
+          {
+            kind: item.kind || "file",
+            pathOrUrl: item.pathOrUrl,
+            machine: null,
+            label: item.source,
+            previewOnly: true,
+            weakAttribution: item.weakOwner === true,
+            terminal: item.terminal || null,
+            raw: item.raw || null,
+            program: itemProg,
+          },
+          { exec, fs, appHomeDir: cleanAppHome(), platform: localPlatform(), writeTextFile },
+          deadlineMs,
+        );
+        if (this.host.closed || this.hoverSeq !== seq || this.hoverOpen?.kind !== "thumb" || this.hoverOpen?.key !== key || this.hoverPreviewFor !== key) return;
+        this.rememberPreview(key, cached);
+        this.hoverPreview = cached;
+        this.hoverPreviewError = null;
+      } catch (e) {
+        if (this.host.closed || this.hoverSeq !== seq || this.hoverOpen?.kind !== "thumb" || this.hoverOpen?.key !== key || this.hoverPreviewFor !== key) return;
+        this.hoverPreview = null;
+        this.hoverPreviewError = e && e.message ? e.message : "cannot load preview";
+      } finally {
+        if (this.hoverSeq === seq && this.hoverPreviewFor === key) this.hoverPreviewPending = false;
+        this.host.cxNotify();
+      }
+    }, cx);
+    if (!started && this.hoverSeq === seq && this.hoverPreviewFor === key) {
+      this.hoverPreviewPending = false;
+    }
+  }
+
+  renderLargeHoverCard(item, pv, badge, t) {
+    const winH = this.panelHeight > 0 ? this.panelHeight / zoom() : 780;
+    const availH = Math.max(460, Math.min(760, Math.round(winH * 0.82)));
+    const availW = Math.max(720, Math.min(920, Math.round(availH * 1.28)));
+    const { drawW, drawH } = computeFitBox({
+      width: pv.width || item.width || 800,
+      height: pv.height || item.height || 600,
+      availW, availH, mode: "fit", maxUpscale: String(pv.format || item.format || "").toLowerCase() === "svg" ? 6 : 1.8,
+    });
+    const stageW = Math.max(220, Math.round(drawW));
+    const stageH = Math.max(130, Math.round(drawH));
+    const dims = `${pv.width || item.width || "?"}×${pv.height || item.height || "?"}`;
+    return v_flex().id("lp-hover-large").w(stageW + 8).p(4).gap(4).mr(10).rounded(10)
+      .bg(t.popover).border(1).border_color(t.border).shadow_lg()
+      .on_hover((h, cx2) => this.onHoverCardHover(h, cx2))
+      .child(h_flex().id("lp-hv-large-stage").w(stageW).h(stageH).flex_none()
+        .items_center().justify_center().bg(t.raised).rounded(7).overflow_hidden()
+        .child(renderMediaElement(pv, `lp-hv-large-img:${pv.cacheFile || pv.relPath}`, drawW, drawH, t)))
+      .child(h_flex().px(4).pb(2).gap(6).items_center().min_w(0)
+        .child(renderBadgeIcon(badge, item, t, 12))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).font_semibold().text_color(t.foreground).child(baseName(item.pathOrUrl)))
+        .child(div().flex_none().text_size(10).text_color(t.dim).child(`${dims} · ${fmtBytes(pv.bytes || item.bytes)} · Double-click to open`)));
+  }
+
+  renderThumbHoverCard(item, pv, badge, t) {
+    const key = this.previewKey(item);
+    const hpv = pv
+      || (this.hoverPreviewFor === key ? this.hoverPreview : null)
+      || this.previewCache.get(key)
+      || (hasValidCachedMeta(item) ? item : null);
+    const canShowImg = Boolean(hpv && hpv.relPath && !isVideoItem(item, hpv) && !isOversizedGif(item, hpv));
+    let stageW = 240;
+    let stageH = 124;
+    const stage = h_flex().id("lp-hv-stage").flex_none()
+      .items_center().justify_center().bg(t.raised).rounded(7).overflow_hidden();
+    if (canShowImg) {
+      const { drawW, drawH } = computeFitBox({
+        width: hpv.width || item.width || 800,
+        height: hpv.height || item.height || 600,
+        availW: 340, availH: 260, mode: "fit", maxUpscale: String(hpv.format || item.format || "").toLowerCase() === "svg" ? 4 : 2,
+      });
+      stageW = Math.max(168, Math.round(drawW));
+      stageH = Math.max(100, Math.round(drawH));
+      stage.w(stageW).h(stageH)
+        .child(renderMediaElement(hpv, `lp-hv-img:${hpv.cacheFile || hpv.relPath}`, drawW, drawH, t));
+    } else {
+      stage.w(stageW).h(stageH);
+      if (isVideoItem(item, hpv)) {
+        stage.child(v_flex().px(10).gap(6).items_center()
+          .child(svg(ICON("video")).size(22).text_color(t.accent))
+          .child(div().text_size(11).font_semibold().text_color(t.foreground).child("MP4 Video"))
+          .child(div().text_size(10).text_color(t.dim).child("Click to view · Enter to play")));
+      } else if (isOversizedGif(item, hpv)) {
+        stage.px(10).child(div().text_size(10).text_color(t.muted).child("GIF exceeds 16 MiB limit"));
+      } else if (this.hoverPreviewFor === key && this.hoverPreviewPending) {
+        stage.child(div().text_size(10).text_color(t.dim).child("Loading preview…"));
+      } else {
+        const msg = (this.hoverPreviewFor === key && this.hoverPreviewError) ? this.hoverPreviewError : "No preview";
+        stage.px(10).child(div().text_size(10).text_color(t.muted).truncate().child(msg));
+      }
+    }
+    const dimLabel = isVideoItem(item, hpv)
+      ? `${hpv?.width || item.width ? `${hpv?.width || item.width}×${hpv?.height || item.height} · ` : ""}MP4`
+      : `${hpv?.width || item.width || "?"}×${hpv?.height || item.height || "?"}`;
+    const bytes = hpv?.bytes || item.bytes;
+    const footerMeta = bytes ? `${dimLabel} · ${fmtBytes(bytes)}` : dimLabel;
+    return v_flex().id("lp-hover-card").w(stageW + 8).p(4).gap(4).mr(10).rounded(10)
+      .bg(t.popover).border(1).border_color(t.border).shadow_lg()
+      .on_hover((h, cx2) => this.onHoverCardHover(h, cx2))
+      .child(stage)
+      .child(h_flex().px(4).pb(2).gap(5).items_center().min_w(0)
+        .child(renderBadgeIcon(badge, item, t, 12))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).font_medium().text_color(t.foreground).child(baseName(item.pathOrUrl)))
+        .child(div().flex_none().text_size(10).text_color(t.dim).child(footerMeta)));
+  }
+
+  renderInfoCard(item, pv, badge, t) {
+    const key = this.previewKey(item);
+    const meta = pv || this.previewCache.get(key) || item;
+    const path = item.displayPath || item.pathOrUrl || "";
+    const isUrl = item.kind === "url" || /^https?:\/\//i.test(path);
+    const w = meta?.width || item.width || 0;
+    const h = meta?.height || item.height || 0;
+    const fmt = String(meta?.format || item.format || "").toUpperCase();
+    const bytes = meta?.bytes || item.bytes || 0;
+    const resText = w && h ? `${w} × ${h}` : (isVideoItem(item, meta) ? "Video" : "Unknown size");
+    const sourceLabel = (badge?.program?.name && badge?.terminal)
+      ? `${badge.program.name} · ${shortTerminalId(badge.terminal)}`
+      : (badge?.program?.name || badge?.label || String(item.source || "FILE").toUpperCase());
+    const locLabel = item.machine ? `remote:${item.machine}` : "local";
+    const preferPv = meta && !item.hasRealStat;
+    const created = fmtDateTime(preferPv ? (meta.createdAtSec || item.createdAtSec) : (item.createdAtSec || meta?.createdAtSec));
+    const modified = fmtDateTime(preferPv ? (meta.mtimeSec || item.mtimeSec) : (item.mtimeSec || meta?.mtimeSec));
+    const viewedMs = Math.max(Number(item.lastAccessedAt) || 0, Number(meta?.lastAccessedAt) || 0);
+    const viewed = fmtDateTime(viewedMs > 0 ? Math.floor(viewedMs / 1000) : 0);
+    const kvRow = (label, value, tone = "normal") => h_flex().gap(10).items_center().justify_between().min_w(0)
+      .child(div().flex_none().text_size(10).text_color(t.dim).child(label))
+      .child(div().min_w(0).truncate().text_size(10)
+        .when(tone === "accent", (el) => el.font_medium().text_color(t.accent))
+        .when(tone === "muted", (el) => el.text_color(t.muted))
+        .when(tone !== "accent" && tone !== "muted", (el) => el.text_color(t.foreground))
+        .child(value));
+    const infoCopied = this.copiedFor === this.itemKey(item);
+    const infoCopiedImg = this.copiedImgFor === this.itemKey(item);
+    const infoCopyingImg = this.copyingImgFor === this.itemKey(item);
+    const canJump = Boolean(item.terminal || meta?.terminal || extractAgyConversationId(path) || !isUrl);
+    const isVid = isVideoItem(item, meta);
+    const btnCount = (!isVid ? 1 : 0) + 1 + 1 + (canJump ? 1 : 0) + 1;
+    const infoActionBtn = (id, iconName, label, tip, onClick, activeStyle = false) =>
+      h_flex().id(id)
+        .when(btnCount <= 4, (el) => el.flex_1().min_w(0))
+        .when(btnCount > 4, (el) => el.flex_none())
+        .h(26).px(4).gap(3).rounded(6).items_center().justify_center()
+        .cursor_pointer().text_size(10)
+        .when(activeStyle, (el) => el.bg(t.popover).font_semibold().text_color(t.accent))
+        .when(!activeStyle, (el) => el.font_medium().text_color(t.foreground).hover((s) => s.bg(t.popover).text_color(t.accent)))
+        .tooltip(tip).accessibility_label(tip)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => onClick(cx))
+        .child(svg(ICON(iconName)).size(11).flex_none())
+        .child(div().truncate().child(label));
+    const details = v_flex().id("lp-info-details").px(2).gap(5)
+      .child(h_flex().gap(10).items_center().justify_between().min_w(0)
+        .child(div().flex_none().text_size(10).text_color(t.dim).child(isUrl ? "URL" : "Folder"))
+        .child(div().min_w(0).truncate().text_size(10).text_color(t.muted)
+          .cursor_pointer().hover((s) => s.text_color(t.accent))
+          .tooltip("Click to copy full path")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => this.copyItem(item, cx))
+          .child(compactDisplayPath(path, 34, item.machine == null))));
+    if (created) details.child(kvRow("Created", created, "normal"));
+    if (modified && (!created || modified !== created)) {
+      details.child(kvRow("Modified", modified, created ? "accent" : "normal"));
+    }
+    if (viewed) details.child(kvRow("Viewed", viewed, "muted"));
+    const card = v_flex().id("lp-info-card").w(280).p(12).gap(10).rounded(11)
+      .bg(t.popover).border(1).border_color(t.border).shadow_lg().overflow_hidden()
+      .child(h_flex().gap(9).items_center().min_w(0)
+        .child(h_flex().size(28).flex_none().rounded(7).bg(t.raised).items_center().justify_center()
+          .child(renderBadgeIcon(badge, item, t, 16)))
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(div().id("lp-info-title").min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground)
+            .child(middleTruncate(baseName(path) || path, 32, 12)))
+          .child(h_flex().gap(5).items_center().min_w(0)
+            .child(div().flex_none().text_size(10).font_medium()
+              .text_color(badge?.isCurrent ? t.accent : t.muted).child(sourceLabel))
+            .when(Boolean(item.machine), (row) => row.child(
+              div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(10).font_medium()
+                .text_color(t.accent).child(locLabel)))
+            .when(Boolean(badge?.where), (row) => row
+              .child(div().flex_none().text_size(10).text_color(t.dim).child("·"))
+              .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.dim).child(badge.where))))))
+      .child(h_flex().id("lp-info-specs").px(10).py(7).gap(7).items_center().rounded(8).bg(t.raised)
+        .child(div().text_size(11).font_semibold().text_color(t.foreground).child(resText))
+        .when(Boolean(fmt), (well) => well.child(
+          div().flex_none().px(5).py(1).rounded(4).bg(t.popover).text_size(10).font_bold().text_color(t.accent).child(fmt)))
+        .child(div().flex_1().min_w(0))
+        .child(div().flex_none().text_size(11).font_semibold().text_color(t.foreground).child(bytes ? fmtBytes(bytes) : "—")))
+      .child(details);
+    const actions = h_flex().id("lp-info-actions").p(2).gap(1).rounded(8).bg(t.raised).items_center().justify_between();
+    if (!isVid) {
+      actions.child(infoActionBtn(
+        "lp-info-copy-img",
+        infoCopiedImg ? "check" : "copy-image",
+        infoCopyingImg ? "…" : "Image",
+        infoCopiedImg ? "Image copied!" : (infoCopyingImg ? "Copying image…" : "Copy image"),
+        (cx) => this.copyImageItem(item, meta, cx),
+        infoCopiedImg,
+      ));
+    }
+    actions.child(infoActionBtn(
+      "lp-info-copy",
+      infoCopied ? "check" : "copy",
+      "Path",
+      infoCopied ? "Copied!" : "Copy full path",
+      (cx) => this.copyItem(item, cx),
+      infoCopied,
+    ));
+    actions.child(infoActionBtn(
+      "lp-info-reveal",
+      "folder",
+      isUrl ? "Web" : (localPlatform() === "macos" ? "Finder" : "Folder"),
+      revealTooltipFor(item, meta),
+      (cx) => { this.clearHoverPreview(true); this.revealItem(item, meta, cx); },
+    ));
+    if (canJump) {
+      actions.child(infoActionBtn(
+        "lp-info-jump",
+        "locate",
+        "Jump",
+        "Jump to conversation",
+        (cx) => { this.clearHoverPreview(true); this.jumpItem(item, meta, cx); },
+      ));
+    }
+    actions.child(infoActionBtn(
+      "lp-info-open",
+      isVid ? "video" : "expand",
+      isVid ? "Play" : "Open",
+      isVid ? "Open MP4 in system default video player" : "Open in floating window",
+      (cx) => { this.openItem(item, meta, cx); },
+    ));
+    card.child(actions);
+    return div().id("lp-info-bridge").pr(8)
+      .on_hover((hv, cx2) => this.onHoverCardHover(hv, cx2))
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(card);
   }
 
   setScope(next, cx, opts = null) {
-    const val = next === "current" ? "current" : "all";
+    const val = normalizeScope(next);
     const changed = this.scope !== val;
     if (!changed && !opts?.force) return;
     this.scope = val;
-    if (changed) {
-      try { if (!checking?.()) setShared?.("loupe.scope", val); } catch (_) {}
-    }
+    this.clearHoverPreview();
+    if (changed) persistScope(val);
     if (typeof cx?.notify === "function") {
       try { cx.notify(); } catch (_) {}
     } else {
       this.host.cxNotify();
     }
-    this.refresh(cx, { rescan: true, allowOccluded: true });
+    this.refresh(cx, {
+      rescan: true,
+      allowOccluded: true,
+      resetSelection: changed && (val === "smart" || val === "current"),
+    });
   }
 
   toggleScope(cx) {
-    this.setScope(this.scope === "current" ? "all" : "current", cx, { force: true });
+    this.setScope(SCOPE_CYCLE[this.scope] || "all", cx, { force: true });
   }
 
   close() {
+    this.clearHoverPreview();
     this.host?.notePanelHidden?.();
     run("layout.hide", { id: "loupe" });
   }
@@ -1690,18 +2473,27 @@ class PanelMode {
     }
     try {
       const extScope = shared?.("loupe.scope");
-      if (extScope === "current" || extScope === "all") this.scope = extScope;
+      if (VALID_SCOPES.has(extScope)) this.scope = extScope;
     } catch (_) {}
     const becameVisible = !this.host.panelWasVisible;
     this.host.panelWasVisible = true;
-    const { focusKey } = this.currentFocusCtx();
+    let linkChanged = false;
+    try {
+      const lastAt = Number(shared?.("loupe.last")?.at) || 0;
+      if (lastAt > this.lastLinkAt) {
+        this.lastLinkAt = lastAt;
+        linkChanged = true;
+      }
+    } catch (_) {}
+    const { focusCtx, focusKey } = this.currentFocusCtx();
     const focusChanged = Boolean(this.lastFocusKey) && focusKey !== this.lastFocusKey;
     const coldEmpty = !this.lastFocusKey && this.items.length === 0 && this.scanGen === 0;
-    if (becameVisible || focusChanged || coldEmpty) {
+    if (becameVisible || focusChanged || coldEmpty || linkChanged) {
       this.refresh(cx, { fromRender: true });
     } else if (!this.lastFocusKey && this.items.length > 0) {
       // Seed focus key when items were externally populated without an initial scan.
       this.lastFocusKey = focusKey;
+      this.lastFocusTerm = focusCtx.terminal || "";
     }
   }
 
@@ -1718,7 +2510,12 @@ class PanelMode {
     if (this.inFlightGen > 0 && focusKey === this.lastFocusKey && !rescan) return;
     const gen = ++this.scanGen;
     const prevFocusKey = this.lastFocusKey;
+    const prevTerm = this.lastFocusTerm;
+    const nextTerm = focusCtx.terminal || "";
+    const termSwitched = Boolean(prevTerm) && Boolean(nextTerm) && nextTerm !== prevTerm;
     this.lastFocusKey = focusKey;
+    this.lastFocusTerm = nextTerm;
+    if (forced) this.previewCache.clear();
     this.scanInFlight++;
     this.inFlightGen = gen;
     this.loading = true;
@@ -1741,11 +2538,17 @@ class PanelMode {
         const prevKey = this.itemKey(this.items[this.selected]);
         const prevPreviewKey = this.previewKey(this.items[this.selected]);
         this.items = items;
-        if (prevKey) {
+        if (opts?.resetSelection || ((this.scope === "smart" || this.scope === "current") && termSwitched)) {
+          this.selected = 0;
+          try { this.listScroll?.scroll_to_item?.(0); } catch (_) {}
+        } else if (prevKey) {
           const kept = this.items.findIndex((it) => this.itemKey(it) === prevKey);
           this.selected = kept >= 0 ? kept : 0;
         } else if (this.selected >= this.items.length) {
           this.selected = 0;
+        }
+        if (this.hoverOpen && !this.items.some((it) => this.previewKey(it) === this.hoverOpen.key)) {
+          this.clearHoverPreview();
         }
         // The selected item changed (scope switch, reorder, file gone): an
         // in-flight external open for the OLD item must never launch later,
@@ -1775,6 +2578,7 @@ class PanelMode {
       if (gen === this.scanGen) {
         this.loading = false;
         this.lastFocusKey = prevFocusKey;
+        this.lastFocusTerm = prevTerm;
       }
     }
   }
@@ -1859,6 +2663,7 @@ class PanelMode {
         }
         if (!this.host.closed && canShow() &&
             this.previewFor === key && this.previewReqId === reqId) {
+          this.rememberPreview(key, cached);
           this.preview = cached;
           this.previewError = null;
         }
@@ -1919,17 +2724,50 @@ class PanelMode {
     // Clearing the cache invalidates any in-flight external open: the file it
     // is about to launch may be gone, and its key must not block a retry.
     this.invalidateExternal();
-    try { await clearAllCache({ fs, exec, appHomeDir: cleanAppHome(), writeTextFile }); this.preview = null; this.previewFor = null; }
-    catch (e) { this.error = e && e.message ? e.message : String(e); }
+    try {
+      await clearAllCache({ fs, exec, appHomeDir: cleanAppHome(), writeTextFile });
+      this.previewCache.clear();
+      this.clearHoverPreview();
+      this.items = this.items.filter((it) => it?.source !== "hist");
+      for (const it of this.items) {
+        if (it?.relPath) it.relPath = null;
+        if (it?.cacheFile) it.cacheFile = null;
+      }
+      this.selected = this.items.length ? Math.max(0, Math.min(this.selected, this.items.length - 1)) : 0;
+      this.preview = null;
+      this.previewFor = null;
+      this.previewError = this.items.length ? "Cache cleared" : null;
+    } catch (e) { this.error = e && e.message ? e.message : String(e); }
     this.host.cxNotify();
   }
 
   async deleteOne(cx) {
     this.invalidateExternal();
     if (!this.preview) return;
-    try { await deleteCachedEntry(this.preview.cacheFile, { fs, exec, appHomeDir: cleanAppHome(), writeTextFile }); }
+    const deletedFile = this.preview.cacheFile;
+    const curItem = this.items[this.selected];
+    try { await deleteCachedEntry(deletedFile, { fs, exec, appHomeDir: cleanAppHome(), writeTextFile }); }
     catch (_) { /* ignore */ }
-    this.preview = null; this.previewFor = null;
+    for (const [k, v] of this.previewCache) {
+      if (v?.cacheFile === deletedFile) this.previewCache.delete(k);
+    }
+    this.clearHoverPreview();
+    this.items = this.items.filter((it) => !(it?.source === "hist" && it?.cacheFile === deletedFile));
+    for (const it of this.items) {
+      if (it?.cacheFile === deletedFile) {
+        it.relPath = null;
+        it.cacheFile = null;
+      }
+    }
+    this.selected = this.items.length ? Math.max(0, Math.min(this.selected, this.items.length - 1)) : 0;
+    this.preview = null;
+    this.previewFor = null;
+    if (curItem?.source === "hist" && this.items.length > 0) {
+      this.previewError = null;
+      this.ensurePreview(cx, { allowOccluded: true });
+    } else {
+      this.previewError = "Removed from cache";
+    }
     this.host.cxNotify();
   }
 
@@ -1987,6 +2825,62 @@ class PanelMode {
     this.copyItem(this.items[this.selected], cx);
   }
 
+  copyImageItem(item, pv, cx) {
+    if (!item || this.host.closed) return;
+    const key = this.itemKey(item);
+    if (this.copyingImgFor === key) return;
+    const pvKey = this.previewKey(item);
+    const cachedPv = pv || this.previewCache.get(pvKey) || null;
+    const seq = ++this.copyImgSeq;
+    this.copyingImgFor = key;
+    const notifyView = (c) => {
+      if (typeof c?.notify === "function") {
+        try { c.notify(); return; } catch (_) {}
+      }
+      this.host.cxNotify();
+    };
+    const resetCopied = (cx2) => {
+      if (this.host.closed || seq !== this.copyImgSeq) return;
+      this.copiedImgFor = null;
+      notifyView(cx2);
+    };
+    notifyView(cx);
+    const started = this.host.spawn(async (cx2) => {
+      let ok = false;
+      try {
+        ok = await copyImageToClipboard(item, cachedPv, (c) => this.rememberPreview(pvKey, c));
+      } finally {
+        if (seq === this.copyImgSeq) this.copyingImgFor = null;
+      }
+      if (!ok || this.host.closed || seq !== this.copyImgSeq) {
+        if (!this.host.closed && seq === this.copyImgSeq) notifyView(cx2);
+        return;
+      }
+      this.copiedImgFor = key;
+      notifyView(cx2);
+      try { this.copyImgTimer?.cancel?.(); } catch (_) {}
+      const timerObj = typeof cx2?.timer?.after === "function" ? cx2.timer
+        : (typeof cx?.timer?.after === "function" ? cx.timer
+          : (typeof this.host.cxRef?.timer?.after === "function" ? this.host.cxRef.timer : null));
+      if (timerObj) {
+        try {
+          this.copyImgTimer = timerObj.after(1500, (cx3) => resetCopied(cx3));
+          return;
+        } catch (_) {}
+      }
+      const sleeper = typeof cx2?.sleep === "function" ? cx2
+        : (typeof cx?.sleep === "function" ? cx : this.host.cxRef);
+      if (typeof sleeper?.sleep === "function") {
+        await sleeper.sleep(1500);
+        resetCopied(cx2);
+      }
+    }, cx);
+    if (!started && seq === this.copyImgSeq) {
+      this.copyingImgFor = null;
+      notifyView(cx);
+    }
+  }
+
   revealItem(item, pv, cx) {
     if (!item || this.host.closed) return;
     const key = this.previewKey(item);
@@ -2011,6 +2905,7 @@ class PanelMode {
   }
 
   select(i, cx) {
+    this.clearHoverPreview();
     this.invalidateExternal();
     this.selected = i;
     this.host.cxNotify();
@@ -2018,6 +2913,7 @@ class PanelMode {
   }
 
   async openSelected() {
+    this.clearHoverPreview();
     const item = this.items[this.selected];
     if (!item) return;
     // Request generation: only the LATEST open request may pop. A slow image
@@ -2048,6 +2944,38 @@ class PanelMode {
     popWindow(item, stale);
   }
 
+  async openItem(item, pv = null, cx = null) {
+    if (!item) return;
+    if (item === this.items[this.selected]) {
+      const curPv = pv || this.preview;
+      if (isVideoItem(item, curPv)) {
+        this.clearHoverPreview(true);
+        this.openExternalItem(item, curPv, cx);
+        return;
+      }
+      return this.openSelected();
+    }
+    this.clearHoverPreview(true);
+    if (isVideoItem(item, pv)) {
+      this.openExternalItem(item, pv, cx, { requireSelected: false });
+      return;
+    }
+    const seq = ++this.openSeq;
+    const stale = () => seq !== this.openSeq || this.host.closed || !panelVisible();
+    const key = this.previewKey(item);
+    const cached = (pv && hasValidCachedMeta(pv))
+      ? pv
+      : (this.previewCache.get(key) || (hasValidCachedMeta(item) ? item : null));
+    if (cached && hasValidCachedMeta(cached)) {
+      const promoted = await promoteCachedEntry(cached.cacheFile, { fs, appHomeDir: cleanAppHome(), writeTextFile }, Date.now() + PREVIEW_BUDGET_MS).catch(() => false);
+      if (stale()) return;
+      if (promoted) { popWindow(cached, stale); return; }
+      popWindow({ ...item, relPath: null, cacheFile: null }, stale);
+      return;
+    }
+    popWindow(item, stale);
+  }
+
   /** Bump the open generation so EVERY in-flight Quick Look request turns
    * stale: the host calls this when the gallery hides, and a request that
    * lands after the panel hid (or after it hid and showed again) can never
@@ -2056,11 +2984,12 @@ class PanelMode {
 
   invalidateExternal() { this.externalSeq++; this.openingExternalKey = null; }
 
-  openExternalItem(item, pv, cx) {
+  openExternalItem(item, pv, cx, opts = null) {
     if (checking?.() || this.host.closed || !panelVisible() || !isVideoItem(item, pv) || this.openingExternalKey) return;
+    const requireSelected = opts?.requireSelected !== false;
     const key = this.itemKey(item), version = this.previewKey(item), seq = ++this.externalSeq;
     const deadline = Date.now() + PREVIEW_BUDGET_MS;
-    const stale = () => this.host.closed || !panelVisible() || seq !== this.externalSeq || this.previewKey(this.items[this.selected]) !== version || Date.now() >= deadline;
+    const stale = () => this.host.closed || !panelVisible() || seq !== this.externalSeq || (requireSelected && this.previewKey(this.items[this.selected]) !== version) || Date.now() >= deadline;
     this.openingExternalKey = key; this.host.cxNotify();
     const started = this.host.spawn(async () => {
       try {
@@ -2084,17 +3013,31 @@ class PanelMode {
     else if (key === "up" || key === "arrowup") delta = isBare(e) ? -1 : 0;
     if (delta) {
       const i = Math.max(0, Math.min(this.items.length - 1, this.selected + delta));
-      if (i !== this.selected) this.select(i, cx);
+      if (i !== this.selected) {
+        this.select(i, cx);
+        try { this.listScroll?.scroll_to_item?.(this.listItemOffset[i] ?? i); } catch (_) {}
+      }
     } else if (!e.is_held && isBare(e) && (key === "enter" || isPlainSpace(e))) {
+      this.clearHoverPreview();
       if (key === "enter" && isVideoItem(this.items[this.selected], this.preview)) this.openExternalItem(this.items[this.selected], this.preview, cx);
       else this.openSelected();
+    } else {
+      const copyKind = copyShortcutKind(e);
+      if (!copyKind) return;
+      const cur = this.items[this.selected];
+      if (!cur) return;
+      if (copyKind === "path") this.copyItem(cur, cx);
+      else this.copyImageItem(cur, this.preview, cx);
     }
-    else return;
     cx.stop_propagation();
   }
 
   render(t) {
     const body = v_flex().id("lp-panel-root").track_focus(this.host.handle).size_full().min_h(0)
+      .on_size_change((size, cx2) => {
+        const h = Number(size?.height) || 0;
+        if (h > 0 && Math.abs(h - this.panelHeight) > 0.5) { this.panelHeight = h; cx2?.notify?.(); }
+      })
       .on_key_down((e, cx) => this.onKeyDown(e, cx));
     if (!this.bare) body.bg(t.background).rounded(10).border_1().border_color(t.border);
 
@@ -2105,10 +3048,12 @@ class PanelMode {
     const curProg = sanitizeProgram(curInfo?.program);
     const scopeLabel = this.scope === "current"
       ? (focusTerm ? shortTerminalId(focusTerm) : "Current")
-      : "All";
+      : (this.scope === "smart" ? "Smart" : "All");
     const scopeTip = this.scope === "current"
       ? `Filtered to current conversation${focusTerm ? ` (${shortTerminalId(focusTerm)})` : ""} — click to show all`
-      : `Showing all recent images — click to filter to current conversation${focusTerm ? ` (${shortTerminalId(focusTerm)})` : ""}`;
+      : (this.scope === "smart"
+        ? `Prioritizing current session${focusTerm ? ` (${shortTerminalId(focusTerm)})` : ""} with recent fallback — click for current only`
+        : `Showing all recent images — click to prioritize current session${focusTerm ? ` (${shortTerminalId(focusTerm)})` : ""}`);
     const scopeBtn = h_flex().id("lp-scope-toggle").h(22).px(7).gap(4).rounded(6).flex_none()
       .items_center().border(1).cursor_pointer().text_size(11)
       .tooltip(scopeTip).accessibility_label(scopeTip)
@@ -2116,6 +3061,15 @@ class PanelMode {
       .on_click((_e, cx) => this.toggleScope(cx));
     if (this.scope === "current") {
       scopeBtn.bg(t.selected || t.hover).border_color(t.accent).text_color(t.accent).font_semibold();
+      if (curProg?.icon) {
+        scopeBtn.child(curProg.tint
+          ? svg(curProg.icon).size(12).flex_none().text_color(t.accent)
+          : image(curProg.icon).size(12).flex_none());
+      }
+      scopeBtn.child(scopeLabel);
+    } else if (this.scope === "smart") {
+      scopeBtn.bg(t.raised).border_color(t.accent).text_color(t.accent).font_semibold()
+        .hover((s) => s.bg(t.hover));
       if (curProg?.icon) {
         scopeBtn.child(curProg.tint
           ? svg(curProg.icon).size(12).flex_none().text_color(t.accent)
@@ -2161,9 +3115,11 @@ class PanelMode {
     } else {
       const item = this.items[this.selected];
       const pv = this.preview;
+      const pvKey = this.previewKey(item);
       const pvBadge = resolveItemBadge(item, liveCtx, focusTerm, t);
-      const itemTip = formatItemTooltip(item, pv, pvBadge);
       const pvCopied = this.copiedFor === this.itemKey(item);
+      const pvCopiedImg = this.copiedImgFor === this.itemKey(item);
+      const pvCopyingImg = this.copyingImgFor === this.itemKey(item);
       // Measured via .on_size_change on the stable preview container (logical
       // px); divide by zoom to get image-space width. Never hardcode 320.
       // Keep the preview stage height fixed (PREVIEW_STAGE_H) across images,
@@ -2172,16 +3128,31 @@ class PanelMode {
       const { drawW, drawH } = computeFitBox({
         width: pv?.width || item.width || 800,
         height: pv?.height || item.height || 600,
-        availW, availH: PREVIEW_STAGE_H - 12, mode: "fit", maxUpscale: 2,
+        availW, availH: PREVIEW_STAGE_H - 12, mode: "fit", maxUpscale: String(pv?.format || item.format || "").toLowerCase() === "svg" ? 4 : 2,
       });
       const card = v_flex().id("loupe-preview").flex_none().px(10).py(8).gap(6).border_b(1).border_color(t.border)
         .on_size_change((size, cx2) => {
           const w = Number(size?.width) || 0;
           if (w > 0 && Math.abs(w - this.panelWidth) > 0.5) { this.panelWidth = w; cx2?.notify?.(); }
         });
+      const canLargeHover = Boolean(pv && pv.relPath && !isVideoItem(item, pv) && !isOversizedGif(item, pv));
+      const stageTip = isVideoItem(item, pv)
+        ? "Double-click or press Enter to open in external player"
+        : "Double-click or press Space to open";
       const stage = div().id("loupe-preview-stage").h(PREVIEW_STAGE_H).flex_none()
         .flex().items_center().justify_center().bg(t.raised).rounded(8)
-        .tooltip(itemTip);
+        .cursor_pointer()
+        .when(!canLargeHover, (el) => el.tooltip(stageTip))
+        .on_hover((h, cx2) => { if (canLargeHover) this.onHoverTrigger("large", "stage", item, h, cx2); })
+        .on_mouse_down("left", (e, cx) => {
+          this.host.handle.focus();
+          this.clearHoverPreview();
+          if (e.click_count >= 2) {
+            if (isVideoItem(item, pv)) this.openExternalItem(item, pv, cx);
+            else this.openSelected();
+          }
+          cx.stop_propagation();
+        });
       if (isVideoItem(item, pv)) {
         if (this.previewError) stage.px(10).child(div().text_size(11).text_color(t.muted).child("MP4 unavailable: " + this.previewError));
         else stage.child(v_flex().px(10).gap(8).items_center()
@@ -2196,70 +3167,130 @@ class PanelMode {
       } else if (isOversizedGif(item, pv)) {
         stage.px(10).child(div().text_size(11).text_color(t.muted).child("Preview unavailable: GIF exceeds 16 MiB limit"));
       } else if (pv && pv.relPath) {
-        stage.child(image(pv.relPath).id(`lp-pv-img:${pv.cacheFile || pv.relPath}`).w(drawW).h(drawH).flex_none());
+        stage.child(renderMediaElement(pv, `lp-pv-img:${pv.cacheFile || pv.relPath}`, drawW, drawH, t));
       } else if (this.previewPending) {
         stage.child(div().text_size(11).text_color(t.dim).child("Loading preview…"));
       } else {
         const msg = this.previewError ? `Preview unavailable: ${this.previewError}` : "Preview unavailable";
         stage.px(10).child(div().text_size(11).text_color(t.muted).truncate().child(msg));
       }
-      card.child(stage);
-      card.child(h_flex().gap(4).items_center()
-        .child(h_flex().gap(4).flex_none().items_center()
+      card.child(Popup.new("lp-stage-pop", stage).anchor("top_right")
+        .when(canLargeHover && this.isHoverOpen("large", "stage", pvKey),
+          (el) => el.content(this.renderLargeHoverCard(item, pv, pvBadge, t))));
+      const pvNameEl = div().id("lp-pv-name").w_full().truncate().text_size(11).text_color(t.foreground)
+        .hover((s) => s.text_color(t.accent))
+        .on_hover((h, cx2) => this.onHoverTrigger("info", "pv-name", item, h, cx2))
+        .child(baseName(item.pathOrUrl));
+      const pvMetaEl = div().id("lp-pv-meta").w_full().text_size(10).text_color(t.dim).truncate()
+        .hover((s) => s.text_color(t.foreground))
+        .on_hover((h, cx2) => this.onHoverTrigger("info", "pv-meta", item, h, cx2))
+        .child(isVideoItem(item, pv) ? `${pv?.width || item.width ? `${pv?.width || item.width}x${pv?.height || item.height} · ` : ""}MP4 (external) · ${fmtBytes(pv?.bytes || item.bytes)} · ${fmtAgo(displayTimeSec(item, pv))}`
+          : `${pv?.width || item.width || "?"}x${pv?.height || item.height || "?"} · ${fmtBytes(pv?.bytes || item.bytes)} · ${fmtAgo(displayTimeSec(item, pv))}`);
+      const pvBtnOpts = { size: 22, iconSize: 13, rounded: 5 };
+      const pvCopyOpts = pvCopied ? { ...pvBtnOpts, color: t.accent, hoverColor: t.accent } : pvBtnOpts;
+      const pvCopyImgOpts = pvCopiedImg ? { ...pvBtnOpts, color: t.accent, hoverColor: t.accent } : pvBtnOpts;
+      const pvActions = h_flex().gap(2).flex_none().items_center()
+        .child(iconButton("lp-pv-open", "expand", "Open in floating window", () => this.openSelected(), t, pvBtnOpts))
+        .child(iconButton("lp-pv-jump", "locate", "Jump to conversation", (cx) => this.jumpItem(item, pv, cx), t, pvBtnOpts))
+        .child(iconButton("lp-pv-reveal", "folder", revealTooltipFor(item, pv), (cx) => this.revealItem(item, pv, cx), t, pvBtnOpts));
+      if (!isVideoItem(item, pv)) {
+        pvActions.child(iconButton("lp-pv-copy-img", pvCopiedImg ? "check" : "copy-image", pvCopiedImg ? "Image copied!" : (pvCopyingImg ? "Copying image…" : "Copy image"), (cx) => this.copyImageItem(item, pv, cx), t, pvCopyImgOpts));
+      }
+      pvActions
+        .child(iconButton("lp-pv-copy", pvCopied ? "check" : "copy", pvCopied ? "Copied!" : "Copy path", (cx) => this.copyItem(item, cx), t, pvCopyOpts))
+        .child(iconButton("lp-pv-del", "trash", "Remove from Loupe cache", (cx) => this.deleteOne(cx), t, pvBtnOpts));
+      card.child(h_flex().gap(3).items_center()
+        .child(h_flex().gap(3).flex_none().items_center()
           .child(renderBadgeIcon(pvBadge, item, t, 14))
           .child(div().text_size(10).font_semibold().text_color(pvBadge.color).child(pvBadge.label)))
-        .child(div().flex_1().truncate().text_size(11).text_color(t.foreground).tooltip(itemTip).child(baseName(item.pathOrUrl)))
-        .child(iconButton("lp-pv-open", "expand", "Open in floating window", () => this.openSelected(), t))
-        .child(iconButton("lp-pv-jump", "locate", "Jump to conversation", (cx) => this.jumpItem(item, pv, cx), t))
-        .child(iconButton("lp-pv-reveal", "folder", revealTooltipFor(item, pv), (cx) => this.revealItem(item, pv, cx), t))
-        .child(iconButton("lp-pv-copy", pvCopied ? "check" : "copy", pvCopied ? "Copied!" : "Copy path", (cx) => this.copyItem(item, cx), t, pvCopied ? { color: t.accent, hoverColor: t.accent } : null))
-        .child(iconButton("lp-pv-del", "trash", "Remove from Loupe cache", (cx) => this.deleteOne(cx), t)));
-      card.child(div().text_size(10).text_color(t.dim).truncate().tooltip(itemTip)
-        .child(isVideoItem(item, pv) ? `${pv?.width || item.width ? `${pv?.width || item.width}x${pv?.height || item.height} · ` : ""}MP4 (external) · ${fmtBytes(pv?.bytes || item.bytes)} · ${fmtAgo(displayTimeSec(item, pv))}`
-          : `${pv?.width || item.width || "?"}x${pv?.height || item.height || "?"} · ${fmtBytes(pv?.bytes || item.bytes)} · ${fmtAgo(displayTimeSec(item, pv))}`));
+        .child(Popup.new("lp-pv-name-pop", pvNameEl).flex_1().min_w(0).anchor("right_center")
+          .when(this.isHoverOpen("info", "pv-name", pvKey),
+            (el) => el.content(this.renderInfoCard(item, pv, pvBadge, t))))
+        .child(pvActions));
+      card.child(Popup.new("lp-pv-meta-pop", pvMetaEl).anchor("right_center")
+        .when(this.isHoverOpen("info", "pv-meta", pvKey),
+          (el) => el.content(this.renderInfoCard(item, pv, pvBadge, t))));
       body.child(card);
     }
 
     // Scrollable list with a paired Scrollbar.
+    const rowBadges = this.items.map((item) => resolveItemBadge(item, liveCtx, focusTerm, t));
+    let maxBadgeChars = 0;
+    for (const b of rowBadges) {
+      const n = String(b.label || "").length;
+      if (n > maxBadgeChars) maxBadgeChars = n;
+    }
+    const badgeColW = maxBadgeChars <= 2 ? 31 : (maxBadgeChars === 3 ? 38 : 42);
     const rows = this.items.map((item, i) => {
       const active = i === this.selected;
       const pv = active ? this.preview : null;
-      const rowBadge = resolveItemBadge(item, liveCtx, focusTerm, t);
-      const rowTip = formatItemTooltip(item, pv, rowBadge);
-      const rowCopied = this.copiedFor === this.itemKey(item);
-      const row = h_flex().id(`lp-row-${i}`).px(10).py(6).gap(6).items_center()
-        .cursor_pointer().tooltip(rowTip)
+      const key = this.previewKey(item);
+      const rowBadge = rowBadges[i];
+      const rowMain = h_flex().id(`lp-row-main-${i}`).w_full().min_w(0).items_center().gap(5)
+        .on_hover((h, cx2) => this.onHoverTrigger("thumb", `row-${i}`, item, h, cx2))
+        .child(h_flex().id(`lp-row-badge-${i}`).w(badgeColW).flex_none().items_center().gap(3)
+          .child(renderBadgeIcon(rowBadge, item, t, 14))
+          .child(div().min_w(0).truncate().text_size(10)
+            .when(rowBadge.isCurrent, (el) => el.font_semibold())
+            .text_color(rowBadge.color)
+            .child(rowBadge.label)))
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(isVideoItem(item, pv) ? h_flex().gap(4).items_center()
+            .child(div().flex_1().min_w(0).text_size(11).line_height(1.3).text_color(t.foreground).truncate().child(baseName(item.pathOrUrl)))
+            .child(div().text_size(9).px(4).rounded(3).bg(t.raised).text_color(t.muted).child("MP4"))
+            : div().text_size(11).line_height(1.3).text_color(t.foreground).truncate().child(baseName(item.pathOrUrl)))
+          .child(div().text_size(10).line_height(1.25).text_color(t.dim).truncate().child(item.pathOrUrl)));
+      const rowBody = Popup.new(`lp-row-pop-${i}`, rowMain).flex_1().min_w(0).anchor("right_center")
+        .when(this.isHoverOpen("thumb", `row-${i}`, key),
+          (el) => el.content(this.renderThumbHoverCard(item, pv, rowBadge, t)));
+      const timeEl = div().id(`lp-row-time-${i}`).px(4).py(2).rounded(4).text_size(10).line_height(1.25).text_color(t.dim).flex_none()
+        .hover((s) => s.bg(t.raised).text_color(t.foreground))
+        .on_hover((h, cx2) => this.onHoverTrigger("info", `time-${i}`, item, h, cx2))
+        .child(fmtAgo(displayTimeSec(item, pv)));
+      const rowTime = Popup.new(`lp-row-time-pop-${i}`, timeEl).flex_none().anchor("right_center")
+        .when(this.isHoverOpen("info", `time-${i}`, key),
+          (el) => el.content(this.renderInfoCard(item, pv, rowBadge, t)));
+      const row = h_flex().id(`lp-row-${i}`).py(5).gap(4).items_center()
+        .cursor_pointer()
         .on_mouse_down("left", (e, cx) => {
           this.host.handle.focus();
           this.select(i, cx);
           if (e.click_count >= 2) this.openSelected();
           cx.stop_propagation();
         })
-        .when(active, (el) => el.bg(t.hover))
+        .when(active, (el) => el.pl(8).pr(10).border_l(2).border_color(t.accent).bg(t.hover))
+        .when(!active, (el) => el.px(10))
         .when(item.kind !== "url" && item.machine === null, (el) => el.drag_paths([item.pathOrUrl]))
-        .child(h_flex().w(46).flex_none().items_center().gap(4)
-          .child(renderBadgeIcon(rowBadge, item, t, 14))
-          .child(div().min_w(0).truncate().text_size(10)
-            .when(rowBadge.isCurrent, (el) => el.font_semibold())
-            .text_color(rowBadge.color)
-            .child(rowBadge.label)))
-        .child(v_flex().flex_1().min_w(0)
-          .child(isVideoItem(item, pv) ? h_flex().gap(4).items_center()
-            .child(div().flex_1().min_w(0).text_size(11).text_color(t.foreground).truncate().child(baseName(item.pathOrUrl)))
-            .child(div().text_size(9).px(4).rounded(3).bg(t.raised).text_color(t.muted).child("MP4"))
-            : div().text_size(11).text_color(t.foreground).truncate().child(baseName(item.pathOrUrl)))
-          .child(div().text_size(10).text_color(t.dim).truncate().child(item.pathOrUrl)))
-        .when(active, (el) => el.child(h_flex().gap(2).flex_none().items_center()
-          .when(Boolean(item.terminal || pv?.terminal || extractAgyConversationId(item.pathOrUrl) || item.kind !== "url"),
-            (g) => g.child(iconButton(`lp-row-jump-${i}`, "locate", "Jump to conversation", (cx) => this.jumpItem(item, pv, cx), t, { size: 20, iconSize: 12, rounded: 4 })))
-          .child(iconButton(`lp-row-reveal-${i}`, "folder", revealTooltipFor(item, pv), (cx) => this.revealItem(item, pv, cx), t, { size: 20, iconSize: 12, rounded: 4 }))
-          .child(iconButton(`lp-row-copy-${i}`, rowCopied ? "check" : "copy", rowCopied ? "Copied!" : "Copy path", (cx) => this.copyItem(item, cx), t, { size: 20, iconSize: 12, rounded: 4, color: rowCopied ? t.accent : t.muted, hoverColor: rowCopied ? t.accent : t.foreground }))))
-        .child(div().text_size(10).text_color(t.dim).flex_none().child(fmtAgo(displayTimeSec(item))));
+        .child(rowBody)
+        .child(rowTime);
       return row;
     });
+    const listChildren = [];
+    this.listItemOffset = new Array(this.items.length);
+    const currentCount = (this.scope === "smart" && focusTerm)
+      ? this.items.filter((it) => (it.sessionTier || 0) > 0).length
+      : 0;
+    if (this.scope === "smart" && focusTerm && this.items.length > 0) {
+      if (currentCount === 0) {
+        listChildren.push(div().id("lp-smart-fallback").px(10).py(4).text_size(10).line_height(1.2).text_color(t.dim)
+          .child(`No images in ${shortTerminalId(focusTerm)} · showing recent`));
+      } else {
+        listChildren.push(div().id("lp-group-current").px(10).py(3).text_size(10).line_height(1.2).font_semibold().text_color(t.accent)
+          .child(`This session (${currentCount})`));
+      }
+    }
+    for (let i = 0; i < rows.length; i++) {
+      if (this.scope === "smart" && focusTerm && currentCount > 0 && i === currentCount) {
+        listChildren.push(div().id("lp-group-other").px(10).py(3).border_t(1).border_color(t.border).text_size(10).line_height(1.2).text_color(t.dim)
+          .child("Other recent"));
+      }
+      this.listItemOffset[i] = listChildren.length;
+      listChildren.push(rows[i]);
+    }
     body.child(div().relative().flex_1().min_h(0)
       .child(div().id("loupe-list").size_full().overflow_y_scroll().track_scroll(this.listScroll)
-        .children(rows))
+        .on_hover((h, cx2) => { if (!h) this.scheduleHoverClose(cx2); })
+        .children(listChildren))
       .child(Scrollbar.vertical("loupe-list").absolute().inset_0()));
     return body;
   }
@@ -2368,6 +3399,7 @@ export default class Loupe extends View {
             try { cmd = await nextCommand(); } catch (_) { break; }
             if (!cmd || this.closed) break;
             if (cmd === "toggle_scope") this.panelMode?.toggleScope(cx2);
+            else if (cmd === "scope_smart") this.panelMode?.setScope("smart", cx2, { force: true });
             else if (cmd === "scope_current") this.panelMode?.setScope("current", cx2, { force: true });
             else if (cmd === "scope_all") this.panelMode?.setScope("all", cx2, { force: true });
             else if (cmd === "refresh") this.panelMode?.refresh(cx2, { force: true });
@@ -2391,6 +3423,7 @@ export default class Loupe extends View {
     // miss a hide that happens before any visible timer tick re-registers the
     // panel (hide -> show -> slow open -> hide again before the next tick).
     this.panelWasVisible = false;
+    this.panelMode?.clearHoverPreview?.();
     this.panelMode?.invalidateOpen?.();
     this.panelMode?.invalidateExternal?.();
   }
@@ -2413,12 +3446,16 @@ export default class Loupe extends View {
     this.closed = true;
     this.timer = null;
     try { this.panelMode?.copyTimer?.cancel?.(); } catch (_) {}
+    try { this.panelMode?.copyImgTimer?.cancel?.(); } catch (_) {}
     try { this.windowMode?.copyTimer?.cancel?.(); } catch (_) {}
+    try { this.windowMode?.copyImgTimer?.cancel?.(); } catch (_) {}
     if (this.panelMode) {
       this.panelMode.scanGen++;
       this.panelMode.inFlightGen = 0;
       this.panelMode.previewFor = null;
       this.panelMode.preview = null;
+      this.panelMode.clearHoverPreview();
+      try { this.panelMode.listScroll?.release?.(); } catch (_) {}
       this.panelMode.invalidateOpen(); this.panelMode.invalidateExternal();
     }
     if (this.windowMode) {

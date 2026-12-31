@@ -4,34 +4,42 @@
 
 const HEX = "0123456789abcdef";
 
-/** Decode a base64 string (standard alphabet) into bytes without `atob`/`Buffer`. */
-export function base64ToBytes(b64) {
-  if (typeof b64 !== "string") throw new Error("base64ToBytes: expected a string");
-  // Build a 128-entry reverse table lazily (pure JS).
+const BASE64_TABLE = (() => {
   const table = new Int16Array(128).fill(-1);
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   for (let i = 0; i < alphabet.length; i++) table[alphabet.charCodeAt(i)] = i;
   table[43] = 62; // '+'
   table[47] = 63; // '/'
+  return table;
+})();
 
+/** Decode a base64 string (standard alphabet) into bytes without `atob`/`Buffer`. */
+export function base64ToBytes(b64) {
+  if (typeof b64 !== "string") throw new Error("base64ToBytes: expected a string");
   let len = b64.length;
   while (len > 0 && /\s/.test(b64.charAt(len - 1))) len--; // trailing whitespace
-  while (len > 0 && b64.charCodeAt(len - 1) === 61) len--; // trailing '=' padding
-  while (len > 0 && /\s/.test(b64.charAt(len - 1))) len--; // whitespace before padding
-  if (len % 4 === 1) throw new Error("base64ToBytes: invalid length");
-  const outLen = Math.floor((len * 3) / 4);
-  const out = new Uint8Array(outLen);
-  let acc = 0, bits = 0, outPos = 0;
+  const out = new Uint8Array(Math.floor((len * 3) / 4));
+  let acc = 0, bits = 0, outPos = 0, validChars = 0, padCount = 0;
   for (let i = 0; i < len; i++) {
     const c = b64.charCodeAt(i);
     if (c === 10 || c === 13 || c === 32 || c === 9) continue; // tolerate whitespace
-    if (c > 127 || table[c] < 0) throw new Error("base64ToBytes: invalid character");
-    acc = (acc << 6) | table[c];
+    if (c === 61) { // '=' padding
+      padCount++;
+      if (padCount > 2) throw new Error("base64ToBytes: invalid length");
+      continue;
+    }
+    if (padCount > 0) throw new Error("base64ToBytes: invalid character");
+    if (c > 127 || BASE64_TABLE[c] < 0) throw new Error("base64ToBytes: invalid character");
+    validChars++;
+    acc = (acc << 6) | BASE64_TABLE[c];
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
       out[outPos++] = (acc >> bits) & 0xff;
     }
+  }
+  if (validChars % 4 === 1 || (padCount > 0 && (validChars + padCount) % 4 !== 0)) {
+    throw new Error("base64ToBytes: invalid length");
   }
   return out.subarray(0, outPos);
 }
@@ -241,7 +249,7 @@ function parseSvg(b) {
   if (!open) return null;
   const tag = open[0];
   const attr = (name) => {
-    const m = tag.match(new RegExp("\\b" + name + "\\s*=\\s*[\"']([^\"']*)[\"']", "i"));
+    const m = tag.match(new RegExp("(?:^|\\s)" + name + "\\s*=\\s*[\"']([^\"']*)[\"']", "i"));
     return m ? m[1].trim() : null;
   };
   const parseLen = (raw) => {
@@ -250,6 +258,9 @@ function parseSvg(b) {
     if (!m) return null; // percentages / complex values handled by viewBox fallback
     return svgUnitToPx(parseFloat(m[1]), (m[2] || "px").toLowerCase());
   };
+  const usesCurrentColor = /\bcurrentColor\b/i.test(s);
+  const hasExplicitColor = /\b(?:fill|stroke|stop-color)\s*=\s*["']\s*(?!none\b|transparent\b|currentColor\b|inherit\b)[^"']+/i.test(s);
+  const monochrome = usesCurrentColor && !hasExplicitColor;
   let width = parseLen(attr("width"));
   let height = parseLen(attr("height"));
   if (!width || !height) {
@@ -266,9 +277,9 @@ function parseSvg(b) {
   }
   if (!width || !height) {
     // A syntactically valid SVG without intrinsic size: use a sane default.
-    return { format: "svg", width: 800, height: 600, estimated: true };
+    return { format: "svg", width: 800, height: 600, estimated: true, ...(monochrome ? { monochrome: true } : {}) };
   }
-  return { format: "svg", width, height };
+  return { format: "svg", width, height, ...(monochrome ? { monochrome: true } : {}) };
 }
 
 // ISO-BMFF boxes are traversed by length, never by scanning media payloads.

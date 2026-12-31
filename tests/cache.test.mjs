@@ -2258,5 +2258,251 @@ test("weakAttribution preserves index.json creator, strong attribution upgrades 
   assert.equal(rMem.store.get(rDest).length, big.length);
 });
 
+test("remote <=4 MiB #hit probe skips transfer on cache hit, honors force:true, and falls back when corrupt", async () => {
+  let now = 1_700_070_000_000;
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mod = (await loadModule("cache.js", ctx, {})).namespace;
+  const { cacheImageSource, makeCacheFileName } = mod;
+  const { fs, store } = memFs();
+  const b64 = Buffer.from(PNG).toString("base64");
+  const cacheFile = makeCacheFileName({ kind: "file", machine: "vps/s", pathOrUrl: "/srv/small.png", mtimeSec: 1700003000, size: PNG.length });
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  const seenProbeArgs = [];
+  let transfers = 0;
+
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-remote") {
+      seenProbeArgs.push(Array.from(args));
+      if (args.length >= 6 && args[5] === "1700003000" && args[6] === String(PNG.length)) {
+        return { code: 0, stdout: `1700003000\t${PNG.length}\t1700001000\n#hit\n`, stderr: "" };
+      }
+      transfers++;
+      return { code: 0, stdout: `1700003000\t${PNG.length}\t1700001000\n${b64}`, stderr: "" };
+    }
+    throw new Error("unexpected exec " + cmd);
+  });
+
+  // 1) Cold miss: sends 5-arg probe and receives base64.
+  const first = await cacheImageSource(
+    { kind: "file", pathOrUrl: "/srv/small.png", machine: "vps/s", previewOnly: true },
+    { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile },
+  );
+  assert.equal(first.cacheFile, cacheFile);
+  assert.equal(transfers, 1);
+  assert.equal(seenProbeArgs[0].length, 5);
+
+  let destReads = 0;
+  let indexWrites = 0;
+  const origRead = fs.readFile;
+  const origWtf = fs.writeTextFile;
+  fs.readFile = async (p, ...rest) => { if (p === dest) destReads++; return origRead(p, ...rest); };
+  fs.writeTextFile = async (p, text, expected) => { indexWrites++; return origWtf(p, text, expected); };
+  const deps = { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile };
+
+  // 2) Warm hit (force: false): receives #hit, zero base64 transfer, zero dest read, zero index rewrite.
+  now += 5_000;
+  const second = await cacheImageSource(
+    { kind: "file", pathOrUrl: "/srv/small.png", machine: "vps/s", previewOnly: true },
+    deps,
+  );
+  assert.equal(second.cacheFile, cacheFile);
+  assert.equal(seenProbeArgs[1][5], "1700003000");
+  assert.equal(seenProbeArgs[1][6], String(PNG.length));
+  assert.equal(transfers, 1);
+  assert.equal(destReads, 0);
+  assert.equal(indexWrites, 0);
+
+  // 3) Forced refresh: receives #hit, re-validates local bytes & rewrites index, still zero base64 transfer.
+  now += 5_000;
+  const forced = await cacheImageSource(
+    { kind: "file", pathOrUrl: "/srv/small.png", machine: "vps/s", previewOnly: true, force: true },
+    deps,
+  );
+  assert.equal(forced.cacheFile, cacheFile);
+  assert.equal(transfers, 1);
+  assert.ok(destReads >= 1);
+  assert.equal(indexWrites, 1);
+  assert.equal(forced.cachedAt, now);
+
+  // 4) Locally corrupted file during #hit falls back to full remote transfer and repairs it.
+  store.set(dest, new Uint8Array([1, 2, 3]));
+  now += 5_000;
+  const repaired = await cacheImageSource(
+    { kind: "file", pathOrUrl: "/srv/small.png", machine: "vps/s", previewOnly: true, force: true },
+    deps,
+  );
+  assert.equal(repaired.cacheFile, cacheFile);
+  assert.equal(transfers, 2);
+  assert.equal(store.get(dest).length, PNG.length);
+});
+
+test("local destAlt fast-hits with zero dest reads when STAT_SCRIPT #cached matches size", async () => {
+  let now = 1_700_075_000_000;
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mod = (await loadModule("cache.js", ctx, {})).namespace;
+  const { cacheImageSource, makeCacheFileName } = mod;
+  const { fs, store } = memFs();
+  const altName = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: "/tmp/altfast.gif", mtimeSec: 1700004000, size: MP4.length, formatExt: "mp4" });
+  const altDest = `${APP}/data/loupe/${altName}`;
+  let copies = 0;
+  let lastStatArgs = null;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "sh" && args[2] === "loupe-stat") {
+      lastStatArgs = Array.from(args);
+      return { code: 0, stdout: `1700004000\t${MP4.length}\t1700001000\n` + (store.has(altDest) ? `#cached\n${altName}\t${MP4.length}\n` : ""), stderr: "" };
+    }
+    if (cmd === "sh" && args[2] === "loupe-copy") { copies++; store.set(args[4], MP4); return { code: 0, stdout: `${MP4.length}\n`, stderr: "" }; }
+    throw new Error("unexpected exec " + cmd);
+  });
+  await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/altfast.gif", machine: null, previewOnly: true }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+  assert.equal(copies, 1);
+  assert.equal(lastStatArgs[7], "-altfast.mp4", "STAT_SCRIPT receives optional alt .mp4 suffix in $5");
+
+  let destReads = 0;
+  const origRead = fs.readFile;
+  fs.readFile = async (p, ...rest) => { if (p === altDest) destReads++; return origRead(p, ...rest); };
+  now += 5_000;
+  const hit = await cacheImageSource({ kind: "file", pathOrUrl: "/tmp/altfast.gif", machine: null, previewOnly: true }, { exec, fs, appHomeDir: APP, writeTextFile: fs.writeTextFile });
+  assert.equal(hit.cacheFile, altName);
+  assert.equal(hit.format, "mp4");
+  assert.equal(copies, 1);
+  assert.equal(destReads, 0, "destAlt fast-hit skips full file read when #cached size matches");
+});
+
+test("macOS local STAT_SCRIPT_MACOS runs single-shot BSD stat and handles empty cache dir", async () => {
+  const isDarwin = process.platform === "darwin";
+  let capturedArgs = null;
+  let firstStatStdout = "";
+  let src = "/tmp/pic.png";
+  let root = null;
+  let cdir = null;
+  let nodeFs = null;
+  let nodePath = null;
+  let execFileSync = null;
+  if (isDarwin) {
+    ({ execFileSync } = await import("node:child_process"));
+    const os = await import("node:os");
+    nodePath = await import("node:path");
+    nodeFs = await import("node:fs");
+    root = nodeFs.mkdtempSync(nodePath.join(os.tmpdir(), "loupe-macstat-"));
+    src = nodePath.join(root, "pic.png");
+    cdir = nodePath.join(root, "cache");
+    nodeFs.writeFileSync(src, PNG);
+    nodeFs.mkdirSync(cdir);
+  }
+  try {
+    const { cacheImageSource } = await loadCache();
+    const mem = memFs({ [src]: PNG });
+    const exec = execStub(mem.fs, async (cmd, args) => {
+      if (cmd === "sh" && args[2] === "loupe-stat") {
+        capturedArgs = Array.from(args);
+        if (isDarwin) {
+          firstStatStdout = execFileSync("sh", [args[0], args[1], args[2], src, args[4], cdir, args[6], args[7]], { encoding: "utf8" });
+          return { code: 0, stdout: firstStatStdout, stderr: "" };
+        }
+        firstStatStdout = `1700001000\t${PNG.length}\t1700000500\n#cached\n`;
+        return { code: 0, stdout: firstStatStdout, stderr: "" };
+      }
+      if (cmd === "sh" && args[2] === "loupe-copy") {
+        mem.store.set(args[4], PNG);
+        return { code: 0, stdout: `${PNG.length}\n`, stderr: "" };
+      }
+      throw new Error("unexpected " + cmd);
+    });
+    const res = await cacheImageSource(
+      { kind: "file", pathOrUrl: src, machine: null, previewOnly: true },
+      { exec, fs: mem.fs, appHomeDir: APP, platform: "macos", writeTextFile: mem.fs.writeTextFile },
+    );
+    assert.equal(res.bytes, PNG.length);
+    assert.ok(capturedArgs[1].includes('stat -f "%m %z %B"'), "macOS uses single-shot BSD stat -f");
+    assert.ok(!capturedArgs[1].includes("stat -c"), "macOS avoids failing GNU stat -c");
+    assert.ok(!capturedArgs[1].includes("wc -c"), "macOS avoids redundant wc -c");
+    assert.equal(capturedArgs[7], "-pic.mp4", "macOS stat script receives optional alt .mp4 suffix in $5");
+    assert.ok(capturedArgs[1].trimEnd().endsWith("exit 0"), "macOS stat script exits 0 cleanly");
+    if (isDarwin) {
+      assert.ok(firstStatStdout.endsWith("#cached\n"), "empty cache dir emits #cached with no unmatched glob entry");
+      nodeFs.writeFileSync(nodePath.join(cdir, res.cacheFile), PNG);
+      const hitStdout = execFileSync(
+        "sh",
+        [capturedArgs[0], capturedArgs[1], capturedArgs[2], src, capturedArgs[4], cdir, capturedArgs[6], capturedArgs[7]],
+        { encoding: "utf8" },
+      );
+      assert.ok(hitStdout.includes(`${res.cacheFile}\t${PNG.length}\n`), "BSD stat -f %z reports matching cached file size");
+    }
+  } finally {
+    if (root) nodeFs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Windows local stageLocalWindows hits cache in one stat call, honors force:true, and re-copies on change", async () => {
+  let now = 1_700_080_000_000;
+  const ctx = makeContext({ Date: { now: () => now } });
+  const mod = (await loadModule("cache.js", ctx, {})).namespace;
+  const { cacheImageSource, makeCacheFileName } = mod;
+  const { fs, store } = memFs();
+  let curMtime = 1000;
+  let statCalls = 0;
+  let allocCalls = 0;
+  let copyCalls = 0;
+  const cacheFile = makeCacheFileName({ kind: "file", machine: null, pathOrUrl: "C:/pics/win.png", mtimeSec: 1000, size: PNG.length });
+  const dest = `${APP}/data/loupe/${cacheFile}`;
+  const exec = execStub(fs, async (cmd, args) => {
+    if (cmd === "powershell.exe") {
+      const text = String(args[3]);
+      if (text.includes("$cs=if($cf.Exists)")) {
+        statCalls++;
+        const candMatch = text.match(/\$c='([^']+)'/);
+        const cand = candMatch ? candMatch[1] : "";
+        const cs = store.has(`${APP}/data/loupe/${cand}`) ? store.get(`${APP}/data/loupe/${cand}`).length : -1;
+        return { code: 0, stdout: `${curMtime}\t${PNG.length}\t900\t${cand}\t${cs}\n` };
+      }
+      if (text.includes("CreateNew")) {
+        allocCalls++;
+        const allocTmp = text.match(/\$t='([^']+)'/);
+        store.set(`${APP}/data/loupe/${allocTmp[1]}`, new Uint8Array(0));
+        return { code: 0, stdout: "OK" };
+      }
+      if (text.includes("[IO.FileInfo]") && text.includes("ERR:")) {
+        copyCalls++;
+        const b64s = [...text.matchAll(/FromBase64String\('([^']+)'\)/g)].map((m) => m[1]);
+        store.set(Buffer.from(b64s[1], "base64").toString(), PNG);
+        return { code: 0, stdout: `${curMtime}\t${PNG.length}\t900\n` };
+      }
+    }
+    throw new Error("unexpected " + cmd);
+  });
+
+  // Cold miss: 0 stat calls, 1 alloc, 1 copy.
+  await cacheImageSource({ kind: "file", pathOrUrl: "C:/pics/win.png", machine: null, previewOnly: true },
+    { exec, fs, appHomeDir: APP, platform: "windows", writeTextFile: fs.writeTextFile });
+  assert.deepEqual([statCalls, allocCalls, copyCalls], [0, 1, 1]);
+
+  let destReads = 0;
+  const origRead = fs.readFile;
+  fs.readFile = async (p, ...rest) => { if (p === dest) destReads++; return origRead(p, ...rest); };
+
+  // Warm hit (force: false): 1 stat call, 0 alloc, 0 copy, 0 destRead.
+  now += 5_000;
+  const hit = await cacheImageSource({ kind: "file", pathOrUrl: "C:/pics/win.png", machine: null, previewOnly: true },
+    { exec, fs, appHomeDir: APP, platform: "windows", writeTextFile: fs.writeTextFile });
+  assert.equal(hit.cacheFile, cacheFile);
+  assert.deepEqual([statCalls, allocCalls, copyCalls, destReads], [1, 1, 1, 0]);
+
+  // Forced refresh: 1 stat call, re-validates locally, still 0 alloc/copy.
+  now += 5_000;
+  const forced = await cacheImageSource({ kind: "file", pathOrUrl: "C:/pics/win.png", machine: null, previewOnly: true, force: true },
+    { exec, fs, appHomeDir: APP, platform: "windows", writeTextFile: fs.writeTextFile });
+  assert.equal(forced.cacheFile, cacheFile);
+  assert.deepEqual([statCalls, allocCalls, copyCalls], [2, 1, 1]);
+  assert.ok(destReads >= 1);
+
+  // Changed mtime: falls through to alloc + copy.
+  curMtime = 2000;
+  now += 5_000;
+  await cacheImageSource({ kind: "file", pathOrUrl: "C:/pics/win.png", machine: null, previewOnly: true },
+    { exec, fs, appHomeDir: APP, platform: "windows", writeTextFile: fs.writeTextFile });
+  assert.deepEqual([statCalls, allocCalls, copyCalls], [3, 2, 2]);
+});
+
 
 
